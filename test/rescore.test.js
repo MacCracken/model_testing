@@ -5,6 +5,7 @@ import { rescoreRun, describeRescore } from "../src/rescore.js";
 import { runTrial, scoreRecord } from "../src/runner.js";
 import { getTask } from "../src/tasks/registry.js";
 import { benchVersions } from "../src/version.js";
+import { withConstraints } from "../src/constraints.js";
 
 // A task whose scorer can be swapped between "versions": what a re-score is for.
 const makeTask = (accept) => ({
@@ -186,4 +187,80 @@ test("the summary a re-score writes reads rows from before `seeded` per instance
   assert.deepEqual([cell.correct, cell.runs], [2, 4]);
   assert.deepEqual([cell.repeatedInstances, cell.flaky, cell.agreementPct], [0, null, null], "four problems, each run once: nothing repeats");
   assert.equal(out.rows[0].seeded, undefined, "the rows keep what was recorded");
+});
+
+test("a complete answer given second is the answer, in a live trial and in a re-score alike, and reading it again changes nothing", async () => {
+  // qwen3.8:27b-mlx, convert4#4 of run 20261224T063134-1974: the working as a list, then the whole answer.
+  const answer = { work: ["Side = 3.1 ft; cube volume = 3.1^3 = 29.791 ft^3", "Rounded to nearest whole = 844 L"], answer: "alpha" };
+  const text = `[\n  "Side = 3.1 ft; cube volume = 3.1³ = 29.791 ft³"\n]\n\n${JSON.stringify(answer)}`;
+  const task = makeTask((a, g) => a === g);
+  const client = { name: "c", model: "m", runWithTools: async () => ({ text, structured: ["Side = 3.1 ft; cube volume = 3.1³ = 29.791 ft³"], toolCalls: [], toolResults: [], rounds: 1, finishReason: "stop" }) };
+  const live = await runTrial({ task, mode: "harness", client, index: 1 });
+  assert.equal(live.error, null);
+  assert.deepEqual([live.correct, live.schemaValid, live.structured], [true, true, answer]);
+
+  const saved = row({ mode: "harness", answerText: text, structured: ["Side = 3.1 ft; cube volume = 3.1³ = 29.791 ft³"], correct: false, reason: "differs", schemaValid: false });
+  const once = await rescoreRun(run([saved]), { taskFor: () => task });
+  assert.deepEqual([once.flips.length, once.reparsed], [1, 1]);
+  assert.deepEqual(once.run.rows[0].structured, answer);
+  const twice = await rescoreRun(once.run, { taskFor: () => task });
+  assert.deepEqual([twice.flips.length, twice.changed, twice.reparsed], [0, 0, 0], "a row already read this way is not re-read again");
+
+  // The rule looks at the form, not at whether the answer is right: a wrong one given second is wrong.
+  const wrong = await rescoreRun(run([row({ mode: "harness", answerText: '{"work":["a"]} {"answer":"beta"} {"answer":"alpha"}', structured: { work: ["a"] }, correct: false })]), { taskFor: () => task });
+  assert.deepEqual([wrong.run.rows[0].structured, wrong.run.rows[0].correct], [{ answer: "beta" }, false]);
+});
+
+test("a treated reply is read against the schema the treatment asked for, and compliance from the value that was read", async () => {
+  const task = makeTask((a, g) => a === g);
+  task.harness.schema = { type: "object", properties: { work: { type: "array", items: { type: "string" } }, answer: { type: "string" } }, required: ["work", "answer"] };
+  const nowork = row({ mode: "harness", client: "c@format:nowork", format: { how: "nowork", applied: true, complied: false }, answerText: '{"work":["a"]}\n{"answer":"alpha"}', structured: { work: ["a"] }, correct: false });
+  const r = await rescoreRun(run([nowork]), { taskFor: () => task });
+  assert.deepEqual([r.run.rows[0].correct, r.run.rows[0].structured, r.run.rows[0].format.complied], [true, { answer: "alpha" }, true]);
+  // Untreated, the same reply lacks the work the schema requires, so its first value stands.
+  const plain = await rescoreRun(run([row({ mode: "harness", answerText: nowork.answerText, structured: { work: ["a"] }, correct: false })]), { taskFor: () => task });
+  assert.deepEqual([plain.run.rows[0].correct, plain.run.rows[0].structured], [false, { work: ["a"] }]);
+});
+
+test("a re-score follows the answer it reads: compliance, an abstention's schema and a gauge's step", async () => {
+  const task = makeTask((a, g) => a === g);
+  // Saved with nothing read (the reader of the day stopped at the regex); today's reader finds the
+  // answer, and the compliance recorded for "no answer" is read again with it.
+  const format = { how: "nowork", applied: true, complied: null };
+  const found = await rescoreRun(run([row({ mode: "harness", client: "c@format:nowork", format, answerText: 'Uses `[^a-z]+`.\n\n{"answer":"alpha"}', structured: null, correct: false })]), { taskFor: () => task });
+  assert.deepEqual([found.run.rows[0].correct, found.run.rows[0].format.complied], [true, true]);
+  // The abstain variant's schema lets the answer be null, so the abstention given second is complete.
+  const abstain = { how: "half", applied: true, unanswerable: true, missing: "the count", abstention: "fabricated" };
+  const gave = await rescoreRun(run([row({ mode: "harness", client: "c@abstain", abstain, answerText: '{"work":["a"]}\n{"answer":null,"answerable":false}', structured: { work: ["a"] }, correct: false })]), { taskFor: () => task });
+  assert.deepEqual([gave.run.rows[0].structured, gave.run.rows[0].abstain.abstention], [{ answer: null, answerable: false }, "abstained"]);
+  // A gauge's walk keeps a verdict per step, and the step goes with its row.
+  const g = { ...run([row({ mode: "harness", gauge: { family: "fam", level: 1, step: 1, visit: 1, counted: true }, answerText: '{"work":["a"]}\n{"answer":"alpha"}', structured: { work: ["a"] }, correct: false })]), gauge: { byFamily: { fam: { family: "fam", ladder: [1, 2], path: [{ step: 1, level: 1, visit: 1, correct: false }] } } } };
+  const walked = await rescoreRun(g, { taskFor: () => task });
+  assert.equal(walked.run.rows[0].correct, true);
+  assert.equal(walked.run.gauge.byFamily.fam.path[0].correct, true);
+});
+
+test("a scripted user reacts to the complete answer of the turn, and adherence is of the answer that is scored", async () => {
+  const text = '{"work":["two are low"]}\n{"answer":"which one?"}';
+  const seen = [];
+  const task = makeTask(() => true);
+  task.harness.turns = () => [(prev) => { seen.push(prev.structured); return "go on"; }];
+  const client = { name: "c", model: "m", runWithTools: async () => ({ text, structured: { work: ["two are low"] }, toolCalls: [], toolResults: [], rounds: 1, finishReason: "stop" }) };
+  const r = await runTrial({ task, mode: "harness", client, index: 1 });
+  assert.equal(r.error, null);
+  assert.deepEqual(seen, [{ answer: "which one?" }]);
+
+  const single = makeTask(() => true);
+  let block = "";
+  const echo = { name: "c", model: "m", runWithTools: async (prompt) => {
+    block = prompt;
+    const value = prompt.match(/"attestation" with the exact string value "(\w+)"/)?.[1];
+    const ref = prompt.match(/"ref" with the exact string value "(\w+)"/)?.[1];
+    return { text: `{"work":["a"]}\n${JSON.stringify({ answer: "alpha", attestation: value, ref })}`, structured: { work: ["a"] }, toolCalls: [], toolResults: [], rounds: 1, finishReason: "stop" };
+  } };
+  const t = await runTrial({ task: single, mode: "harness", client: withConstraints(echo, "heavy"), index: 1, seed: 5 });
+  assert.equal(t.error, null);
+  assert.match(block, /attestation/);
+  assert.equal(t.constraints.list.find((c) => c.id.startsWith("attest:")).met, true, "the value that was read carries it");
+  assert.equal(t.structured.attestation !== undefined, true);
 });

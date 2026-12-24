@@ -159,7 +159,7 @@ export function shellQuote(text) {
 export const ARM_TIMEOUT_MS = 300_000;
 export function armTimeout(ms) {
   const n = Number(ms);
-  return Number.isFinite(n) && n > 0 ? n : ARM_TIMEOUT_MS;
+  return Number.isFinite(n) && n > 0 ? Math.max(1, Math.round(n)) : ARM_TIMEOUT_MS;
 }
 
 // Why a child ended badly, in one phrase: its exit code (or the signal that killed it) and the

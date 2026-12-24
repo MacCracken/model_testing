@@ -43,7 +43,7 @@ const SUT_BASE = `http://localhost:${SUT_PORT}`;
 // Every module the page imports, and every module those import in turn, must be listed here, or
 // the browser's import graph fails and the UI goes blank — test/browser-lib.test.js checks
 // runner.js's graph, test/web-server.test.js the page's own imports.
-const BROWSER_LIB = new Set(["runner.js", "schema.js", "tasks/gen.js", "format.js", "charts.js", "confidence.js", "abstain.js", "usage.js", "failures.js", "gauge.js"]);
+const BROWSER_LIB = new Set(["runner.js", "schema.js", "json.js", "tasks/gen.js", "format.js", "charts.js", "confidence.js", "abstain.js", "usage.js", "failures.js", "gauge.js"]);
 
 const MIME = {
   ".html": "text/html; charset=utf-8",

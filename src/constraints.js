@@ -16,6 +16,7 @@
 
 import { dice } from "./tasks/gen.js";
 import { isStructuredMode } from "./runner.js";
+import { readAnswer } from "./json.js";
 
 export const CONSTRAINT_MODES = ["light", "medium", "heavy"];
 const COUNT = { light: 1, medium: 3, heavy: 5 };
@@ -101,7 +102,7 @@ export function withConstraints(client, how = "light") {
     const schema = opts.task?.[opts.mode]?.schema;
     return pickConstraints({ seed: opts.seed ?? 0, how, structured, keys: Object.keys(schema?.properties ?? {}), schemaType: schema?.type ?? "object" });
   };
-  const tag = (resp, set) => ({ ...resp, constraints: { how, applied: set.length > 0, ...checkConstraints(set, resp.text, resp.structured ?? null) } });
+  const tag = (resp, set, opts) => ({ ...resp, constraints: { how, applied: set.length > 0, ...checkConstraints(set, resp.text, readAnswer(resp.text, resp.structured ?? null, opts.schema)) } });
   return {
     ...client,
     name: `${client.name}@constraints:${how}`,
@@ -120,7 +121,7 @@ export function withConstraints(client, how = "light") {
       const resp = await client.chat(msgs, tools, opts);
       const effectivePrompt = i >= 0 ? msgs[i].content : undefined;
       if (!last) return { ...resp, effectivePrompt };
-      return { ...tag(resp, set), ...(dialogue ? { constraints: { ...tag(resp, set).constraints, statedTurn: 1, checkedTurn: opts.turnsTotal } } : {}), effectivePrompt };
+      return { ...tag(resp, set, opts), ...(dialogue ? { constraints: { ...tag(resp, set, opts).constraints, statedTurn: 1, checkedTurn: opts.turnsTotal } } : {}), effectivePrompt };
     },
 
     async runWithTools(prompt, tools, system, opts = {}) {
@@ -134,7 +135,7 @@ export function withConstraints(client, how = "light") {
       const p = client.structuredOnly || !first ? prompt : `${prompt}${constraintBlock(set, { forFinal: dialogue })}`;
       const resp = await client.runWithTools(p, tools, system, passed);
       if (!last) return { ...resp, effectivePrompt: client.structuredOnly ? undefined : p };
-      return { ...tag(resp, set), ...(dialogue ? { constraints: { ...tag(resp, set).constraints, statedTurn: 1, checkedTurn: opts.turnsTotal } } : {}), effectivePrompt: client.structuredOnly ? undefined : p };
+      return { ...tag(resp, set, opts), ...(dialogue ? { constraints: { ...tag(resp, set, opts).constraints, statedTurn: 1, checkedTurn: opts.turnsTotal } } : {}), effectivePrompt: client.structuredOnly ? undefined : p };
     },
   };
 }

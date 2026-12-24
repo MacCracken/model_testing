@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { runMatrix, errorKindOf, errorSourceOf, ENDPOINT_WAITS_MS } from "../src/runner.js";
 import { preflight, checkClientWith, checkServer } from "../src/preflight.js";
 import { pingClient } from "../src/probe.js";
-import { describeSkipped, describeErrors } from "../src/bench.js";
+import { describeSkipped, describeErrors, describeLost } from "../src/bench.js";
 import { tasks } from "../src/tasks/registry.js";
 import { readFileSync, readdirSync } from "node:fs";
 
@@ -42,6 +42,16 @@ test("an error row says whose failure it was", () => {
     "local:x: the provider reported an error mid-stream: upstream worker crashed — the stream from http://h/v1/chat/completions ended early": ["transport", "endpoint"],
     "local:x: an empty reply — the stream from http://h/v1/chat/completions ended early": ["transport", "endpoint"],
     "fetch failed": ["transport", "server"], // a task's own fetch: the webserver it runs against
+    // Somebody else's clock is not the bench's: the route gave up, whatever words it used for it.
+    "HTTP 504 from local:m: Request timed out.": ["transport", "endpoint"],
+    "HTTP 408 from openai:gpt-4o-mini: Request timed out": ["transport", "endpoint"],
+    "HTTP 400 from openai:gpt-4o-mini: image download timed out after 5 s": ["request", "endpoint"],
+    "local:x: the provider reported an error mid-stream: upstream request timed out — the stream from http://h/v1/chat/completions ended early": ["transport", "endpoint"],
+    "local:x: fetch failed (connection timed out) — is http://h reachable?": ["transport", "endpoint"],
+    "the tool's own request timed out waiting for a lock": ["bench", "server"],
+    'claude-code exited 1: MCP server "bench" connection timed out after 30000ms': ["bench", "endpoint"], // an arm that died, in its program's last words
+    "codex: stream disconnected before completion: request timed out after 60 s": ["bench", "endpoint"],
+    "pi timed out after 80.5ms": ["timeout", "server"],
     "request timed out": ["timeout", "server"], // the client's own timer, in rows from before it named itself there
     "local:m: request timed out after 300 s": ["timeout", "endpoint"],
     "HTTP 400 from openai:gpt-4o-mini: Unrecognized request argument supplied: reasoning_effort": ["request", "endpoint"],
@@ -62,7 +72,16 @@ test("an error row says whose failure it was", () => {
   // A judge that names itself is neither the model's endpoint nor the webserver.
   assert.equal(errorSourceOf("judge openai:gpt-4o-mini: HTTP 429 from openai:gpt-4o-mini: Rate limit reached", "local:m"), "judge");
   assert.equal(errorSourceOf("judge openai:gpt-4o-mini: openai:gpt-4o-mini: fetch failed — is https://api.openai.com/v1 reachable?", "local:m"), "judge");
+  // A judge's: its outage is one, its clock is one, and a request it refuses is not the route under test refusing.
+  assert.deepEqual(["HTTP 504 from openai:j: Request timed out", "openai:j: request timed out after 120 s", "HTTP 400 from openai:j: no"].map((m) => errorKindOf(`judge openai:j: ${m}`)), ["transport", "timeout", "bench"]);
   assert.equal(describeErrors([{ error: "fetch failed", errorKind: "transport" }, { error: "x: fetch failed — is y reachable?" }, { error: "request timed out" }, { error: null }]), "2 transport, 1 timeout");
+});
+
+test("every arm's own time limit is read as the bench's clock", () => {
+  const dir = new URL("../src/harness/", import.meta.url);
+  const labels = readdirSync(dir).flatMap((f) => [...readFileSync(new URL(f, dir), "utf8").matchAll(/runChild\(argv, \{[^}]*label: "([^"]+)"/g)].map((m) => m[1]));
+  assert.ok(labels.length >= 4, labels.join());
+  for (const label of labels) assert.equal(errorKindOf(`${label} timed out after 300000ms`), "timeout", label);
 });
 
 test("a trial that dies in transport records the kind and the source; a scored trial records neither", async () => {
@@ -75,6 +94,39 @@ test("a trial that dies in transport records the kind and the source; a scored t
   const serverTask = task("s", { server: true, setup: async () => { throw new TypeError("fetch failed"); } });
   const s = await runMatrix({ tasks: [serverTask], modes: ["noHarness"], clients: [makeClient("local:m", () => true)], count: 1 });
   assert.deepEqual([s.rows[0].errorKind, s.rows[0].errorSource], ["transport", "server"]);
+});
+
+test("a trial cut off in the middle of its reply keeps how far it had got; a cancelled one and a judge's do not", async () => {
+  const cutOff = { ttftMs: 44_000, ttfaMs: null, reasoningChars: 90_000, answerChars: 0, tail: "Wait, " };
+  const dying = (message) => ({ name: "local:m", model: "m", async chat() { throw Object.assign(new Error(message), { cutOff }); } });
+  const one = async (client, over = {}) => (await runMatrix({ tasks: [task("t", over.task)], modes: ["noHarness"], clients: [client], count: 1, ...over.run })).rows[0];
+  const late = await one(dying("local:m: request timed out after 900 s"));
+  assert.deepEqual([late.errorKind, late.errorSource, late.failure, late.cutOff], ["timeout", "endpoint", { kind: "delivery", detail: "timeout" }, cutOff]);
+  assert.deepEqual((await one(dying("local:m: aborted — the stream from http://x ended early"))).cutOff, cutOff);
+  assert.equal((await one(makeClient("local:m", () => true))).cutOff, null, "an answered trial has none");
+  assert.equal((await one(makeClient("local:m", () => false))).cutOff, null, "nobody there: there was no reply to cut");
+  const stop = new AbortController();
+  const stopped = { name: "local:m", model: "m", async chat() { stop.abort(new Error("cancelled")); throw Object.assign(new Error("cancelled"), { cutOff }); } };
+  const { rows } = await runMatrix({ tasks: [task("t")], modes: ["noHarness"], clients: [stopped], count: 1, signal: stop.signal });
+  for (const r of rows) assert.equal(r.cutOff ?? null, null);
+  const { makeJudge } = await import("../src/judge.js");
+  const judge = makeJudge(dying("local:m: request timed out after 900 s"));
+  await assert.rejects(judge({ rubric: "r", answer: "a", ground: "g", task: "t" }), (err) => /^judge /.test(err.message) && err.cutOff === undefined);
+});
+
+test("a finished run tells an outage from a model that ran out of time, and says what to do about each", () => {
+  const ok = { correct: true }, lost = { error: "local:m: fetch failed (ECONNREFUSED) — is http://h reachable?", errorKind: "transport" };
+  const late = (ttftMs) => ({ error: "local:m: request timed out after 300 s", errorKind: "timeout", errorSource: "endpoint", ...(ttftMs === undefined ? {} : { cutOff: { ttftMs } }) });
+  const judge = { error: "judge openai:j: openai:j: request timed out after 120 s", errorKind: "timeout", errorSource: "judge" };
+  assert.deepEqual(describeLost([ok, { error: "HTTP 400 from local:m: no", errorKind: "request" }], "r-1"), [], "a refusal is neither: it would be refused again");
+  assert.deepEqual(describeLost([ok, lost, judge], "r-1"), ["1 transport, 1 timeout error row(s) are not the model's doing — run them again with: node src/bench.js --replay r-1 --holes"]);
+  assert.deepEqual(describeLost([ok, late(44_000), late(111_000)], "r-1"), ["2 trial(s) ran out of time (2 while still writing): no answer, so not in the correct %, but counted as a failure of the model's — see what one was writing with: node src/cli.js show r-1 --trial 2"]);
+  assert.deepEqual(describeLost([late(null)], "r-1"), ["1 trial(s) ran out of time (1 before a first token): no answer, so not in the correct %, but counted as a failure of the model's — run them again under a longer limit (BENCH_TIMEOUT_MS; ARM_TIMEOUT_MS for a harness arm) with: node src/bench.js --replay r-1 --holes"]);
+  const both = describeLost([lost, late(null), late(9), late()], "r-1");
+  assert.equal(both.length, 2);
+  // A run that was not saved can be neither shown nor filled.
+  assert.deepEqual(describeLost([lost, late(9)], "r-1", { saved: false }), ["1 transport error row(s) are not the model's doing", "1 trial(s) ran out of time (1 while still writing): no answer, so not in the correct %, but counted as a failure of the model's"]);
+  assert.match(both[1], /^3 trial\(s\) ran out of time \(1 while still writing, 1 before a first token\).*--trial 3; run them again under a longer limit/);
 });
 
 test("an endpoint that stays down costs three error rows, not the matrix: the rest is skipped and the run is partial", async () => {

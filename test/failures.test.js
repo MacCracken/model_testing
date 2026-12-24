@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { failureOf, failureKindOf, failureView, describeFailures, groundedIn, toolModesOf, FAILURE_KINDS } from "../src/failures.js";
+import { failureOf, failureKindOf, failureView, describeCutOff, describeFailures, groundedIn, toolModesOf, FAILURE_KINDS } from "../src/failures.js";
 import { tasks, getTask } from "../src/tasks/registry.js";
 
 const row = (over) => ({ task: "t", client: "c", mode: "harness", correct: false, reason: "", answerText: "{\"answer\": 1}", structured: { answer: 1 }, schemaValid: true, toolCalls: [], toolUseOk: null, ...over });
@@ -20,6 +20,22 @@ test("error rows: a timeout is the model's delivery, every other error is infra 
   // A row saved before the kind was recorded: the caller's reading wins, else the message is read.
   assert.equal(kind({ error: "fetch failed" }, { errorKind: "transport" }), "infra/transport");
   assert.equal(kind({ error: "pi timed out after 240000ms" }), "delivery/timeout");
+});
+
+test("a reply that was cut off says how far it had got, and the failure's example carries it", () => {
+  const cut = (over) => describeCutOff({ cutOff: { ttftMs: 44_120, ttfaMs: null, reasoningChars: 121_340, answerChars: 0, tail: "Wait, " , ...over } });
+  assert.equal(cut({}), "it had written 121,340 characters of reasoning and no answer, the first after 44 s");
+  assert.equal(cut({ answerChars: 1200 }), "it had written 121,340 characters of reasoning and 1,200 of answer, the first after 44 s");
+  assert.equal(cut({ reasoningChars: 0, answerChars: 11, ttftMs: 220 }), "it had written 11 characters of answer, the first after 220 ms");
+  assert.equal(cut({ reasoningChars: 0, answerChars: 0 }), "it had written the start of a tool call, the first after 44 s");
+  assert.equal(cut({ ttftMs: null, reasoningChars: 0, tail: "" }), "nothing had come back");
+  assert.equal(cut({ ttftMs: null, reasoningChars: 0, tail: "", round: 5 }), "nothing had come back in request 5 of the tool loop");
+  assert.equal(cut({ round: 1 }), "it had written 121,340 characters of reasoning and no answer, the first after 44 s");
+  assert.equal(describeCutOff({}), "");
+  assert.equal(describeCutOff({ cutOff: null }), "");
+  const late = row({ error: "local:m: request timed out after 900 s", errorKind: "timeout", errorSource: "endpoint", answerText: null, structured: null, cutOff: { ttftMs: null, ttfaMs: null, reasoningChars: 0, answerChars: 0, tail: "" } });
+  const [v] = failureView([late]);
+  assert.deepEqual(v.details.map((d) => [d.kind, d.detail, d.example]), [["delivery", "timeout", "local:m: request timed out after 900 s — nothing had come back"]]);
 });
 
 test("verdicts the runner already holds outrank the reason's wording", () => {

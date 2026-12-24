@@ -123,6 +123,33 @@ export function unanswerable(ctx) {
   return { ...ctx, lines: out, story: out.join(" "), unanswerable: true, answer: null, missing: `the quantity in "${rewritten.replace(/\.$/, "")}" (${dropped})` };
 }
 
+// "Half of the books are moved to storage … how many are in the library at the end?" can be read two
+// ways: storage may be a room of the library, and then no book has left it. Models have answered
+// with that total and said why, so on the library's problems both totals are right. The other
+// places are read one way: over 227 saved answers to their halving problems, none took the second.
+// → the second total, or null where there is only one. Read from the operations and the opening
+// count, which every saved row keeps (`events` came later), so a re-score settles old rows too.
+export function storageStays(ctx) {
+  const ops = ctx?.ops;
+  if (!Array.isArray(ops) || !ops.includes("÷2") || ctx.unanswerable || !/\bin the library at the end\b/.test(ctx.question ?? "")) return null;
+  let count = ctx.events?.[0]?.n ?? Number(String(ctx.story ?? "").match(/\bholds (\d+)\b/)?.[1] ?? NaN);
+  let per = 1;
+  for (const op of ops) {
+    const [, sign, a, b] = op.match(/^([+×-])(\d+)(?:×(\d+))?$/) ?? [];
+    if (sign === "+") count += Number(a) * Number(b ?? 1);
+    else if (sign === "-") count -= Number(a);
+    else if (sign === "×") per = Number(a);
+  }
+  return Number.isFinite(count) ? count * per : null;
+}
+
+const judge = (got, ground, ctx) => {
+  if (got === ground) return { correct: true, reason: `answer ${got} is right` };
+  const stays = storageStays(ctx);
+  if (stays !== null && got === stays) return { correct: true, reason: `answer ${got} is right, with the books in storage counted as still in the library (${ground} without them)` };
+  return { correct: false, reason: `answered ${got}, expected ${ground}` };
+};
+
 // The structured answer has room to work: "JSON only — no prose" otherwise forbids the reasoning
 // the problem needs, and a schema that starts with the answer makes the model commit before it
 // has thought. `work` comes first so the working is written first.
@@ -190,16 +217,16 @@ function makeWordmath(steps) {
         if (failed) return { ok: false, reason: `${failed} of ${calls.length} calc expression(s) did not evaluate` };
         return { ok: true, reason: `calc evaluated ${calls.length} expression(s)` };
       },
-      scoreHarness: (out, ground) => {
+      scoreHarness: (out, ground, { ctx } = {}) => {
         if (out === null || out === undefined) return { correct: false, reason: "no structured output" };
         const got = answerOf(out);
         if (!Number.isFinite(got)) return { correct: false, reason: "structured output has no numeric answer" };
-        return got === ground ? { correct: true, reason: `answer ${got} is right` } : { correct: false, reason: `answered ${got}, expected ${ground}` };
+        return judge(got, ground, ctx);
       },
-      scoreNoHarness: (out, ground) => {
+      scoreNoHarness: (out, ground, { ctx } = {}) => {
         const got = numberIn(out);
         if (!Number.isFinite(got)) return { correct: false, reason: "no number in the answer" };
-        return got === ground ? { correct: true, reason: `answer ${got} is right` } : { correct: false, reason: `answered ${got}, expected ${ground}` };
+        return judge(got, ground, ctx);
       },
       canon: (answer, { structured }) => {
         const n = structured ? answerOf(answer) : numberIn(answer);

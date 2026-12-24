@@ -23,6 +23,7 @@ import { errorKindOf, MODE_NAMES } from "./runner.js";
 import { mergedRows } from "./holes.js";
 import { lineageFor, parentOf } from "./lineage.js";
 import { failureView, failureOptsFrom, failureMetaOf, describeFailures, FAILURE_KINDS } from "./failures.js";
+import { rereadGauge } from "./gauge.js";
 import { buildCard, cardMarkdown, cardHtml, baseClientOf } from "./card.js";
 import { loadQueue, splitLine, runQueue, describeQueue, requestStop, clearQueue, retryJob, startPrivateSut, queuePath, queueLogDir, QUEUE_DEFAULTS, spawnJob, signalJobs, addJobs, endpointReader, queueRunner } from "./queue.js";
 
@@ -208,7 +209,7 @@ export function savedRowsOf(clients, { dir = runsDir() } = {}) {
   const rows = [], gauges = [];
   let runs = 0;
   for (const run of all.values()) {
-    if (run.gauge?.client && want.has(baseClientOf(run.gauge.client))) gauges.push({ runId: run.id, createdAt: run.createdAt, client: run.gauge.client, gauge: run.gauge });
+    if (run.gauge?.client && want.has(baseClientOf(run.gauge.client))) gauges.push({ runId: run.id, createdAt: run.createdAt, client: run.gauge.client, gauge: rereadGauge(run.gauge, run.rows) });
     if (rootOf(run) !== run) continue;
     let hit = false;
     for (const r of mergedRows(run, fills.get(run.id) ?? [])) {

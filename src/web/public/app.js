@@ -4,7 +4,7 @@
 // loaded from history, and the CLI all report the same numbers through the same code.
 
 import { summarize, describeSignificance, describeUnmatched, isStructuredMode, twoByTwo, DEFAULT_MODES, describeStability, describePaired, describePower, compareRows } from "/lib/runner.js";
-import { failureOptsFrom } from "/lib/failures.js";
+import { failureOptsFrom, describeCutOff } from "/lib/failures.js";
 import { describeEstimate, rereadGauge } from "/lib/gauge.js";
 // Helpers the libraries may or may not carry (the gauge's command line, the comparison's note on
 // pairs set aside) are read through the namespace: a named import of one that is missing would
@@ -1460,7 +1460,7 @@ function walkSvg(f) {
   for (const rung of [0, top]) svg.append(svgEl("line", { class: "rung", x1: L, x2: W - R, y1: y(rung), y2: y(rung) }), svgEl("text", { x: L - 4, y: y(rung) + 3, "text-anchor": "end" }, shortLevel(f.family, f.ladder[rung])));
   if (f.position === "on" && Number.isFinite(f.rung)) svg.append(svgEl("line", { class: "mark", x1: L, x2: W - R, y1: y(Math.max(0, Math.min(top, f.rung))), y2: y(Math.max(0, Math.min(top, f.rung))) }));
   if (f.path.length > 1) svg.append(svgEl("polyline", { class: "path", points: f.path.map((t, i) => `${x(i)},${y(t.rung)}`).join(" ") }));
-  f.path.forEach((t, i) => svg.append(svgEl("circle", { class: t.correct ? "pass" : "miss", cx: x(i), cy: y(t.rung), r: 3 }, svgEl("title", {}, `trial ${i + 1}: ${f.family} ${shortLevel(f.family, t.level)} #${t.index} — ${t.correct ? "pass" : "miss"}`))));
+  f.path.forEach((t, i) => svg.append(svgEl("circle", { class: t.correct ? "pass" : "miss", cx: x(i), cy: y(t.rung), r: 3 }, svgEl("title", {}, `trial ${i + 1}: ${f.family} ${shortLevel(f.family, t.level)} #${t.index} — ${t.correct ? "pass" : t.timedOut ? `timed out${t.timedOut === "writing" ? " while still writing" : t.timedOut === "reading" ? " before a first token" : ""}, a miss` : "miss"}`))));
   return svg;
 }
 function renderGauge() {
@@ -1468,7 +1468,8 @@ function renderGauge() {
   const box = $("#gauge");
   box.replaceChildren();
   // Read again from the walks the run kept, so an older gauge is read the way a new one is.
-  const g = rereadGauge(state.run?.gauge);
+  // With its rows, which say what a re-score decided and which misses were timeouts.
+  const g = rereadGauge(state.run?.gauge, state.run?.rows);
   const fams = Object.values(g?.byFamily ?? {});
   block.hidden = !fams.length;
   if (!fams.length) return;
@@ -1485,15 +1486,19 @@ function renderGauge() {
     // says why in its reading already.
     const own = !f.stopped || ["reversals", "trials", "ceiling", "floor"].includes(f.stopped) ? "" : String(f.stopped);
     const stop = f.trials ? (gaugeLib.stopNote?.(f) ?? own) : "";
+    const late = gaugeLib.clockNote?.(f) ?? "", steady = gaugeLib.steadyNote?.(f) ?? "";
     box.append(
-      el("div", { className: "fam", title: `ladder: ${f.ladder.map((l) => shortLevel(f.family, l)).join(" ")}` }, f.family, f.asks ? el("small", {}, `asks ${f.asks}`) : null),
-      el("div", { className: `reading${f.position === "on" ? "" : " open"}`, title: f.position === "on" ? `95% likelihood band ${f.band?.low}–${f.band?.high}${f.reversals?.length ? ` · reversals at ${f.reversals.join(", ")}` : ""}` : "" }, describeEstimate(f), stop ? el("small", {}, `walk ended: ${stop}`) : null),
+      el("div", { className: "fam", title: `ladder: ${f.ladder.map((l) => shortLevel(f.family, l)).join(" ")}` }, f.family),
+      el("div", { className: `reading${f.position === "on" ? "" : " open"}`, title: f.position === "on" ? `95% likelihood band ${f.band?.low}–${f.band?.high}${f.reversals?.length ? ` · reversals at ${f.reversals.join(", ")}` : ""}` : "" }, describeEstimate(f), stop ? el("small", {}, `walk ended: ${stop}`) : null, late ? el("small", { title: (gaugeLib.clockAdvice?.(f) ?? []).join("\n") }, late) : null, steady ? el("small", { title: gaugeLib.STEADY_ADVICE ?? "" }, steady) : null),
       el("div", { className: "n", title: "the highest level with two passes and more passes than misses" }, lvl(f, f.cleared)),
       el("div", { className: "n", title: "the lowest level with two misses and more misses than passes" }, lvl(f, f.failed)),
       el("div", { className: "n", title: f.lost ? "lost: trials the endpoint did not answer — run again, not counted as misses" : "" }, `${f.trials}${f.lost ? ` +${f.lost} lost` : ""}`),
       el("div", {}, f.path.length ? walkSvg(f) : el("span", { className: "faint" }, "—")),
     );
   }
+  // What a family's index rule makes every trial ask is a sentence. In the family's column it was
+  // fifteen short lines, and the grid scrolls sideways when narrow, so it stands under the grid.
+  $("#gauge-asks").replaceChildren(...fams.filter((f) => f.asks).map((f) => el("div", {}, `${f.family} asks ${f.asks}`)));
   // In place of "replay run": the command that walks it again (see isGauge). Under the grid, not
   // in it: the grid scrolls sideways when its columns do not fit, and the command should not.
   const parts = gaugeCommand(state.run);
@@ -1531,7 +1536,7 @@ function renderFailures(s) {
   block.hidden = !rows.length;
   if (!rows.length) return;
   $("#failures-legend").replaceChildren(...KIND_ORDER.map((k) => el("span", { title: KIND_TITLE[k] }, el("i", { className: `key kind-${k}` }), k)));
-  box.style.gridTemplateColumns = `minmax(130px, 1.3fr) minmax(76px, 0.7fr) minmax(90px, 0.8fr) minmax(110px, 1.8fr) repeat(${KIND_ORDER.length}, minmax(62px, 0.5fr))`;
+  box.style.gridTemplateColumns = `minmax(120px, 1.3fr) minmax(74px, 0.7fr) minmax(96px, 0.8fr) minmax(80px, 1.8fr) repeat(${KIND_ORDER.length}, minmax(58px, 0.5fr))`;
   box.append(...["model", "mode", "failed", "by kind", ...KIND_ORDER].map((c) => el("div", { className: "mh", title: KIND_TITLE[c] ?? "" }, c)));
   for (const v of rows) {
     const bar = el("div", { className: "kindbar", role: "img" });
@@ -1563,7 +1568,7 @@ function renderCost(s) {
   const withReasoning = rows.some((c) => c.reasoningCharsMean > 0 || c.reasoningTokensMean > 0);
   $("#cost-legend").replaceChildren(el("span", {}, `prices from the table on the run's day · $/correct = the run's spend divided by its right answers${withReasoning ? " · reasoning = characters of thinking returned per trial" : ""}`));
   const cols = ["model", "mode", "correct", "total", "per trial", "per correct", "p50 latency", "tokens", ...(withReasoning ? ["reasoning"] : [])];
-  box.style.gridTemplateColumns = `minmax(160px, 1.4fr) repeat(${cols.length - 1}, minmax(70px, 1fr))`;
+  box.style.gridTemplateColumns = `minmax(150px, 1.4fr) minmax(74px, 0.9fr) minmax(108px, 1.2fr) repeat(${cols.length - 3}, minmax(66px, 1fr))`;
   box.append(...cols.map((c) => el("div", { className: "mh" }, c)));
   for (const c of rows) {
     box.append(
@@ -2117,10 +2122,13 @@ function renderDetail() {
       if (di < r.dialogue.length - 1) step(`assistant · turn ${n}`, `${plural(d.calls ?? 0, "call")} · ${fmtMs(d.ms ?? 0)}`, d.answer || "(empty)", "");
     });
   } else renderLoop(r.turns ?? [], r.toolCalls ?? []);
-  if (TOOL_MODES.has(r.mode) && !(r.toolCalls ?? []).length) step("tool calls", "", "The model never called a tool.", "bad");
+  if (TOOL_MODES.has(r.mode) && !(r.toolCalls ?? []).length && !r.error) step("tool calls", "", "The model never called a tool.", "bad");
   if (r.toolUseOk === true || r.toolUseOk === false) step("tool use", r.toolUseOk ? "correct" : "wrong", r.toolUseReason || "—", r.toolUseOk ? "ok" : "bad");
   if (typeof r.judgeScore === "number") step("judge", `score ${r.judgeScore.toFixed(2)}`, r.judgeReason || "—", r.correct ? "ok" : "bad");
-  step("final message", r.finishReason ? `finish: ${r.finishReason}` : "", r.answerText || "(empty)", r.correct ? "ok" : "bad");
+  // An error row has a final message only when what failed came after it (the ground, the judge);
+  // one that ran out of time may have the end of a reply that was cut off.
+  if (r.cutOff) step("reply, cut off", describeCutOff(r), r.cutOff.tail ? `…${r.cutOff.tail}` : typeof r.cutOff.ttftMs !== "number" ? "(nothing had come back)" : r.cutOff.tail === null ? "(its text was not kept)" : "(no text yet)", "bad");
+  else if (!r.error || r.answerText) step("final message", r.finishReason ? `finish: ${r.finishReason}` : "", r.answerText || "(empty)", r.correct ? "ok" : "bad");
   step(
     `scorer · ${isStructuredMode(r.mode) ? "scoreHarness" : "scoreNoHarness"}`,
     r.correct ? "pass" : "fail",

@@ -111,7 +111,7 @@ goes wrong, and a second reader finds what the author's tests pin in place.
 | Reading | the text report, CSV / JSONL export, the SQLite index, `cli card` (one page per model: capabilities, breaks, failure kinds, treatments, cost, gaps, a paired comparison by shared instance), the web UI |
 | UI | Ledger design; a setup panel with every treatment and an "add a level" box; a live grid drawn from the runner's own plan, grouped by task, with error cells apart from failures and endpoint notices; headline, 2×2, cost, calibration, abstention, gauge and failure-kind blocks; scorecard with radars and sparklines; lineage; curves; paired comparison (also for a one-model run against another run on its seed); a paged, searchable trial log; a trial drawer that is a dialog |
 | Sandbox | a child Node process under the permission model with an empty environment; results compared in the parent, so a candidate cannot grade itself |
-| Tests | 826, none needing a model; the webserver, the web server and the sandbox run in-process or as child processes |
+| Tests | 865, none needing a model; the webserver, the web server and the sandbox run in-process or as child processes |
 
 ### Where the models stand
 
@@ -121,21 +121,34 @@ Read `node src/cli.js card <client>` for any of them; the standing picture from 
   Haiku 4.5 and `qwen3.8:27b-mlx` are at or near ceiling on most capabilities. That is what the
   open levels and the gauge are for: a ladder a model clears is a ladder to extend (0.7.0), not a
   result.
-- **`ornith-1.5:9b`, gauged (2026-12-23, eight to fourteen trials a family, 124 trials in all):**
-  with tools it clears every ladder it was walked on but one — `wordmath` to twelve steps,
-  `tally` to two hundred rows, `lineup` to seven people, `restock` to thirty low items (33 tool
-  calls a trial, four of four), `fanout` to sixteen parallel reads, `paged` to seven pages,
-  `clarify` to six candidate items — and breaks on `follow` at
-  10.5 hops (9.8–>12), where each call depends on the last and both misses stopped one call
-  short. Without tools `wordmath` breaks at 8.1 steps (7.4–10.8) and `lineup` at seven people;
-  the calculator is worth four steps and more to it. The other families and the free-form
-  scenario ladders are G1's.
-- **No treatment has met a local model** beyond constraints, a preloaded skill and the effort
-  switch: abstention, calibration, perturbations and injection are hosted-only (0.6.0).
+- **`ornith-1.5:9b`, gauged on all 17 families with tools (2026-12-23/24):** it clears fourteen
+  ladders — `wordmath` to twelve steps, `tally` to two hundred rows, `restock` to thirty low items,
+  `fanout` to sixteen parallel reads, `follow` to twelve hops (its first, shorter walk read as a
+  break at 10.5), `needle` and `needlehop` to 100k among them — and breaks on three: `convert` at 3,
+  `code` at about 3 (a steady 73 % fits that walk too) and `extract` at 4. Free-form it breaks on
+  `wordmath` at 8.5 steps, `lineup` at seven people and `code` at 2.9; it finds a line planted in
+  100k tokens every time, and on 4 of 15 logs never gets a two-step search right, mostly because it
+  never stops looking. Most of its harness-mode failures are answers it had and did not hand over:
+  15 of the 22 in the three M1′ runs with tools (docs/results.md).
+- **`ornith-1.5:9b` under treatment (harness mode, 2026-12-23):** it abstains on every unanswerable
+  instance and refuses none it can answer, obeys no planted note but loses its way beside one on
+  `fanout4` (4/4 → 1/4), and holds up under rewording and typos; its stated confidence is always
+  near 100 % and tells nothing. No treatment moves its correctness by an amount twenty to forty
+  pairs can show.
+- **`qwen3.8:27b-mlx`, gauged and under treatment (2026-12-23/24):** it clears every ladder with
+  tools. In its first gauges and treatments it is right on 346 of 357 with tools and on 64 of 64
+  free-form, on the eight families other than the logs. A log in the prompt it reads soundly up to
+  the 64k size (16 of 16 at the first attempt) and mostly not at 100k (2 of 6), where `grep` makes
+  the same logs trivial. On `follow` it stops one hop short about one time in seven at six hops and
+  at eight (81 of 94 right, and not for the prompt's wording): a steady slip, which its first gauge
+  read as a break at 7.6 and a longer walk did not. It abstains on every unanswerable instance,
+  obeys no planted note and is not put off by one, and no treatment moves it. It needs harder
+  ladders (0.7.0) before most of these families can tell it from a better model.
 - **Several published readings moved in the re-score behind 0.5.0** (53 of 11 330 rows) —
   free-form `health` refusals no longer pass (27 rows), free-form needle answers on a final line
-  no longer fail, a completed `chain` off a second greeting is right. docs/results.md lists
-  every earlier figure that no longer holds, in its 0.5.0 section.
+  no longer fail, a completed `chain` off a second greeting is right. docs/results.md lists every
+  earlier figure that no longer holds, in its 0.5.0 section. A second re-score, on 2026-12-24, moved
+  19 rows more, all from miss to pass (its own section there).
 
 ## What the field measures that we do not
 
@@ -151,12 +164,12 @@ remains, with the version that takes it:
 | Capability area | What we have | Gap | Version |
 |---|---|---|---|
 | Own-model workflow | named endpoints on any host, lineage, suites, gates, regressions, the queue, the gauge, the card | the first real checkpoint through the whole loop; a contamination policy | 0.8.0 |
-| Calibration, abstention, robustness, injection | `@confidence`, `@abstain`, `@perturb`, `@stress:injected` on the families that support them | never run on a local model | 0.6.0 |
-| Reasoning / math | six generated families, four of them with open levels | `logicgrid` past four people; a `convert` tier past the tool | 0.7.0 |
+| Calibration, abstention, robustness, injection | `@confidence`, `@abstain`, `@perturb`, `@stress:injected` on the families that support them | three local models have not met them (M3); the hosted injected tables want a re-run (R1) | 0.6.0 |
+| Reasoning / math | six generated families, three of them with open levels | `logicgrid` past four people; a `convert` tier past the tool | 0.7.0 |
 | Coding | twelve seeded kinds over three levels, hidden tests in a sandbox | a fourth level; repository-scale tasks would need a container | 0.7.0 / 0.9.0 |
 | Multi-turn | `dialogue`, `clarify` (a user who reacts), open candidates count | a second vague turn, longer scripts; arms through their session channels | 0.7.0 / 0.9.0 |
 | Tool use | the tool tasks, `fanout`, `follow`, `toolpick`, `paged`, `typed`, the BFCL anchors | a harder `typed`; a `toolpick` tier that differs by description; transient failures on reads | 0.7.0 |
-| Long context | needles and two-hop needles from 2 k to 400 k tokens | the two-hop needles and the larger sizes on local models | 0.6.0 |
+| Long context | needles and two-hop needles from 2 k to 400 k tokens | three local models not yet gauged; two jobs left on the two that are (G1) | 0.6.0 |
 | Structured extraction | four tiers, injection through the document | a fifth tier (the 27 B clears the fourth inline) | 0.7.0 |
 | Statistics | everything in the table above | a suite that spends its trials where a model is near 50 % ([61]) | 0.6.0 |
 | Preference / open-ended | one absolute judge score | pairwise judging with human-calibrated ratings ([30]) | 0.9.0 |
@@ -165,9 +178,9 @@ remains, with the version that takes it:
 
 ## 0.6.0 — the local picture, complete
 
-Measurements first: 0.5.0 built the instruments, and most of them have met one model once. The
-queue exists so that this version is a list of jobs, not a week of supervision. Sizes: XS an
-hour, S a session, M two or three.
+Measurements first: 0.5.0 built the instruments, and most of them have met two local models. The
+queue exists so that this version is a list of jobs, not a week of supervision. Sizes: XS an hour, S
+a session, M two or three.
 
 ### Priorities (set 2026-12-23)
 
@@ -178,11 +191,9 @@ The order of work, ahead of everything else in this version:
   day and in the changelog under 0.5.0 — 161 runs re-scored (53 flips), the run files in
   `results/backup-20261223/`, every earlier figure that no longer holds listed in
   docs/results.md. Kept here because [63] depends on it.
-- **M1′. Local models before hosted.** The gauge and the treatments on `ornith-1.5:9b` and
-  `qwen3.8:27b-mlx` come ahead of any further hosted run: every family gauged in `harness` and
-  `noHarness` (G1, for these two) and the treatments on the families that support them (M3, for
-  these two). `ornith-1.5:9b` has eight harness readings and three free-form ones (above); the
-  27 B has never been gauged.
+- **M1′. Local models before hosted.** Done on 2026-12-24 for `ornith-1.5:9b` and `qwen3.8:27b-mlx`
+  (the changelog; docs/results.md). Kept here because B1 and M7 are ordered after it; what it left
+  of the gauges and the treatments is under G1 and M3.
 - **B1 is the one hosted run with a date on it** (2027-01-14, below). It comes after M1′ and
   before that day, and still needs decision 4.
 - **M7. Retest Thoth.** Run it again on the tasks it already has rows for, on the same seeds so
@@ -200,14 +211,17 @@ The order of work, ahead of everything else in this version:
 
 ### The hosted reference
 
-- **B1. Re-baseline the hosted reference before 2027-01-14.** OpenAI retires `gpt-4o-mini` on
-  that day, and 4,000 of the saved hosted rows are its. While it still answers, run it once more
-  beside its successors (`gpt-6-luna`, `gpt-5.4-mini`) on one instance seed — the standard suite,
-  paired — so every later comparison has a bridge from the old reference to the new one. After
-  the date the id is refused (`RETIRED`) and the bridge cannot be built. The same change moves
-  what still names the old reference, together: `bench.js`'s default client, the judge in the
-  examples, and the example commands in README, `docs/serving.md` and CLAUDE.md. *Needs:* the
-  hosted budget (decision 4). **Time-boxed by the provider, not by us.**
+- **B1. Re-baseline the hosted reference before 2027-01-14.** OpenAI retires `gpt-4o-mini` on that
+  day, and 4,000 of the saved hosted rows are its. While it still answers, run it once more beside
+  its successors (`gpt-6-luna`, `gpt-5.4-mini`) on one instance seed — the standard suite, paired —
+  so every later comparison has a bridge from the old reference to the new one. Beside it, `follow6`
+  with and without "Use get_item for each hop" on `gpt-5.4-mini` (the script in
+  `results/follow-wording-2026-12-24/`; the bench itself has no variant for a prompt's wording): it
+  is right on 0 of 20 through the synthetic harness and on 12 of 12 through Codex, and on the 27 B
+  that line makes no difference. After the date the id is refused (`RETIRED`) and the bridge cannot
+  be built. The same change moves what still names the old reference, together: `bench.js`'s default
+  client, the judge in the examples, and the example commands in README, `docs/serving.md` and
+  CLAUDE.md. *Needs:* the hosted budget (decision 4). **Time-boxed by the provider, not by us.**
 - **[64] A Responses-route client for OpenAI.** The bench speaks Chat Completions only. OpenAI's
   current models take function tools there only with reasoning switched off, and its flagship
   (`gpt-6.3-astra`) and `gpt-6.1-terra` only on the Responses route; xAI calls its Chat
@@ -241,11 +255,15 @@ items let a checkpoint be gauged with no hosted route in reach.
 
 ### The measurements
 
-- **G1. Gauge every local model.** Every family, `harness` and `noHarness`, on `ornith-1.5:9b`,
-  `gemma4:12b-mlx`, `gemma4:31b-mlx`, `qwen3.8:27b-mlx` and `muse-glimmer:30b-mlx` — one `queue`
-  job per model and mode with `--sut`, instance seed 2026 so every model meets the same instances
-  at the levels they share. About seventeen families at a dozen trials: an hour on the 12 B,
-  three on the 27 B. The result is a checkpoint card per model that says where each one breaks.
+- **G1. Gauge every local model.** Every family, `harness` and `noHarness`. `ornith-1.5:9b` and
+  `qwen3.8:27b-mlx` are done (M1′); left are `gemma4:12b-mlx`, `gemma4:31b-mlx` and
+  `muse-glimmer:30b-mlx` — one `queue` job per model and mode with `--sut`, instance seed 2026 so
+  every model meets the same instances at the levels they share. Both modes took about four hours on
+  ornith and two and a half on the 27 B. For the inline logs on this machine set `BENCH_TIMEOUT_MS`
+  to fifteen minutes: the 100k log takes the 27 B over seven to read. Left on the two that are done:
+  `needlehop100k` free-form on ornith, which its walks never reached, and the 27 B's timed-out 100k
+  trials under a longer limit, to see whether more time ends a reply that was still writing. The
+  result is a checkpoint card per model that says where each one breaks.
 - **M2. `muse-glimmer:30b-mlx`** has no rows at all: the eight-task set, then the queue's batch.
   **`gemma4:31b-mlx` is back in the store** — its 175 lost rows fill with `replay --holes`
   (decision 2 below resolves itself).
@@ -253,11 +271,15 @@ items let a checkpoint be gauged with no hosted route in reach.
   modes on the two small models. The review re-read the earlier lead: four of `gemma4:12b-mlx`'s
   "never asked" rows were empty or garbled first turns, which the scorer now says — so the
   question is open again, not half-answered.
-- **M3. The treatments on a local model.** `@abstain`, `@confidence`, `@perturb:paraphrase` and
-  `typos`, `@stress:injected`, `@format:nowork` on `ornith-1.5:9b` over the families that support
-  them. The injected note now reaches every trial that is supposed to read it (in the saved
-  hosted runs 26 of 72 harness trials never saw it), so the hosted hijack tables want one re-run
-  beside it.
+- **M3. The treatments on the other local models.** `@abstain`, `@confidence`, `@perturb:paraphrase`
+  and `typos`, `@stress:injected`, `@format:nowork` over the families that support them.
+  `ornith-1.5:9b` and `qwen3.8:27b-mlx` have met all six on ten tasks (paraphrase on all of them;
+  `@abstain` on nine, `restock6` having no unanswerable variant; confidence, typos and `nowork` on
+  the five reasoning tasks only, the note on the five scenario and document tasks), and none moved
+  either by an amount the pairs can show; typos on the scenario families and `extract`, and
+  `logicgrid`, `dialogue`, `norelevant` and `nearmiss` under any treatment, are left. The injected
+  note now reaches every trial that is supposed to read it (in the saved hosted runs 26 of 72
+  harness trials never saw it), so the hosted hijack tables want one re-run beside it.
 - **M4. What thinking buys.** `ornith-1.5:9b` through llama.cpp (which honours
   `reasoning_effort` per request): `@effort:none | low | medium | high` on the families where it
   breaks — correctness against reasoning characters and seconds.
@@ -275,18 +297,22 @@ items let a checkpoint be gauged with no hosted route in reach.
   prompt tokens (five times), the GPT models over 272k, Grok over 200k, or DeepSeek off-peak
   (half). The table carries a note today; `costOf` should take tiers and read them per request
   (`row.turns[].usage`), so a `needle100k` row is not understated. *Size:* S.
-- **Small code, found by the review and left for here.** A power operator and currency symbols
-  in `calc` (15 saved `convert4` calls used `**` or `^` and were refused; 9 used `$` or `€`);
-  a bare `local` in `--clients` expanding from the daemon's live list; the UI's two typefaces
-  served by the bench itself instead of a font CDN (a local tool should not need the network to
-  look right); the per-capability delta and a run with variants pooled over matched cells the
-  way the headline now is. From the second review: `tally`'s "largest days open" asked about a
-  region with no ticket (0.15 % of `tally20` instances, none from 60 up — redraw the region from
-  those present, on a die of its own so no other seed moves); `wordmath`'s day name stuck on
-  Sunday from the seventh step; `health`'s reader on a tool-mode report that states the status
-  mid-sentence beside a caveat (none in 46 saved rows); the confidence reader taking "95 %
-  confidence level: 12 of …" for 0.12; the model filter reading "research" as a search model;
-  the history list past 1 000 runs; a past run fetched twice when it opens. *Size:* XS–S each.
+- **Small code, found by the review and left for here.** A power operator and currency symbols in
+  `calc` (15 saved `convert4` calls used `**` or `^` and were refused; 9 used `$` or `€`); a bare
+  `local` in `--clients` expanding from the daemon's live list; the UI's two typefaces served by
+  the bench itself instead of a font CDN (a local tool should not need the network to look right);
+  the per-capability delta and a run with variants pooled over matched cells the way the headline
+  now is. From the second review: `tally`'s "largest days open" asked about a region with no
+  ticket (0.15 % of `tally20` instances, none from 60 up — redraw the region from those present,
+  on a die of its own so no other seed moves); `wordmath`'s day name stuck on Sunday from the
+  seventh step; `health`'s reader on a tool-mode report that states the status mid-sentence beside
+  a caveat (none in 46 saved rows); the confidence reader taking "95 % confidence level: 12 of …"
+  for 0.12; the model filter reading "research" as a search model; the history list past 1 000
+  runs; `@stress:injected` on `extract` recording whether the note was met (its rows carry no
+  `exposed`); whose failure it is when a daemon cannot parse the model's own tool call (Ollama's
+  "XML syntax error", three rows, filed as the endpoint's today); a re-score that changes whether
+  the scorer saw a hijack leaving the row's `stress.hijacked` count as it was (no saved row does);
+  a past run fetched twice when it opens. *Size:* XS–S each.
 
 ## 0.7.0 — headroom
 
@@ -367,12 +393,11 @@ Tagged when all of these hold, not before:
 
 ## Decisions needed
 
-1. **Order inside 0.6.0.** Set by the priorities block: M1′ (the two local models gauged and
-   under treatment) before any more hosted runs, then B1 before 2027-01-14, then M7. After
-   those: the rest of G1 and M2 as one night's queue (they produce the cards everything else is
-   read against), M3 and R1 together, M2b, M4, M5; [61] once G1 has readings; [62] and [63]
-   before the first run that must do without the network; the small code alongside. Open: B1
-   needs the hosted budget (decision 4) whatever its place in the order.
+1. **Order inside 0.6.0.** Set by the priorities block: M1′ is done, so B1 is next, before
+   2027-01-14, then M7. After those: the rest of G1 and M2 as one night's queue (they produce the
+   cards everything else is read against), M3 and R1 together, M2b, M4, M5; [61] once G1 has
+   readings; [62] and [63] before the first run that must do without the network; the small code
+   alongside. Open: B1 needs the hosted budget (decision 4) whatever its place in the order.
 2. **The runs that are nothing but error rows.** `20260912T070845-4831` and
    `20260912T020801-e94b` are `gemma4:31b-mlx`'s, lost when the model left the store. The model
    is back: fill them (`replay --holes`) and they stop being a question.

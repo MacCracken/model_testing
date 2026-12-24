@@ -22,11 +22,12 @@ import "./env.js";
 import { families as allFamilies, capabilityMap, levelMap } from "./tasks/registry.js";
 import { resolveClients, endpointsFor, whyUnresolved } from "./providers/index.js";
 import { runTrial, summarize, isStructuredMode, MODE_NAMES, trialKey } from "./runner.js";
-import { runGauge, describeGauge, describeEstimate, stopNote, unfinishedFamilies, GAUGE_DEFAULTS } from "./gauge.js";
+import { runGauge, describeGauge, describeEstimate, notesBeside, unfinishedFamilies, GAUGE_DEFAULTS } from "./gauge.js";
 import { preflight, checkClientWith } from "./preflight.js";
 import { resolve } from "node:path";
 import { newRunId, saveRun, resultsRoot } from "./results.js";
 import { pricingFor } from "./prices.js";
+import { describeCutOff } from "./failures.js";
 import { benchVersions } from "./version.js";
 import { thermalState, sampleEnvironment } from "./thermal.js";
 import { lineageOf } from "./lineage.js";
@@ -206,8 +207,8 @@ export async function gaugeMain(argv, { log = console.log, error = console.error
       if (ev.type === "family-start") log(`walk  ${ev.family}: ${ev.ladder.join(" ")}${ev.asks ? `\n      ${ev.family} asks ${ev.asks}` : ""}`);
       else if (ev.type === "trial") {
         const r = ev.result;
-        log(`${r.error ? "ERR " : r.correct ? "PASS" : "FAIL"}  ${String(r.task).padEnd(14)} ${String(r.latencyMs ?? 0).padStart(7)}ms  ${r.error ? `error: ${r.error}${ev.counted ? " — counted as a miss" : ev.refused ? " — refused, not an outage: the walk ends here" : " — not counted, trying again"}` : r.reason ?? ""}`);
-      } else if (ev.type === "family-done") { const stop = stopNote(ev.result); log(`      ${ev.family}: ${describeEstimate(ev.result)}${stop && ev.result.trials ? ` [${stop}]` : ""}`); }
+        log(`${r.error ? "ERR " : r.correct ? "PASS" : "FAIL"}  ${String(r.task).padEnd(14)} ${String(r.latencyMs ?? 0).padStart(7)}ms  ${r.error ? `error: ${[r.error, describeCutOff(r)].filter(Boolean).join(" — ")}${ev.counted ? " — counted as a miss" : ev.refused ? " — refused, not an outage: the walk ends here" : " — not counted, trying again"}` : r.reason ?? ""}`);
+      } else if (ev.type === "family-done") { const beside = notesBeside(ev.result).join("; "); log(`      ${ev.family}: ${describeEstimate(ev.result)}${beside ? ` [${beside}]` : ""}`); }
     },
   });
   signals.off("SIGINT", onSignal);

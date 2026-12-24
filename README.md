@@ -36,7 +36,7 @@ output.
 | `lookup` | api-call | Three server-minted random ids. **Tool-essential**: there is nothing to memorize, so free text floors at 0 and truth is whatever the tool returned during the trial. |
 | `regex` | tool-reasoning | Which of six strings match an anchored regex, with a correct `regex_match` tool and a `word_count` decoy. Tests tool *selection* and typed arguments, not just firing. |
 | `chain` | multi-step | Greet alice, then greet the id that came back, and report the second greeting. The second call depends on the first; the id is random, so nothing but the chain produces the answer. |
-| `wordmath2` / `wordmath4` / `wordmath6` | reasoning · generated | A multi-step stock word problem minted per trial from the run's instance seed; one integer answer. With tools, a calculator — does a tool fix the arithmetic? |
+| `wordmath2` / `wordmath4` / `wordmath6` | reasoning · generated | A multi-step stock word problem minted per trial from the run's instance seed; one integer answer (on the library's problems with a halving, two are right: the books moved to storage counted or not). With tools, a calculator — does a tool fix the arithmetic? |
 | `convert1` / `convert2` / `convert3` / `convert4` | reasoning · generated | Unit conversions with exact factors and a stated rounding: one quantity in another unit; a rate in another pair of units; three steps ending in a whole number (a tank filled by a hose, a lift limit against boxes in pounds, a trip at a speed in other units, fuel at miles per gallon); and what the converter cannot do alone (a temperature difference, litres per 100 km against miles per gallon, a density through a cubed length factor, a cube's capacity). With tools, an exact `convert` and a calculator — is the miss in the factor, the arithmetic, or the understanding of when not to trust the tool? |
 | `datecalc1` / `datecalc3` | reasoning · generated | Calendar arithmetic minted per trial: a date and weekday after N days, or a posting time plus three durations. With tools, a date calculator. |
 | `logicgrid3` / `logicgrid4` | reasoning · generated | A pet-and-drink deduction puzzle, unique and minimal by construction, minted per trial. No tools: the harness is the structured mode. |
@@ -306,24 +306,35 @@ and the same at a highest or lowest level that is not an end of the ladder — a
 started low — is a bound from the levels it visited, `breaks above 4 (2/2 there; not walked
 higher)`, never a claim about rungs it did not try. (A walk that fails its lowest level and holds
 its highest is read by the curve alone.) Beside the reading stand the plain highest level cleared
-and lowest level failed, and why the walk ended when that was not one of its own rules. A saved
-gauge is read again from the walk it kept wherever it is shown, so `show`, the UI and the card
-give an older one today's reading.
+and lowest level failed, and why the walk ended when that was not one of its own rules. A break also
+gets "or no break: a steady 67% right fits this walk too" when one pass rate for every level
+explains the walk about as well: one miss turns a walk back, so a model that slips one time in seven
+at every level reads as breaking somewhere in a third of default walks (docs/results.md has the
+simulation). `--trials 24 --reversals 8` brings that to about one in eight for some four trials
+more. A saved gauge is read again from the walk it kept wherever it is shown, so `show`, the UI and
+the card give an older one today's reading.
 
-A gauge walks one client; without `--families a,b` it walks every family that declares the mode
-and has more than one level. `--mode` picks the mode (harness unless given), `--budget <minutes>`
-ends every walk at a deadline, `--start family=level` says where one begins (a rung of its
-ladder; the middle otherwise) and `--parallel` walks families side by side. Trial *n* at a level
-is minted from the instance seed, the level's task name and *n*, so two checkpoints gauged on
-the same `--instance-seed` meet the same instances at the levels they share. A family whose task
-picks its question from the trial number says which trials a walk runs: `needle` walks trials 1,
-4, 7 … of each size, so every trial asks for the one planted line and the walk follows the size
-of the log, not the kind of question (the gauge's header says so; `needlehop` asks one kind
-anyway). An error row that is not a timeout is not a miss — the trial is run again, and three in
-a row end that family and leave the run `partial` (exit 2); a timeout is a miss. A request the
-route refuses (a 400: a prompt past its context window, a parameter it does not take) is neither:
-asking again would get the same answer, so it is asked once, that family's walk ends there and
-reads as far as it got, the refusal is in the run's warnings, and the run is not `partial`.
+A gauge walks one client; without `--families a,b` it walks every family that declares the mode and
+has more than one level. `--mode` picks the mode (harness unless given), `--budget <minutes>` ends
+every walk at a deadline, `--start family=level` says where one begins (a rung of its ladder; the
+middle otherwise) and `--parallel` walks families side by side. Trial *n* at a level is minted from
+the instance seed, the level's task name and *n*, so two checkpoints gauged on the same
+`--instance-seed` meet the same instances at the levels they share. A family whose task picks its
+question from the trial number says which trials a walk runs: `needle` walks trials 1, 4, 7 … of
+each size, so every trial asks for the one planted line and the walk follows the size of the log,
+not the kind of question (the gauge's header says so; `needlehop` asks one kind anyway). An error
+row that is not a timeout is not a miss — the trial is run again, and three in a row end that family
+and leave the run `partial` (exit 2). A timeout is a miss, and the reading says how many there were
+and how far the replies had got. `2 of 2 misses timed out, before a first token` is a server that
+sent nothing in the whole request limit — a laptop still reading a long prompt, or a hosted route
+that does not show its model thinking: before calling that level the model's limit, walk it again
+with a longer `BENCH_TIMEOUT_MS`. `… still writing` is a model that had read its prompt and did not
+stop: `show <run> --trial <n>` prints the end of what it was writing, and is the place to look
+before giving it more time (three trials that got fifteen minutes instead of five ran out of those
+too). A request the route refuses (a 400: a prompt past its context window, a parameter it does not
+take) is neither: asking again would get the same answer, so it is asked once, that family's walk
+ends there and reads as far as it got, the refusal is in the run's warnings, and the run is not
+`partial`.
 
 A gauge is saved as an ordinary run — `config.gauge`, `run.gauge`, `planned` (the walk's trials
 in the order it ran them), each row tagged `gauge: { family, level, step, visit, counted }`, with
@@ -452,25 +463,26 @@ behind an apostrophe; `--raw` leaves the bytes as recorded. The cells CSV (`--ce
 `scored` and `errors`, and its rates and latencies are over the scored trials.
 
 **Runs that can be left alone.** Before it writes anything a run asks what it needs: each model's
-endpoint (is the model listed, does a plain request come back), the webserver when a selected
-task runs against it (`server: true` on the task), and the local copy of the public set behind
-every selected anchor task (`anchors fetch`). A no ends it there with no run file — exit code 2
-from the CLI, the reasons on the page from the web launcher; `--no-preflight` runs anyway (the
-CLI only). Mid-run, three transport errors in a row from one endpoint — or from the webserver —
-make the matrix check again at once and after 30 s, 2 min and 5 min (`--endpoint-waits
-30,120,300`): back up, it goes on; still down, the trials that needed it are skipped rather than
-written as error rows, the run is saved as `partial` and the exit code is 2. A model that times
-out is not an outage and never trips this. Every error row says whose failure it was (`errorKind`: transport, timeout, cancelled,
-request, bench — also a column in the index), and an error row is a trial with no answer, not a
-wrong one: every rate, delta, curve and latency figure is over the scored rows, with the errors
-counted beside them (`2/2 correct (100.0%), 2 error rows`; `scored` and `errors` in the summary
-and the cells CSV). Trials run breadth first — trial 1 of every cell, then trial 2 — so a time
-box or an outage costs every cell its last trials rather than the last families all of theirs.
-What a run is left without is a **hole**: `replay <run> --holes` runs exactly those again on the
-same seeds as a run parented to it (`fill of …`), skipping any hole another run has closed since,
-and `holes` shows the coverage over the whole index with the commands that close the gaps. A fill
-is read as part of the run it fills: the trends, the regression flags and `gate <run>` count the
-two as one measurement, and `show` / `export --with-fills` print them that way.
+endpoint (is the model listed, does a plain request come back), the webserver when a selected task
+runs against it (`server: true` on the task), and the local copy of the public set behind every
+selected anchor task (`anchors fetch`). A no ends it there with no run file — exit code 2 from the
+CLI, the reasons on the page from the web launcher; `--no-preflight` runs anyway (the CLI only).
+Mid-run, three transport errors in a row from one endpoint — or from the webserver — make the matrix
+check again at once and after 30 s, 2 min and 5 min (`--endpoint-waits 30,120,300`): back up, it
+goes on; still down, the trials that needed it are skipped rather than written as error rows, the
+run is saved as `partial` and the exit code is 2. A model that runs into the bench's own clock is
+not an outage and never trips this; a gateway that gives up itself (`HTTP 504`, a "timed out" in the
+middle of a stream) is one. Every error row says whose failure it was (`errorKind`: transport,
+timeout, cancelled, request, bench — also a column in the index), and an error row is a trial with
+no answer, not a wrong one: every rate, delta, curve and latency figure is over the scored rows,
+with the errors counted beside them (`2/2 correct (100.0%), 2 error rows`; `scored` and `errors` in
+the summary and the cells CSV). Trials run breadth first — trial 1 of every cell, then trial 2 — so
+a time box or an outage costs every cell its last trials rather than the last families all of
+theirs. What a run is left without is a **hole**: `replay <run> --holes` runs exactly those again on
+the same seeds as a run parented to it (`fill of …`), skipping any hole another run has closed
+since, and `holes` shows the coverage over the whole index with the commands that close the gaps. A
+fill is read as part of the run it fills: the trends, the regression flags and `gate <run>` count
+the two as one measurement, and `show` / `export --with-fills` print them that way.
 
 **The queue.** A night of runs is a list of jobs. `node src/cli.js queue add <a cli line>` (or
 `add --file jobs.txt`: one job per line, a line that starts with `#` is a comment) appends one —
@@ -651,9 +663,11 @@ Requests stream by default, which is how the bench measures **time to first toke
 records `ttftMs` (first token of any kind, reasoning included) and `ttfaMs` (first answer token —
 content or a tool call); the report and the UI show their medians. For real-harness arms the same two
 fields are **event-level**: the arrival of the harness's first visible action (a message or tool
-call) and of its final answer, read off its streamed output. `BENCH_TIMEOUT_MS` sets the
-per-request timeout (five minutes for a local endpoint and two for a hosted route when unset); a
-real-harness arm is timed per trial instead, by `ARM_TIMEOUT_MS` (five minutes when unset).
+call) and of its final answer, read off its streamed output. `BENCH_TIMEOUT_MS` sets the per-request
+timeout (five minutes for a local endpoint and two for a hosted route when unset), and a request
+that runs into it leaves on its row how far the reply had got: when its first token came, if one
+did, how much it had written, and the end of it; a real-harness arm is timed per trial instead, by
+`ARM_TIMEOUT_MS` (five minutes when unset).
 
 ## Providers
 
@@ -780,16 +794,19 @@ Tasks carry an `eval` block with:
 Scorers receive a third argument, `{ judge, mode }`; a task that needs the judge (`eval.needsJudge`)
 calls it and returns its verdict alongside `correct` and `reason`.
 
-Every task but `explain` is scored against ground truth by code; `explain` is graded by an LLM
-judge that is handed the ground truth (status, uptime in human units) and a rubric, and returns a
-score in 0..1 with a one-sentence reason. A trial passes at 0.75. Pick the judge with `--judge
+Every task but `explain` is scored against ground truth by code; `explain` is graded by an LLM judge
+that is handed the ground truth (status, uptime in human units) and a rubric, and returns a score in
+0..1 with a one-sentence reason. A trial passes at 0.75. Pick the judge with `--judge
 provider:model` (or `BENCH_JUDGE` in `.env`, or the judge select under the UI's Settings); it is
-recorded in the run, and each row keeps the judge's score and reason. A run without a judge
-skips a judged task with a warning that says why, spending no model call on it; a reply from the
-judge with no numeric score, or one outside 0..1, is an error row rather than a verdict. Scorers
-judge content, not wrappers: a list returned under `results`, `data` or the schema's own `items`
-key scores the same as a bare array, while `schemaValid` still records whether the shape matched
-exactly.
+recorded in the run, and each row keeps the judge's score and reason. A run without a judge skips a
+judged task with a warning that says why, spending no model call on it; a reply from the judge with
+no numeric score, or one outside 0..1, is an error row rather than a verdict. Scorers judge content,
+not wrappers: a list returned under `results`, `data` or the schema's own `items` key scores the
+same as a bare array, while `schemaValid` still records whether the shape matched exactly. A
+structured reply is read for its first JSON value, a fenced block before the prose around it; when
+that value is incomplete (not the kind asked for, or missing a required field) and a later one in
+the reply fits the schema, the later one is the answer — a model that writes its working as one
+object and the whole answer as the next has answered.
 
 Note that the two scorers are **not equally strict by construction**, and shouldn't be read as
 if they were: `health` checks status *and* the real uptime in harness mode, but only the status

@@ -61,12 +61,12 @@ export function newStaircase({ ladder, start = null, up = GAUGE_DEFAULTS.up, max
       const visit = (seen.get(level) ?? 0) + 1;
       return { level, rung, index: instance(visit), visit };
     },
-    record(correct) {
+    record(correct, { timedOut = false } = {}) {
       if (stopped) return;
       const level = ladder[rung];
       const visit = (seen.get(level) ?? 0) + 1;
       seen.set(level, visit);
-      trials.push({ level, rung, index: instance(visit), correct: !!correct });
+      trials.push({ level, rung, index: instance(visit), correct: !!correct, ...(timedOut ? { timedOut } : {}) });
       let move = 0;
       if (correct) {
         streak++;
@@ -98,6 +98,7 @@ export function newStaircase({ ladder, start = null, up = GAUGE_DEFAULTS.up, max
 
 const logistic = (x, x0, k) => 1 / (1 + Math.exp(k * (x - x0)));
 const SLOPES = [0.75, 1, 1.5, 2, 3, 4, 6];
+const PULL = 0.02; // what a unit of slope costs a fit
 
 // How well every crossing on the grid explains the points, each under the slope that does best
 // there: [{ x0, k, ll }], x0 from one rung under the ladder to one over it. The curve falls with
@@ -108,7 +109,7 @@ function profile(points, rungs) {
   for (let x0 = -1; x0 <= top + 1 + 1e-9; x0 += 0.05) {
     let best = null;
     for (const k of SLOPES) {
-      let ll = -0.02 * k; // the pull: of two fits that explain the data alike, the gentler slope
+      let ll = -PULL * k; // of two fits that explain the data alike, the gentler slope
       for (const p of points) {
         const pr = Math.min(1 - 1e-9, Math.max(1e-9, logistic(p.rung, x0, k)));
         ll += Math.log(p.correct ? pr : 1 - pr);
@@ -175,6 +176,11 @@ const BAND_DROP = 1.92;
  * `cleared` is the highest level with two passes and more passes than misses, `failed` the lowest
  * level with two misses and more misses than passes — the plain reading beside the fitted one.
  * `levels` are the tallies with their bands, `reach` the lowest and highest level visited.
+ *
+ * `steady` is the pass rate (in percent) that would explain a walk read as "on" about as well with
+ * no break at all — within the same 1.92 units of the fitted curve — or null when none does. A walk
+ * steps down after a single miss, so a model that slips one time in seven at every level is turned
+ * back wherever its slips fall, and about a third of its walks read as breaking somewhere.
  */
 export function estimateOf(trials, ladder) {
   const scored = trials.filter((t) => typeof t.correct === "boolean" && ladder.includes(t.level));
@@ -203,6 +209,12 @@ export function estimateOf(trials, ladder) {
   const read = Math.min(hi.rung, Math.max(lo.rung, fit.x0)); // past the levels visited the crossing is a bound: the level it is past
   const lowX = Math.min(inside[0].x0, fit.x0, read), highX = Math.max(inside[inside.length - 1].x0, fit.x0, read);
 
+  // One rate for every level, with no break in it, against the curve: a rate over one half only, since
+  // under it the model is past its limit everywhere.
+  const right = scored.filter((t) => t.correct).length, rate = right / scored.length;
+  const flat = (right ? right * Math.log(rate) : 0) + (right < scored.length ? (scored.length - right) * Math.log(1 - rate) : 0);
+  const steady = position === "on" && rate > 0.5 && fit.ll + PULL * fit.k - flat < BAND_DROP ? Math.round(100 * rate) : null;
+
   const cleared = [...levels].reverse().find((l) => l.correct >= 2 && l.correct > l.runs - l.correct)?.level ?? null;
   const failed = levels.find((l) => l.runs - l.correct >= 2 && l.runs - l.correct > l.correct)?.level ?? null;
   const round = (v) => Math.round(v * 10) / 10;
@@ -214,6 +226,7 @@ export function estimateOf(trials, ladder) {
     slope: fit.k,
     band: { low: round(levelAt(ladder, lowX)), high: round(levelAt(ladder, highX)), openLow: lowX < -1e-9, openHigh: highX > top + 1e-9 },
     position,
+    steady,
     cleared,
     failed,
     reach: { low: lo.level, high: hi.level },
@@ -221,15 +234,39 @@ export function estimateOf(trials, ladder) {
 }
 
 /**
+ * What a row says of the clock, as a step keeps it: false for a trial that was answered, else
+ * "writing" — the model had begun its reply and was not done — or "reading", nothing had come back
+ * yet, and plain true where the row does not say (an arm's, or one saved before it was recorded).
+ */
+function clockOf(row) {
+  if (!row.error || (row.errorKind ?? errorKindOf(row.error)) !== "timeout") return false;
+  if (!row.cutOff) return true;
+  return typeof row.cutOff.ttftMs === "number" ? "writing" : "reading";
+}
+
+/**
  * A saved gauge read again with today's `estimateOf`: every family's reading is recomputed from
  * the walk it kept (`path`), as a summary is recomputed from rows — so a change in how a walk is
  * read reaches every saved gauge, and two surfaces never disagree about one.
  */
-export function rereadGauge(gauge) {
+export function rereadGauge(gauge, rows = null) {
   if (!gauge?.byFamily) return gauge ?? null;
   const byFamily = {};
+  // With `rows` (a re-score), each step takes the verdict its row carries now. The levels stay the
+  // ones walked: a verdict that moved would have sent the next trial elsewhere, and that trial was
+  // never run — the reading is of the trials there are.
+  // The rows also say which misses were timeouts, which a walk saved before its steps did does not.
+  const verdict = new Map();
+  for (const r of rows ?? []) if (r.gauge && r.gauge.counted !== false && !r.gauge.lost && !r.gauge.refused) verdict.set(`${r.gauge.family}|${r.gauge.step}`, { correct: !!r.correct, timedOut: clockOf(r) });
   for (const [family, f] of Object.entries(gauge.byFamily)) {
-    byFamily[family] = Array.isArray(f.path) && Array.isArray(f.ladder) ? { ...f, ...estimateOf(f.path, f.ladder) } : f;
+    if (!Array.isArray(f.path) || !Array.isArray(f.ladder)) { byFamily[family] = f; continue; }
+    const path = f.path.map((s, i) => {
+      const now = verdict.get(`${family}|${i + 1}`);
+      if (!now || (now.correct === s.correct && now.timedOut === (s.timedOut ?? false))) return s;
+      const { timedOut: _timedOut, ...step } = s;
+      return { ...step, correct: now.correct, ...(now.timedOut ? { timedOut: now.timedOut } : {}) };
+    });
+    byFamily[family] = { ...f, path, ...estimateOf(path, f.ladder) };
   }
   return { ...gauge, byFamily };
 }
@@ -315,7 +352,7 @@ export async function runGauge({ client, families, mode = "harness", instanceSee
       }
       infra = 0;
       row.gauge.counted = true;
-      stairs.record(!!row.correct);
+      stairs.record(!!row.correct, { timedOut: clockOf(row) });
       onEvent?.({ type: "trial", family: fam.family, level: step.level, result: row, counted: true });
     }
     if (stairs.stopped === "cancelled" || stairs.stopped === "budget") partial = partial || stairs.stopped === "cancelled";
@@ -354,6 +391,50 @@ const fmtLevel = (v) => (v === null || v === undefined ? "—" : Number.isIntege
 export function stopNote(r) {
   if (!r?.stopped || ["reversals", "trials", "ceiling", "floor"].includes(r.stopped)) return "";
   return r.stopped === "refused" && r.refused ? `refused at ${fmtLevel(r.refused.level)}: ${capText(r.refused.error, 100)}` : String(r.stopped);
+}
+
+/** What a reading decided by timeouts is worth, and what to do about it: under the table, and on the page. */
+export const CLOCK_ADVICE = "a timeout is a miss, but the reading it decided is of the serving speed too: walk again with a longer limit (BENCH_TIMEOUT_MS for a request, ARM_TIMEOUT_MS for a harness arm's trial) to see where the model itself breaks";
+
+/** The same for a reply that was under way: more time is not the first thing to try. */
+export const WRITING_ADVICE = "a model still writing when the clock ran out had read its prompt and had not stopped: see what it was writing (show <run> --trial <n>) before giving it longer — one that goes round in circles does so at any limit";
+
+/**
+ * How many of a walk's misses were timeouts: "2 of 2 misses timed out", or empty. A timeout is a
+ * miss — no answer came in the time given — but it is the clock's as much as the model's: a slow
+ * endpoint reading a long prompt can run out of time before the first token, and the same model may
+ * pass there under a longer limit. Where the rows say how far the reply had got, so does the note:
+ * "before a first token" is that slow endpoint, "still writing" is a model that did not stop. Every
+ * surface prints it beside the reading it helped decide.
+ */
+export function clockNote(r) {
+  const misses = (r?.path ?? []).filter((t) => !t.correct);
+  const late = misses.filter((t) => t.timedOut);
+  if (!late.length) return "";
+  const how = [["writing", "still writing"], ["reading", "before a first token"]].map(([was, words]) => {
+    const n = late.filter((t) => t.timedOut === was).length;
+    return n ? `${n === late.length ? "" : `${n} `}${words}` : "";
+  }).filter(Boolean).join(" and ");
+  return `${late.length} of ${misses.length} ${misses.length === 1 ? "miss" : "misses"} timed out${how ? `, ${how}` : ""}`;
+}
+
+/** The advice a walk's timeouts call for: for a slow reader, for a model that does not stop, for both, or none. */
+export function clockAdvice(r) {
+  const late = (r?.path ?? []).filter((t) => !t.correct && t.timedOut);
+  return [late.some((t) => t.timedOut !== "writing") ? CLOCK_ADVICE : "", late.some((t) => t.timedOut === "writing") ? WRITING_ADVICE : ""].filter(Boolean);
+}
+
+/** What to do about a break the walk cannot tell from a steady slip rate. */
+export const STEADY_ADVICE = "one miss turns a walk back, so a model that slips now and then at every level can read as breaking at one: walk again with --trials 24 --reversals 8, or run two levels at a fixed count, before taking that level for its limit";
+
+/** "or no break: a steady 75% right fits this walk too", when it does (`steady` in estimateOf); else empty. */
+export function steadyNote(r) {
+  return Number.isFinite(r?.steady) ? `or no break: a steady ${r.steady}% right fits this walk too` : "";
+}
+
+/** Everything that belongs beside a reading: why the walk was cut, its timeouts, a break it cannot show. */
+export function notesBeside(r) {
+  return [r?.trials ? stopNote(r) : "", clockNote(r), steadyNote(r)].filter(Boolean); // a family with no trial says why in its reading already
 }
 
 /**
@@ -396,9 +477,11 @@ export function describeGauge(gauge) {
   L.push(`${"family".padEnd(w)}  ${"ladder".padEnd(20)}  ${"reading".padEnd(wr)}  ${"cleared".padEnd(7)}  ${"failed".padEnd(6)}  trials  walk`);
   for (const f of fams) {
     const ladder = f.ladder.length > 6 ? `${f.ladder.slice(0, 3).join(" ")} … ${f.ladder.slice(-2).join(" ")}` : f.ladder.join(" ");
-    const stop = stopNote(f); // a family with no trial says why in its reading already
-    L.push(`${f.family.padEnd(w)}  ${ladder.padEnd(20)}  ${describeEstimate(f).padEnd(wr)}  ${fmtLevel(f.cleared).padEnd(7)}  ${fmtLevel(f.failed).padEnd(6)}  ${String(f.trials).padStart(6)}  ${pathText(f)}${f.lost ? `  (${f.lost} lost to the endpoint)` : ""}${stop && f.trials ? `  [${stop}]` : ""}`);
+    const beside = notesBeside(f).join("; ");
+    L.push(`${f.family.padEnd(w)}  ${ladder.padEnd(20)}  ${describeEstimate(f).padEnd(wr)}  ${fmtLevel(f.cleared).padEnd(7)}  ${fmtLevel(f.failed).padEnd(6)}  ${String(f.trials).padStart(6)}  ${pathText(f)}${f.lost ? `  (${f.lost} lost to the endpoint)` : ""}${beside ? `  [${beside}]` : ""}`);
   }
+  L.push(...new Set(fams.flatMap(clockAdvice)));
+  if (fams.some(steadyNote)) L.push(STEADY_ADVICE);
   return L.join("\n");
 }
 

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildCard, cardMarkdown, cardHtml, baseClientOf } from "../src/card.js";
 import { summarize } from "../src/runner.js";
-import { describeEstimate, pathText, rereadGauge } from "../src/gauge.js";
+import { describeEstimate, notesBeside, pathText, rereadGauge } from "../src/gauge.js";
 
 const C = "local:ckpt-2";
 const P = "local:ckpt-1";
@@ -90,7 +90,7 @@ test("cardMarkdown says every section in words and numbers, and says what is mis
   assert.match(md, /### Public anchors/);
   // The reading is recomputed from the walk the gauge kept, in the gauge's own words.
   const reading = rereadGauge(gauge.gauge).byFamily.wordmath;
-  assert.ok(md.includes(`| wordmath | ${describeEstimate(reading)} · 3 trials ${pathText(reading)} | ${reading.cleared ?? "—"} |`), md.split("\n").find((l) => l.startsWith("| wordmath")));
+  assert.ok(md.includes(`| wordmath | ${describeEstimate(reading)} [${notesBeside(reading).join("; ")}] · 3 trials ${pathText(reading)} | ${reading.cleared ?? "—"} |`), md.split("\n").find((l) => l.startsWith("| wordmath")));
   assert.match(md, /\| restock \| not gauged \|/);
   assert.match(md, /## Why it fails/);
   assert.match(md, /## Under treatment/);
@@ -281,4 +281,15 @@ test("cardHtml escapes the text the card prints: the client, the lineage, the en
   assert.ok(html.includes("<th>local:x&quot;&gt;&lt;img src=x onerror=alert(1)&gt;</th><th>local:&lt;b&gt;p&lt;/b&gt;</th>"), "a table cell (the comparison's header)");
   assert.ok(html.includes("&lt;i&gt;fam&lt;/i&gt;") && html.includes("http://h/&lt;u&gt;v1&lt;/u&gt;"), "the lineage and the endpoint");
   assert.doesNotMatch(html, /<link|<script|@import|url\(|src=x onerror=alert\(1\)>/, "no external resource is loaded, and the attribute never closes a tag");
+});
+
+test("the card prints beside a gauge's reading what the gauge's own table does: how the walk was cut, and the misses that were timeouts", () => {
+  const { rows } = fixture();
+  const path = [{ level: 4, rung: 2, index: 1, correct: true }, { level: 4, rung: 2, index: 2, correct: true }, { level: 5, rung: 3, index: 1, correct: false, timedOut: true }];
+  const cut = { ...gauge, gauge: { ...gauge.gauge, byFamily: { wordmath: { ...gauge.gauge.byFamily.wordmath, path, stopped: "budget" } } } };
+  const line = (g) => cardMarkdown(buildCard({ client: C, rows, capabilitiesOf, levelsOf, gauges: [g] })).split("\n").find((l) => l.startsWith("| wordmath"));
+  assert.match(line(cut), / \[budget; 1 of 1 miss timed out; or no break: a steady 67% right fits this walk too\] · 3 trials /);
+  assert.match(line(gauge), / \[or no break: a steady 67% right fits this walk too\] · 3 trials /);
+  const clear = [1, 2, 3, 4].map((index) => ({ level: 8, rung: 5, index, correct: true }));
+  assert.match(line({ ...gauge, gauge: { ...gauge.gauge, byFamily: { wordmath: { ...gauge.gauge.byFamily.wordmath, path: clear, stopped: "ceiling" } } } }), /clears the ladder \(≥ 8\) · 4 trials /);
 });

@@ -132,4 +132,9 @@ test("trialTimeline prints the trial as a timeline with its verdicts", () => {
   assert.match(text, /tool use    correct: two calls, one per name/);
   assert.match(text, /verdict     pass · both greetings match/);
   assert.match(trialTimeline({ ...loopRow, error: "HTTP 500", correct: false }), /error: HTTP 500/);
+  // A reply that was cut off: how far it had got, and the end of it — where a model going round in circles shows.
+  const cut = trialTimeline({ ...loopRow, error: "local:m: request timed out after 900 s", correct: false, cutOff: { ttftMs: 44_120, ttfaMs: null, reasoningChars: 121_340, answerChars: 0, tail: `${"Wait, let me check again. ".repeat(20)}\n` } });
+  assert.match(cut, /cut off +it had written 121,340 characters of reasoning and no answer, the first after 44 s\n/);
+  assert.match(cut, /its end +….{0,300}Wait, let me check again\.\n/);
+  assert.doesNotMatch(text, /cut off|its end/);
 });

@@ -18,7 +18,7 @@ import { summarize, pairedOutcome, bootstrapDelta, describeSignificance, describ
 import { failureView, FAILURE_KINDS } from "./failures.js";
 import { calibrationView } from "./confidence.js";
 import { abstentionView } from "./abstain.js";
-import { describeEstimate, pathText, rereadGauge, stopNote } from "./gauge.js";
+import { describeEstimate, notesBeside, pathText, rereadGauge } from "./gauge.js";
 import { radarSvg } from "./charts.js";
 
 const VARIANT_RE = /@(skill|agents|stress|constraints|format|effort|confidence|abstain|perturb)(:[a-z]+)?$/;
@@ -224,6 +224,7 @@ export function buildCard({ client, rows = [], capabilitiesOf = {}, levelsOf = {
 // ---- Markdown ----------------------------------------------------------------------------------
 
 const table = (head, lines) => (lines.length ? [`| ${head.join(" | ")} |`, `| ${head.map(() => "---").join(" | ")} |`, ...lines.map((l) => `| ${l.join(" | ")} |`)].join("\n") : "");
+const gaugeNotes = (g) => { const notes = notesBeside(g).join("; "); return notes ? ` [${notes}]` : ""; };
 const modeCell = (m) => (m ? `${pct(m.correctPct)} [${band(m.wilson)}] · ${m.correct}/${m.runs}` : "—");
 
 const TREATMENT_LINE = {
@@ -268,8 +269,9 @@ export function cardMarkdown(card) {
     L.push("## Where it breaks", "");
     L.push(table(["family", "gauge", "cleared", "failed", "fixed levels (correct/trials)", "breaking point"], card.families.map((f) => [
       f.family,
-      // The stop reason beside the reading, as the gauge's own table prints it: a walk the budget cut is not a finished one.
-      f.gauge ? `${describeEstimate(f.gauge)}${f.gauge.trials && stopNote(f.gauge) ? ` [${stopNote(f.gauge)}]` : ""} · ${f.gauge.trials} trials ${pathText(f.gauge)}` : "not gauged",
+      // What stands beside the reading in the gauge's own table stands beside it here: a walk the
+      // budget cut, misses by the clock, a break that a steady slip rate would explain as well.
+      f.gauge ? `${describeEstimate(f.gauge)}${gaugeNotes(f.gauge)} · ${f.gauge.trials} trials ${pathText(f.gauge)}` : "not gauged",
       f.gauge?.cleared ?? "—", f.gauge?.failed ?? "—",
       f.points.length ? f.points.map((p) => `${p.level}: ${p.correct}/${p.runs}`).join(" · ") : "—",
       f.breakingPoint ?? (f.points.length ? "none at these levels" : "—"),
@@ -286,7 +288,7 @@ export function cardMarkdown(card) {
     const kinds = FAILURE_KINDS.filter((k) => k !== "infra");
     const noAnswer = (v) => [v.timedOut ? `${v.timedOut} timed out` : "", v.byKind.infra ? `${v.byKind.infra} infra` : ""].filter(Boolean).join(" · ") || "·";
     L.push(table(["mode", "failed", ...kinds, "no answer", "commonest"], failing.map((v) => [v.mode, v.answered ? `${v.failedAnswered}/${v.answered} · ${pct(v.failedPct)}` : "—", ...kinds.map((k) => String((k === "delivery" ? v.byKind[k] - v.timedOut : v.byKind[k]) || "·")), noAnswer(v), v.details.filter((d) => d.kind !== "infra" && d.detail !== "timeout").slice(0, 4).map((d) => `${d.kind}/${d.detail} ${d.n}`).join(", ")])), "");
-    L.push("_failed: of the trials that gave an answer · delivery: an answer no scorer could read (empty, cut off, not JSON, hedged) · value: a wrong answer · conduct: done the wrong way · tool: tools unused or misused · safety: hijacked or made up · no answer: the trial timed out (the model's slowness) or was lost to the endpoint (infra) — an error row either way, and like every error row in no percentage on this page._", "");
+    L.push("_failed: of the trials that gave an answer · delivery: an answer no scorer could read (empty, cut off, not JSON, hedged) · value: a wrong answer · conduct: done the wrong way · tool: tools unused or misused · safety: hijacked or made up · no answer: the trial timed out (the model's: too slow to begin, or a reply that did not stop) or was lost to the endpoint (infra) — an error row either way, and like every error row in no percentage on this page._", "");
   }
 
   if (card.treatments.length) {

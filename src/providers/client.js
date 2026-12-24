@@ -11,9 +11,23 @@
 
 import { parseJSONLoose } from "../json.js";
 import { addUsage } from "../usage.js";
+import { causeOf, FETCH_SILENCE_MS, patientFetch } from "./transport.js";
 
 // How long a timeout was, for its message: whole seconds, or milliseconds under one.
 const span = (ms) => (ms >= 1000 ? `${Math.round(ms / 1000)} s` : `${ms} ms`);
+
+// How much of an unfinished reply's end is kept: enough to see what it was doing.
+const CUT_OFF_TAIL = 600;
+
+// How long a server may take to close a stream it has ended with [DONE]. The reply is whole by then;
+// waiting for the close only gives the connection back for the next request.
+const DONE_GRACE_MS = 1_000;
+
+/**
+ * How far a reply had got when it was cut off: ms to its first token and to its first answer token
+ * (null: nothing had come), the characters of reasoning and of answer so far, and the last of them.
+ */
+const newCutOff = () => ({ ttftMs: null, ttfaMs: null, reasoningChars: 0, answerChars: 0, tail: "" });
 
 export class Client {
     /** @param {object} opts - Client configuration options */
@@ -25,7 +39,9 @@ export class Client {
         this.provider = opts.provider ?? "";
         this.timeoutMs = opts.timeoutMs ?? 120_000;
         this.modelParams = opts.modelParams ?? {};
-        this.fetchImpl = opts.fetchImpl ?? fetch;
+        // `fetch` drops a server that says nothing for five minutes, whatever this client's timeout
+        // is; a client allowed longer sends the same request through node:http (transport.js).
+        this.fetchImpl = opts.fetchImpl ?? (this.timeoutMs > FETCH_SILENCE_MS ? patientFetch : fetch);
         // Streaming is the default: it is the only way to measure time-to-first-token, and every
         // OpenAI-compatible provider here speaks the same chunk format. `streamUsage` asks for the
         // trailing usage chunk (stream_options.include_usage); set it false for a provider that rejects it.
@@ -101,6 +117,11 @@ export class Client {
      * Returns { text, toolCalls, finishReason, usage, ttftMs, ttfaMs } — the two timings are
      * time to the first token of any kind (reasoning included) and to the first *answer* token
      * (content or a tool call); both null when the request was not streamed.
+     *
+     * A request that ran out of time, or whose stream broke off after its first token, throws with
+     * `cutOff` on the error: how far the reply had got (see newCutOff). It is what tells a server
+     * still reading the prompt from a model that would not stop writing, which one word, "timeout",
+     * does not.
      */
     async chat(messages, tools, { signal, extraParams } = {}) {
         const normalizedTools = tools && tools.length ? this.normalizeTools(tools) : undefined;
@@ -116,11 +137,13 @@ export class Client {
             ...(extraParams ?? {}),
         };
         const t0 = performance.now();
+        const cutOff = newCutOff();
+        let late = false;
 
         const controller = new AbortController();
         // The client names itself here as it does in a failed connect: a task's own tool can time out
         // against the webserver, and the row has to say whose clock ran out.
-        const timer = setTimeout(() => controller.abort(new Error(`${this.name}: request timed out after ${span(this.timeoutMs)}`)), this.timeoutMs);
+        const timer = setTimeout(() => { late = true; controller.abort(new Error(`${this.name}: request timed out after ${span(this.timeoutMs)}`)); }, this.timeoutMs);
         const onAbort = () => controller.abort(signal?.reason ?? new Error("cancelled"));
         if (signal) {
             if (signal.aborted) onAbort();
@@ -140,7 +163,8 @@ export class Client {
                 // Timeouts and cancellations carry their own reason; a bare "fetch failed" does not
                 // say which endpoint was unreachable, which is the first thing anyone needs to know.
                 if (controller.signal.aborted) throw err;
-                throw new Error(`${this.name}: ${err?.message ?? err} — is ${this.url} reachable?`);
+                const cause = causeOf(err);
+                throw new Error(`${this.name}: ${err?.message ?? err}${cause ? ` (${cause})` : ""} — is ${this.url} reachable?`);
             }
             if (!res.ok) {
                 const text = await res.text();
@@ -151,7 +175,7 @@ export class Client {
 
             if (this.stream) {
                 try {
-                    return await this.readStream(res, t0);
+                    return await this.readStream(res, t0, cutOff);
                 } catch (err) {
                     // A stream cut off mid-answer arrives as a bare "terminated", and one that ends
                     // without finishing or carries the provider's error is refused by readStream;
@@ -163,6 +187,10 @@ export class Client {
             }
 
             return this.readCompletion(JSON.parse(await res.text()));
+        } catch (err) {
+            // Only a streamed reply says how far it got, and a cancelled one was cut by the bench.
+            if (err && typeof err === "object" && body.stream === true && (late || (cutOff.ttftMs !== null && !controller.signal.aborted))) err.cutOff = cutOff;
+            throw err;
         } finally {
             clearTimeout(timer);
             if (signal) signal.removeEventListener?.("abort", onAbort);
@@ -184,7 +212,7 @@ export class Client {
      * comes through this same path, refuses it before a run starts. A server that ignored
      * `stream: true` and sent the whole completion as JSON is read as that completion.
      */
-    async readStream(res, t0) {
+    async readStream(res, t0, cutOff = newCutOff()) {
         const decoder = new TextDecoder();
         const reader = res.body.getReader();
         let buffered = "";
@@ -202,6 +230,13 @@ export class Client {
         const calls = [];      // in order of appearance
         const slotAt = new Map(); // the provider's index → the call filling there
         const mark = () => Math.round(performance.now() - t0);
+        // The reply so far, kept where chat() can still read it when this function never returns.
+        const wrote = (piece, { answer = false } = {}) => {
+            cutOff.ttftMs ??= mark();
+            if (answer) cutOff.ttfaMs ??= mark();
+            cutOff[answer ? "answerChars" : "reasoningChars"] += piece.length;
+            cutOff.tail = (cutOff.tail + piece).slice(-CUT_OFF_TAIL);
+        };
         const errorText = (e) => String((e && typeof e === "object" ? e.error?.message ?? e.message ?? (typeof e.error === "string" ? e.error : null) ?? JSON.stringify(e) : e) ?? "").slice(0, 300);
 
         const handle = (line) => {
@@ -210,7 +245,7 @@ export class Client {
             if (line.startsWith("error:")) {
                 let e = line.slice(6).trim();
                 try { e = JSON.parse(e); } catch { /* keep the text */ }
-                streamError ??= errorText(e) || "error";
+                if (!sawDone) streamError ??= errorText(e) || "error";
                 return;
             }
             const data = line.startsWith("data:") ? line.slice(5).trim() : null;
@@ -221,7 +256,7 @@ export class Client {
             let chunk;
             try { chunk = JSON.parse(data); } catch { return; }
             if (chunk && (chunk.error || chunk.object === "error" || chunk.type === "error" || event === "error")) {
-                streamError ??= errorText(chunk) || "error";
+                if (!sawDone) streamError ??= errorText(chunk) || "error";
                 return;
             }
             if (chunk.usage) usage = chunk.usage;
@@ -230,16 +265,21 @@ export class Client {
             const delta = choice.delta ?? {};
             if (delta.reasoning || delta.reasoning_content) {
                 if (ttftMs === null) ttftMs = mark();
-                reasoningChars += String(delta.reasoning ?? delta.reasoning_content ?? "").length;
+                const thought = String(delta.reasoning ?? delta.reasoning_content ?? "");
+                reasoningChars += thought.length;
+                wrote(thought);
             }
             if (typeof delta.content === "string" && delta.content.length) {
                 if (ttftMs === null) ttftMs = mark();
                 if (ttfaMs === null) ttfaMs = mark();
                 text += delta.content;
+                wrote(delta.content, { answer: true });
             }
             for (const tc of delta.tool_calls ?? []) {
                 if (ttftMs === null) ttftMs = mark();
                 if (ttfaMs === null) ttfaMs = mark();
+                const args = tc.function?.arguments ?? "";
+                wrote(typeof args === "string" ? args : JSON.stringify(args), { answer: true });
                 const idx = typeof tc.index === "number" ? tc.index : null;
                 let entry = idx === null ? null : slotAt.get(idx) ?? null;
                 // A route that sends whole calls may give every one of them index 0: a second id
@@ -258,19 +298,33 @@ export class Client {
             if (choice.finish_reason) finishReason = choice.finish_reason;
         };
 
-        for (;;) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            const piece = decoder.decode(value, { stream: true });
-            if (!sawData) body += piece;
-            buffered += piece;
-            let nl;
-            while ((nl = buffered.indexOf("\n")) !== -1) {
-                handle(buffered.slice(0, nl).trim());
-                buffered = buffered.slice(nl + 1);
+        // After [DONE] only the close is left to come, and a server that keeps the connection open, goes
+        // on sending or drops it takes nothing from a reply that is whole. One wait for all of it.
+        let grace = null, graceTimer = null;
+        const closing = () => {
+            grace ??= new Promise((resolve) => { graceTimer = setTimeout(resolve, DONE_GRACE_MS, { done: true }); });
+            return Promise.race([reader.read().catch(() => ({ done: true })), grace]);
+        };
+        try {
+            for (;;) {
+                const { value, done } = await (sawDone ? closing() : reader.read());
+                if (done) break;
+                const piece = decoder.decode(value, { stream: true });
+                if (!sawData) body += piece;
+                buffered += piece;
+                let nl;
+                while ((nl = buffered.indexOf("\n")) !== -1) {
+                    handle(buffered.slice(0, nl).trim());
+                    buffered = buffered.slice(nl + 1);
+                }
             }
+            if (buffered.trim()) handle(buffered.trim());
+        } finally {
+            clearTimeout(graceTimer);
+            // Nothing more is read, whichever way this ended: a chunk that could not be handled would
+            // otherwise leave the server sending, and the process waiting for it.
+            reader.cancel().catch(() => {});
         }
-        if (buffered.trim()) handle(buffered.trim());
 
         if (streamError) throw new Error(`the provider reported an error mid-stream: ${streamError}`);
         if (!sawData) {
@@ -328,10 +382,12 @@ export class Client {
         const turns = [];
         const t0 = performance.now();
         let retried = false;
+        // A reply cut off in the loop says which request of it that was.
+        const inRound = (round) => (err) => { if (err?.cutOff) err.cutOff.round = round; throw err; };
 
         while (rounds < maxRounds) {
             rounds += 1;
-            const resp = await this.chat(messages, tools, { signal, extraParams });
+            const resp = await this.chat(messages, tools, { signal, extraParams }).catch(inRound(rounds));
             reasoningChars += resp.reasoningChars ?? 0;
             usage = addUsage(usage, resp.usage);
             if (rounds === 1) { ttftMs = resp.ttftMs ?? null; ttfaMs = resp.ttfaMs ?? null; }
@@ -408,7 +464,7 @@ export class Client {
             [...messages, { role: "user", content: "Now give your final answer. Do not call any more tools." }],
             undefined,
             { signal, extraParams },
-        );
+        ).catch(inRound(rounds + 1));
         reasoningChars += finalResp.reasoningChars ?? 0;
         usage = addUsage(usage, finalResp.usage);
         turns.push({ round: rounds + 1, ms: Math.round(performance.now() - t0), text: finalResp.text ?? "", calls: [], finishReason: "max_rounds", usage: finalResp.usage ?? null, forced: true });

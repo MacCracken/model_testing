@@ -214,6 +214,27 @@ export function failureOf(row, { hasTools = null, grounded = null, errorKind = r
   return f("value", stripped && !reason.trim() ? "stripped" : "wrong");
 }
 
+/**
+ * How far an unfinished reply had got (`row.cutOff`, which the client puts on a request that ran out
+ * of time and on a stream that broke off): "nothing had come back", or "it had written 121,340
+ * characters of reasoning and no answer, the first after 44 s". Two timeouts are two different things
+ * — a server still reading a long prompt, and a model that does not stop — and only this tells them
+ * apart (on a route that streams its model's thinking; one that hides it is silent while it thinks,
+ * too). Empty for a row that recorded none (an arm's, or one from before it was kept).
+ */
+export function describeCutOff(row) {
+  const c = row?.cutOff;
+  if (!c) return "";
+  const at = [c.round > 1 ? `request ${c.round} of the tool loop` : "", c.turn > 1 ? `turn ${c.turn} of the dialogue` : ""].filter(Boolean).join(", ");
+  const where = at ? ` in ${at}` : "";
+  if (typeof c.ttftMs !== "number") return `nothing had come back${where}`;
+  const n = (v) => Number(v ?? 0).toLocaleString("en-US");
+  const thought = c.reasoningChars ? `${n(c.reasoningChars)} characters of reasoning` : "";
+  const answered = c.answerChars ? `${n(c.answerChars)}${thought ? "" : " characters"} of answer` : thought ? "no answer" : "the start of a tool call";
+  const wrote = [thought, answered].filter(Boolean).join(" and ");
+  return `it had written ${wrote}${where}, the first after ${c.ttftMs >= 1000 ? `${Math.round(c.ttftMs / 1000)} s` : `${c.ttftMs} ms`}`;
+}
+
 /** The failure a row carries, or the one read from it now (rows saved before the stamp). */
 export function failureKindOf(row, opts) {
   if (!row || row.correct) return null;
@@ -267,7 +288,7 @@ export function failureView(rows, { errorKindOf = null, optsOf = null } = {}) {
         failed++;
         byKind[fk.kind] = (byKind[fk.kind] ?? 0) + 1;
         const key = `${fk.kind}/${fk.detail ?? "other"}`;
-        const d = details.get(key) ?? { kind: fk.kind, detail: fk.detail ?? "other", n: 0, example: r.error ?? r.reason ?? "", task: r.task };
+        const d = details.get(key) ?? { kind: fk.kind, detail: fk.detail ?? "other", n: 0, example: [r.error ?? r.reason ?? "", describeCutOff(r)].filter(Boolean).join(" — "), task: r.task };
         d.n++;
         details.set(key, d);
       }

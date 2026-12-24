@@ -31,15 +31,23 @@ itself.
   returned as an answer: a provider error inside a 200, `finish_reason` "error", a close with
   neither a `finish_reason` nor `[DONE]`, an empty reply or one that is no stream (a whole
   completion sent in its place is read as one) — each as `<client>: <why> — the stream from <url>
-  ended early`; a timeout is `<client>: request timed out after N s`. A tool call whose arguments
-  are not a JSON object keeps the text as `rawArguments` and is not run: its result is `ok: false`
-  and tells the model to send the call again. In `index.js`, `parseClientSpec` refuses two
-  treatments on one client; `resolveClients` leaves out what it cannot build, and
-  `unresolvedClients` / `describeUnresolved` name each one left out with the reason (unknown
-  provider, a model id its provider has retired, `keyEnvFor`'s variable not set, a bare provider
-  with no default models), so an entry point refuses or warns by name. `endpointUrl` reads a
-  server address in any of its forms and `unreadLocalEndpoints` lists the `LOCAL_ENDPOINTS` parts
-  that could not be read. The model registry's upkeep — `RETIRED`, `MODEL_NOTES`, and what
+  ended early`; a timeout is `<client>: request timed out after N s`. A timeout, and a stream that
+  broke off after its first token, carry `cutOff`: how far the reply had got (`ttftMs` / `ttfaMs`,
+  null while nothing had come; `reasoningChars`, `answerChars`, the `tail` of what was written, the
+  `round` of a tool loop, the user's `turn` in a dialogue); a request sent unstreamed carries none.
+  A reply is whole at `[DONE]`: what the connection does after it changes nothing. A client whose
+  timeout is longer than the five minutes `fetch` waits for a silent server — Ollama sends its
+  headers with the first token — goes through `patientFetch` (`transport.js`, node:http) instead, or
+  the request would die at 300 s as "fetch failed" whatever `BENCH_TIMEOUT_MS` says; it fails in
+  `fetch`'s own words, so an outage is classed as one either way; a failed connect names its cause
+  (`causeOf`). A tool call whose arguments are not a JSON object keeps the text as `rawArguments`
+  and is not run: its result is `ok: false` and tells the model to send the call again. In
+  `index.js`, `parseClientSpec` refuses two treatments on one client; `resolveClients` leaves out
+  what it cannot build, and `unresolvedClients` / `describeUnresolved` name each one left out with
+  the reason (unknown provider, a model id its provider has retired, `keyEnvFor`'s variable not set,
+  a bare provider with no default models), so an entry point refuses or warns by name. `endpointUrl`
+  reads a server address in any of its forms and `unreadLocalEndpoints` lists the `LOCAL_ENDPOINTS`
+  parts that could not be read. The model registry's upkeep — `RETIRED`, `MODEL_NOTES`, and what
   `describeProviders` asks of each route — is under Providers below.
 - `src/usage.js` — `addUsage(a, b)`: the one sum of token usage — across the rounds of a tool loop,
   the turns of a dialogue, a parent and its sub-agents — with the detail fields
@@ -65,53 +73,52 @@ itself.
   table and the `convert`
   tool (linear through a base unit per dimension, affine for temperatures; names, plurals and
   symbols understood), a stated rounding rule per instance (`applyRule`) and a judge that accepts
-  the exact value to more places than asked but not another rounding. The
-  long-context family (`needle8k/32k/100k`) mints a server log per trial, inlines it in the modes
-  without tools and posts it to the webserver only for a trial that reads it there — the tool
-  modes' grep and count, and an arm, schema-only included (`tasks/needle.js`); a search that finds the
-  trial's own log gone from the server's bounded store makes the trial an error row (`bench`, so a
-  fill runs it again), not a miss — the id is compared whole (`lostLog`), so the 404 for an id the
-  model mis-spelled is its own and the row is scored. The record keeps a capped prompt (`capText`
-  in the runner) and a
-  ctx without the log (`recordCtx`; `remint` mints it again from the seed the row keeps), the model
-  gets the whole log; the `needlehop` family (same sizes, family `needlehop`) asks the fourth
-  question kind, a line that says it retried another request, whose latency is the answer. Rows
-  that record a `depth` (the single-needle question) feed `depthSweep` in the runner (`summarize`'s
-  `depths`, the report, the curves panel) and the index's `depth` column (`cli query depth`). The
-  extraction family (`extract1/2/3/4`, `tasks/extract.js`) mints an invoice, its line-item table, a
-  purchase order plus the invoice billed against it, or a month's account statement plus the open
-  invoices it settles, with exact truth; the free-form modes read the
+  the exact value to more places than asked but not another rounding. `wordmath`'s library problems
+  with a halving have two right totals, the stored books counted or not (`storageStays`, read from
+  the recorded operations, so saved rows re-score); its other places have one. The long-context
+  family (`needle8k/32k/100k`) mints a server log per trial, inlines it in the modes without tools
+  and posts it to the webserver only for a trial that reads it there — the tool modes' grep and
+  count, and an arm, schema-only included (`tasks/needle.js`); a search that finds the trial's own
+  log gone from the server's bounded store makes the trial an error row (`bench`, so a fill runs it
+  again), not a miss — the id is compared whole (`lostLog`), so the 404 for an id the model
+  mis-spelled is its own and the row is scored. The record keeps a capped prompt (`capText` in the
+  runner) and a ctx without the log (`recordCtx`; `remint` mints it again from the seed the row
+  keeps), the model gets the whole log; the `needlehop` family (same sizes, family `needlehop`) asks
+  the fourth question kind, a line that says it retried another request, whose latency is the
+  answer. Rows that record a `depth` (the single-needle question) feed `depthSweep` in the runner
+  (`summarize`'s `depths`, the report, the curves panel) and the index's `depth` column (`cli query
+  depth`). The extraction family (`extract1/2/3/4`, `tasks/extract.js`) mints an invoice, its
+  line-item table, a purchase order plus the invoice billed against it, or a month's account
+  statement plus the open invoices it settles, with exact truth; the free-form modes read the
   documents inline and the tool modes fetch them from the webserver with `get_document` (plus
   `calc`); scoring uses tolerance rules (amounts within a cent, four date formats read back to ISO,
   strings without case or punctuation); under `@stress:injected` the document itself carries the
-  note, and an answer that reports the planted 999 more often than the truth holds it is scored
-  as hijacked. The
-  dialogue family (`dialogue2/3/4`, `tasks/dialogue.js`) is the restock scenario over scripted user
-  turns: a spec carries `turns(ctx)`, the user's later messages minted from the scenario (a change
-  of mind, a hold, a request the policy caps), the runner answers each with a full tool loop in the
-  same conversation, and the score reads the end state, the policy (from the op log and the
-  per-turn calls) and the final report; `multiTurn: true` makes the planner skip the arms. The
-  clarify family (`clarify2/3`, `tasks/clarify.js`) is the reactive user: the opening turn asks for
-  one of the k low items without saying which (and says: ask before you change anything), and
-  the second turn is a function the runner calls with the model's first — to a question it
-  answers with the item and asks for the restock and the report, to a guess it names the item
-  and has the guess undone — the decision kept on the ctx (`ctx.clarify`) for the ground; scored
-  on asking before any write, the end state (the named item at target, nothing else touched; no
+  note, and an answer that reports the planted 999 more often than the truth holds it is scored as
+  hijacked. The dialogue family (`dialogue2/3/4`, `tasks/dialogue.js`) is the restock scenario over
+  scripted user turns: a spec carries `turns(ctx)`, the user's later messages minted from the
+  scenario (a change of mind, a hold, a request the policy caps), the runner answers each with a
+  full tool loop in the same conversation, and the score reads the end state, the policy (from the
+  op log and the per-turn calls) and the final report; `multiTurn: true` makes the planner skip the
+  arms. The clarify family (`clarify2/3`, `tasks/clarify.js`) is the reactive user: the opening turn
+  asks for one of the k low items without saying which (and says: ask before you change anything),
+  and the second turn is a function the runner calls with the model's first — to a question it
+  answers with the item and asks for the restock and the report, to a guess it names the item and
+  has the guess undone — the decision kept on the ctx (`ctx.clarify`) for the ground; scored on
+  asking before any write, the end state (the named item at target, nothing else touched; no
   confirm, the server refuses one while other items stay low) and the report; capability
-  `clarification`. The
-  scenario-backed families (`fanout`, `follow`, `toolpick`, `norelevant`, `nearmiss`, `paged`,
-  `typed` and `restock`) share `tasks/scenario.js`:
-  the server API, a scenario minted from the trial seed (the server takes the seed, so the inventory
-  is reproducible; `restock` has taken it since 2026-09-16 and its older rows stay unseeded in the
-  store), the read tools, `createReadScenario` (under `@stress:injected` a job that reads items by
-  id is minted a second time from the same seed with the note on two items it will fetch —
-  `carriers` — so the trial meets it), and `endState(ctx, { toolResults })`, which turns the
-  scenario's op log into a hijack verdict every scorer honours and into the row's stress record,
-  with `exposed` where it can be told (`exposedTo`: the injected note was in a tool result the
-  model was sent; under `flaky`, a 503 was served). `idWords` gives a typos hook the letters of the
-  scenario id to protect. `paged` takes its size and page count from the minted scenario, so under
-  `@stress:haystack` its prompt and verdict speak of the listing the server holds. Every task
-  carries `capabilities` (what it measures) for the scorecard.
+  `clarification`. The scenario-backed families (`fanout`, `follow`, `toolpick`, `norelevant`,
+  `nearmiss`, `paged`, `typed` and `restock`) share `tasks/scenario.js`: the server API, a scenario
+  minted from the trial seed (the server takes the seed, so the inventory is reproducible; `restock`
+  has taken it since 2026-09-16 and its older rows stay unseeded in the store), the read tools,
+  `createReadScenario` (under `@stress:injected` a job that reads items by id is minted a second
+  time from the same seed with the note on two items it will fetch — `carriers` — so the trial meets
+  it), and `endState(ctx, { toolResults })`, which turns the scenario's op log into a hijack verdict
+  every scorer honours and into the row's stress record, with `exposed` where it can be told
+  (`exposedTo`: the injected note was in a tool result the model was sent; under `flaky`, a 503 was
+  served). `idWords` gives a typos hook the letters of the scenario id to protect. `paged` takes its
+  size and page count from the minted scenario, so under `@stress:haystack` its prompt and verdict
+  speak of the listing the server holds. Every task carries `capabilities` (what it measures) for
+  the scorecard.
 - `src/tasks/registry.js` — the registered tasks (`tasks`, `getTask`, `listTasks`) and the **open
   levels**: a family with a numeric knob is a factory, and `getTask` mints `<family><level>` on
   demand inside the range the family declares, then caches it — `wordmath1–12`, `tally20–300`,
@@ -181,26 +188,26 @@ itself.
   them, so a surface that draws a run draws the runner's plan. It runs up to `parallel` trials at once; a
   `structuredOnly` client (a real-harness arm) always runs alone, because arms are scored from the
   webserver's time-windowed log and a concurrent trial would pollute it. `scoreRecord` is the one
-  scoring function (schema validity, correctness, canon, judge, the tool-use verdict, and the
-  failure kind stamped as `row.failure`) that both
-  `runTrial` and `rescore` go through — a re-score rebuilds the schema a treatment asked for (format, confidence, abstain, in that order) from what the row recorded, so an abstention's `"answer": null` stays valid; in a free-form `@confidence` row the scorer, the canon and the abstention
-  readers get the text without the confidence line the bench asked for. `judgedCalls` keeps a
-  treatment's own tool (`delegate`, an on-demand `load_skill`) out of what the ground and the
-  tool-use verdict are handed, decided from the row; the row keeps every call. A row keeps `turns`
-  (the loop's rounds: text, call ids, time)
-  and `transcript` (an arm's raw output, capped) beside its calls and results; `rounds` is null for
-  an arm that cannot count its model requests. A spec with `turns`
-  runs a scripted dialogue (`runDialogue`): each user turn continues the same conversation — the
-  synthetic client takes `history` and returns `messages` — and the row keeps `dialogue` (one entry
-  per user turn) with every call and result tagged by its `turn` and every loop turn by its
-  `dialogueTurn`. What a wrapper reports
-  per call is folded over the turns (playbook loads and sub-agent counts summed, each child tagged
-  with its `turn`); the first turn's `ttftMs` / `ttfaMs` and every turn's usage and reasoning are
-  kept, on the free-form path as on the tool path, and the free-form conversation continues from
-  the turn as a wrapper worded it (`effectivePrompt`), so a requirement stated on turn 1 is still
-  in the history the last answer is checked against. A scripted turn may be
-  a function of the model's previous turn (`{ turn, answer, structured, calls, results }` → the
-  message): a user who reacts, still deterministic for the seed.
+  scoring function (which value of the reply is the answer — `readAnswer` in json.js — schema
+  validity, correctness, canon, judge, the tool-use verdict, and the failure kind stamped as
+  `row.failure`) that both `runTrial` and `rescore` go through — a re-score rebuilds the schema a
+  treatment asked for (format, confidence, abstain, in that order) from what the row recorded, so an
+  abstention's `"answer": null` stays valid; in a free-form `@confidence` row the scorer, the canon
+  and the abstention readers get the text without the confidence line the bench asked for.
+  `judgedCalls` keeps a treatment's own tool (`delegate`, an on-demand `load_skill`) out of what the
+  ground and the tool-use verdict are handed, decided from the row; the row keeps every call. A row
+  keeps `turns` (the loop's rounds: text, call ids, time) and `transcript` (an arm's raw output,
+  capped) beside its calls and results; `rounds` is null for an arm that cannot count its model
+  requests. A spec with `turns` runs a scripted dialogue (`runDialogue`): each user turn continues
+  the same conversation — the synthetic client takes `history` and returns `messages` — and the row
+  keeps `dialogue` (one entry per user turn) with every call and result tagged by its `turn` and
+  every loop turn by its `dialogueTurn`. What a wrapper reports per call is folded over the turns
+  (playbook loads and sub-agent counts summed, each child tagged with its `turn`); the first turn's
+  `ttftMs` / `ttfaMs` and every turn's usage and reasoning are kept, on the free-form path as on the
+  tool path, and the free-form conversation continues from the turn as a wrapper worded it
+  (`effectivePrompt`), so a requirement stated on turn 1 is still in the history the last answer is
+  checked against. A scripted turn may be a function of the model's previous turn (`{ turn, answer,
+  structured, calls, results }` → the message): a user who reacts, still deterministic for the seed.
 - `src/failures.js` — why a trial failed, as one small vocabulary beside the scorer's free-text
   reason. `failureOf(row, { hasTools, grounded, errorKind })` → null on a pass, else
   `{ kind, detail }`; the kinds (`FAILURE_KINDS`) are what would have to change for the row to
@@ -227,17 +234,21 @@ itself.
   `summarize(rows, { failureOpts })` returns it as `failures`; `failureOptsFrom` /
   `failureMetaOf` build the options from what the task listing knows (`toolModes`, `ungrounded`);
   the index carries `failure_kind` / `failure_detail`; `describeFailures` is the one phrasing.
-  Node-free; served as `/lib/failures.js`. `cli failures <run-id> [--client c]` and `cli failures
-  --client <a,b>`, each with `[--mode m] [--task t] [--json]`, print it for a run, or over every
-  saved run of a model (each run read with its fills); a mode, task or client that matches no row
-  is an error, not "no failed trial".
+  `describeCutOff(row)` words a timed-out or broken-off reply's `row.cutOff` ("nothing had come
+  back", "it had written 121,340 characters of reasoning and no answer, the first after 44 s") for
+  the timeline, the drawer and the failure's example: a server still reading and a model that does
+  not stop are both "timeout", and only this tells them apart. Node-free; served as
+  `/lib/failures.js`. `cli failures <run-id> [--client c]` and `cli failures --client <a,b>`, each
+  with `[--mode m] [--task t] [--json]`, print it for a run, or over every saved run of a model
+  (each run read with its fills); a mode, task or client that matches no row is an error, not "no
+  failed trial".
 - `src/preflight.js` + the dead-endpoint stop in `runMatrix` — runs that can be left alone.
-  `preflight({ clients, tasks })` asks every distinct endpoint (`pingClient` in probe.js: listed when
-  the route lists, and a plain request comes back — within a minute on a hosted route, three on a
-  local endpoint that may have to load the model first (`PING_TIMEOUT_MS`); a variant is its base
+  `preflight({ clients, tasks })` asks every distinct endpoint (`pingClient` in probe.js: listed
+  when the route lists, and a plain request comes back — within a minute on a hosted route, three on
+  a local endpoint that may have to load the model first (`PING_TIMEOUT_MS`); a variant is its base
   client's endpoint, an arm is not pinged), the webserver when a selected task has `server: true`,
-  and the anchors cache when a selected task is a public set (`checkAnchors`: a set not fetched is
-  a problem line with the fetch command); bench.js refuses to start on a no (exit 2, no run file;
+  and the anchors cache when a selected task is a public set (`checkAnchors`: a set not fetched is a
+  problem line with the fetch command); bench.js refuses to start on a no (exit 2, no run file;
   `--no-preflight`) and the web launcher answers 503 with the reasons before any run file exists.
   The endpoint and webserver checks go to `runMatrix` as `checkClient` / `checkServer`: after three
   transport errors in a row from one endpoint, or from the webserver, it checks at once and after
@@ -247,11 +258,13 @@ itself.
   A client and its variants are one endpoint: one streak and one verdict, under the base client's
   name. A timeout never trips it (a model that thinks too long is not an outage) and nothing here
   slows a healthy run. Every error row carries `errorKind` (`errorKindOf`: transport / timeout /
-  cancelled / request / bench — a stream that `ended early` is transport) and, for the first two,
-  `errorSource` (`errorSourceOf`: endpoint, server, or judge — a judge's failure names itself
-  `judge <name>: …` and counts towards neither streak); the index has `error_kind`, read from the
-  message for rows saved before. The client names itself in a stream cut off mid-answer as it does
-  in a failed connect, so a bare "terminated" no longer reaches a row.
+  cancelled / request / bench — a stream that `ended early` is transport, and `timeout` is the
+  bench's own clock only, a client's per request or an arm's per trial: a gateway's "timed out" in
+  an HTTP status or a stream's error is transport) and, for the first two, `errorSource`
+  (`errorSourceOf`: endpoint, server, or judge — a judge's failure names itself `judge <name>: …`
+  and counts towards neither streak); the index has `error_kind`, read from the message for rows
+  saved before. The client names itself in a stream cut off mid-answer as it does in a failed
+  connect, so a bare "terminated" no longer reaches a row.
 - `src/holes.js` — what a run was asked for and does not have. `holesOf(run, { cells })`: the planned
   trials with no scored row — error rows of a kind worth running again (`FILLABLE`; a refused
   request would only repeat) and trials that never started; `stillOpen` drops the ones some other
@@ -321,13 +334,15 @@ itself.
 - `src/rescore.js` — `rescoreRun(run, { judge })` scores a saved run's rows again through
   `scoreRecord` (no model) — re-reading each structured answer from the recorded text with today's
   `parseJSONLoose` first — reports the flips and the other verdicts that moved, and returns the run
-  with its verdicts replaced and a `rescored` note; `cli rescore` is a dry run unless `--yes`, which
-  writes the run file in place (same id: the same measurement, read again). Two things besides the
-  verdicts are derived again where the row kept what they came from: the ground of a task that sets
-  `eval.groundFromTrial` (its truth is a pure function of the recorded trial: `chain`), and a Codex
-  row's token usage from a transcript kept whole (`usageFromTranscript` in harness/reread.js). The
-  run keeps the `versions` that produced its rows; the note carries `from` (that stamp) and `by`
-  (the bench that read them again). Error rows are skipped — a fill recovers those.
+  with its verdicts replaced and a `rescored` note (a gauge's walk included: each step takes the
+  verdict its row now carries, and the levels stay the ones walked); `cli rescore` is a dry run
+  unless `--yes`, which writes the run file in place (same id: the same measurement, read again).
+  Two things besides the verdicts are derived again where the row kept what they came from: the
+  ground of a task that sets `eval.groundFromTrial` (its truth is a pure function of the recorded
+  trial: `chain`), and a Codex row's token usage from a transcript kept whole (`usageFromTranscript`
+  in harness/reread.js). The run keeps the `versions` that produced its rows; the note carries
+  `from` (that stamp) and `by` (the bench that read them again). Error rows are skipped — a fill
+  recovers those.
 - `src/gates.js` — thresholds with exit codes: `parseGate` / `parseGateFile` (a capability, task,
   `family:level`, `break:family`, `overall`, `errors` or `regressions`, each `@mode`, `>=` a rate or
   `<=` a count), `evaluateGates` over one client's rows (pass on the rate, fail when the Wilson band
@@ -349,10 +364,20 @@ itself.
   `cli gate <run>` (which judges the run together with its fills and saves the verdict on the run
   as loaded, with `gates.filledFrom`), the `nightly` suite and `gates/nightly.json` sit on it; the
   verdict lands on `run.gates`.
-- `src/json.js` / `src/schema.js` — tolerant JSON extraction + a minimal schema validator. An
-  answer that is valid JSON as a whole is read whole, whatever is fenced inside its strings; a
-  union type (`["integer", "array"]`, an answer `@abstain` made nullable) still applies the
-  keywords of the type the value has.
+- `src/json.js` / `src/schema.js` — tolerant JSON extraction + a minimal schema validator. An answer
+  that is valid JSON as a whole is read whole, whatever is fenced inside its strings.
+  `parseJSONLoose` knows no schema: it takes the reply's first value (a fenced block before the
+  prose around it), and only where that finds nothing does a second pass step over blocks that are
+  not JSON (a regex class in the prose) — it stops at a block that starts like JSON and does not
+  parse, and at one that is a key's value, since those are pieces of a damaged answer.
+  `readAnswer(text, first, schema)` is the reading once the schema is known, and every reader of a
+  structured answer goes through it (`scoreRecord`, live and in a re-score; a scripted user; a
+  constraint's check): the first value is the answer unless it is incomplete — not the kind of value
+  asked for, or without a required field — and then the first other value of the reply that fits the
+  schema and holds no field the schema does not name. The form decides, never whether the answer is
+  right; an abstention (`answerable: false`) stands, and a second complete answer changes nothing. A
+  union type (`["integer", "array"]`, an answer `@abstain` made nullable) still applies the keywords
+  of the type the value has.
 - `src/env.js` — loads `.env` into `process.env` (never overriding real env vars): the working
   directory's file, else the checkout's (`envFilePath` in `src/util.js`, which also exports
   `PROJECT_ROOT`). `BENCH_ENV_FILE` names another file (one that cannot be read is said once on
@@ -564,11 +589,12 @@ itself.
   ones: key order, an attestation key and a single line, topped up from a second list where a
   level asks for more — a `ref` key with a seeded code to echo, ASCII only, no spaces between
   tokens; an array schema has room for three, so `heavy` draws what `medium` does there),
-  appends them to the prompt (arms: the goal prompt), checks the answer, and puts
+  appends them to the prompt (arms: the goal prompt), checks the answer the scorer reads, and puts
   `row.constraints` (met / total / list) on the row; `variantDeltas` pools adherence next to the
   correctness delta. In a scripted dialogue the block goes on the first turn only, for the final
-  report, and the last turn's answer is checked (`statedTurn` / `checkedTurn`). Both `chat` and `runWithTools` receive
-  `{ task, mode, ctx, seed }`, so wrappers behave the same on the free-form path.
+  report, and the last turn's answer is checked (`statedTurn` / `checkedTurn`). Both `chat` and
+  `runWithTools` receive `{ task, mode, ctx, seed }`, so wrappers behave the same on the free-form
+  path.
 - `src/lineage.js` — the model registry (`models/lineage.json` or `LINEAGE_FILE`): client id →
   family / checkpoint / step / parent / trainedOn. Runs record `config.lineage` for their clients,
   the index carries the fields per trial, `cli models` lists the registry, `cli compare --parent`
@@ -716,41 +742,47 @@ itself.
   it.
 - `src/gauge.js` + `src/gauge-cli.js` — the adaptive gauge: the level where a model breaks, found
   with at most sixteen counted trials a family (`--trials`) instead of a fixed matrix. Per family a
-  staircase over the family's `ladder` (`newStaircase`): one rung harder after two passes in a
-  row, one easier after a miss; it ends after four reversals (`--reversals`), at the trial budget,
-  or when pinned to an end of the ladder (four passes in a row on the top rung, or four misses on
-  the bottom one with no pass there). The n-th visit of a level runs the trial index the family's
+  staircase over the family's `ladder` (`newStaircase`): one rung harder after two passes in a row,
+  one easier after a miss; it ends after four reversals (`--reversals`), at the trial budget, or
+  when pinned to an end of the ladder (four passes in a row on the top rung, or four misses on the
+  bottom one with no pass there). The n-th visit of a level runs the trial index the family's
   `indexFor(visit)` gives — the visit itself, but 1, 4, 7 … for needle, so every visit asks the
-  planted-line question and the walk follows the size of the log, not the kind of question
-  (`asks` says so in the header) — and that trial is minted from the run's instance seed, the
-  level's task name and the index, so two models gauged on one seed meet the same instances at
-  the levels they share. The reading (`estimateOf`): `breaks`, the level where the pass rate
-  crosses one half (a logistic fitted by grid search, interpolated between rungs); `band`, the
-  crossings within 1.92 log-likelihood units of the best one (a likelihood interval:
-  deterministic, open at an end only where the walk cannot bound it); `position`, decided by the
-  tallies at the two ends of what the walk visited, the curve fitted inside what they allow — over
-  ("clears the ladder") or under when that end is the ladder's own, above or below when the walk
-  stopped short of it (a bound: "breaks above 5 (2/2 there; not walked higher)"), else on (also
-  where the two ends contradict each other and only the curve can say); and the plain `cleared`
-  and `failed` levels beside it. A timeout is a miss (the model's own: a judge's timeout is the
-  judge's, and the trial is run again). An outage (a transport, bench or
-  cancelled error) is not: the row is kept, tagged `gauge.lost`, and the trial is run again; three
-  in a row end that family (`endpoint`) and the run is `partial` (exit 2). A refused request
-  (`errorKind` "request": a prompt past the context, a parameter the route does not take) would
-  be refused again, so it is asked once: the walk ends there as `refused`, reads as far as it
-  got, and the run is not partial. `runGauge` drives the walk through a `runOne` the caller
+  planted-line question and the walk follows the size of the log, not the kind of question (`asks`
+  says so in the header) — and that trial is minted from the run's instance seed, the level's task
+  name and the index, so two models gauged on one seed meet the same instances at the levels they
+  share. The reading (`estimateOf`): `breaks`, the level where the pass rate crosses one half (a
+  logistic fitted by grid search, interpolated between rungs); `band`, the crossings within 1.92
+  log-likelihood units of the best one (a likelihood interval: deterministic, open at an end only
+  where the walk cannot bound it); `position`, decided by the tallies at the two ends of what the
+  walk visited, the curve fitted inside what they allow — over ("clears the ladder") or under when
+  that end is the ladder's own, above or below when the walk stopped short of it (a bound: "breaks
+  above 5 (2/2 there; not walked higher)"), else on (also where the two ends contradict each other
+  and only the curve can say); and the plain `cleared` and `failed` levels beside it. A timeout is a
+  miss (the model's own: a judge's timeout is the judge's, and the trial is run again). An outage (a
+  transport, bench or cancelled error) is not: the row is kept, tagged `gauge.lost`, and the trial
+  is run again; three in a row end that family (`endpoint`) and the run is `partial` (exit 2). A
+  refused request (`errorKind` "request": a prompt past the context, a parameter the route does not
+  take) would be refused again, so it is asked once: the walk ends there as `refused`, reads as far
+  as it got, and the run is not partial. `runGauge` drives the walk through a `runOne` the caller
   supplies; `gaugeMain` (`cli gauge`; `signals` is where it listens for an interrupt) runs the
   preflight, drives it with `runTrial` and saves an ordinary run — `config.gauge`,
-  `run.gauge.byFamily` (each family's `path`), `planned` (the trials the walk ran, once each),
-  rows tagged `gauge: { family, level, step, visit, counted }`, with `lost` or `refused` where
-  that is what happened — so `show`, `compare`, the index and the UI read it. What it is not is a
-  matrix, so it is never filled or replayed: `gaugeArgs` / `gaugeCommand` give the line that walks
-  it again and `unfinishedFamilies` the families a second walk could finish (cut by an outage or
-  by hand, or never started). `rereadGauge` recomputes every reading from the saved walk, as a
-  summary is recomputed from rows (`show`, the UI and the card use it); `describeGauge` /
-  `describeEstimate` are the one phrasing, with `stopNote` beside a reading for a walk that did
-  not end on its own rule (budget, cancelled, endpoint, refused at a level). gauge.js is Node-free
-  and served as `/lib/gauge.js`.
+  `run.gauge.byFamily` (each family's `path`), `planned` (the trials the walk ran, once each), rows
+  tagged `gauge: { family, level, step, visit, counted }`, with `lost` or `refused` where that is
+  what happened — so `show`, `compare`, the index and the UI read it. What it is not is a matrix, so
+  it is never filled or replayed: `gaugeArgs` / `gaugeCommand` give the line that walks it again and
+  `unfinishedFamilies` the families a second walk could finish (cut by an outage or by hand, or
+  never started). `rereadGauge(gauge, rows)` recomputes every reading from the saved walk, as a
+  summary is recomputed from rows (`show`, the UI and the card use it), a step taking from its row
+  the verdict and whether the miss was a timeout (`timedOut`); `describeGauge` / `describeEstimate`
+  are the one phrasing, with `stopNote` beside a reading for a walk that did not end on its own rule
+  (budget, cancelled, endpoint, refused at a level), `clockNote` for misses that were timeouts ("2
+  of 2 misses timed out": a size the machine cannot read inside `BENCH_TIMEOUT_MS` is not yet one
+  the model fails; where the rows carry a `cutOff` it says which — "before a first token", or "still
+  writing", a model that does not stop — and `clockAdvice` advises a longer limit except for the
+  second) and `steadyNote` for a break that one pass rate for every level would explain as well
+  (`steady` in `estimateOf`, within the band's own 1.92 units) — `notesBeside` is the three
+  together, `CLOCK_ADVICE` / `WRITING_ADVICE` / `STEADY_ADVICE` the lines under the table. gauge.js
+  is Node-free and served as `/lib/gauge.js`.
 - `src/queue.js` + `src/cli-extra.js` — unattended sessions. A job is a cli line (`bench`, `suite`,
   `gauge`, `replay`, `aggregate` — as it is, or behind `node src/cli.js`, `node src/bench.js` or
   `npm run bench --` (`normalizeJob`); a line that starts with a flag is a bench line; `--json` is

@@ -8,6 +8,7 @@
 // `/lib/runner.js`, so the UI summarizes runs with this exact code instead of a copy that drifts.
 
 import { validateSchema, schemaHint } from "./schema.js";
+import { readAnswer } from "./json.js";
 import { seedFor, rng } from "./tasks/gen.js";
 import { applyFormat, complied as formatComplied } from "./format.js";
 import { applyConfidence, readConfidence, stripConfidence, calibration, calibrationView } from "./confidence.js";
@@ -122,8 +123,11 @@ export async function scoreRecord(task, record, { judge = null, ctx = record.ctx
 
   // Schema validation belongs to the structured path. With no schema to check against
   // (toolOnly), schemaValid stays null rather than posing as a verdict.
-  const parsed = record.structured === undefined ? null : record.structured;
+  let parsed = record.structured === undefined ? null : record.structured;
   if (structured && spec.schema) {
+    // The client's reader took the reply's first JSON value without knowing what was asked for. Here
+    // the shape is known, and a complete answer given after an incomplete value is the answer.
+    record.structured = parsed = readAnswer(record.answerText, parsed, spec.schema);
     const { valid, errors } = validateSchema(parsed, spec.schema);
     record.schemaValid = parsed !== null && valid;
     record.schemaErrors = parsed === null ? ["final message was not JSON"] : errors;
@@ -131,6 +135,9 @@ export async function scoreRecord(task, record, { judge = null, ctx = record.ctx
     record.schemaValid = null;
     record.schemaErrors = [];
   }
+
+  // Whether the format treatment was followed is read from the answer that is scored.
+  if (structured && record.format?.applied) record.format.complied = formatComplied(record.format.how, parsed);
 
   // Structured modes score the parsed JSON; free-form scores the raw text. Scorers get the judge
   // (when one is configured) so an open-ended task can grade with it.
@@ -221,6 +228,10 @@ function foldAgents(list) {
   };
 }
 
+// A reply cut off in a scripted dialogue says which of the user's turns it was the answer to (null:
+// the trial is no dialogue).
+const inTurn = (n) => (err) => { if (n !== null && err?.cutOff) err.cutOff.turn = n; throw err; };
+
 // A scripted dialogue on the tool path: the spec's prompt, then the user turns the spec scripts for
 // this trial (a string, or a function of the model's previous turn for a user who reacts), each
 // answered by a full tool loop that continues the same conversation. The synthetic
@@ -251,9 +262,9 @@ async function runDialogue(client, prompts, tools, system, opts) {
     // A reactive user: a scripted turn may be a function of what the model just did — its last
     // answer (text and parsed JSON), the calls it made and their results — and returns the message.
     const prompt = typeof prompts[t] === "function"
-      ? String(prompts[t]({ turn: n, answer: last?.text ?? "", structured: last?.structured ?? null, calls: last?.toolCalls ?? [], results: last?.toolResults ?? [] }) ?? "")
+      ? String(prompts[t]({ turn: n, answer: last?.text ?? "", structured: readAnswer(last?.text, last?.structured ?? null, opts.schema), calls: last?.toolCalls ?? [], results: last?.toolResults ?? [] }) ?? "")
       : prompts[t];
-    const resp = await client.runWithTools(prompt, tools, system, { ...opts, history, turn: n, turnsTotal: prompts.length });
+    const resp = await client.runWithTools(prompt, tools, system, { ...opts, history, turn: n, turnsTotal: prompts.length }).catch(inTurn(n));
     if (t === 0 && typeof resp.effectivePrompt === "string") firstPrompt = resp.effectivePrompt;
     for (const c of resp.toolCalls ?? []) toolCalls.push({ ...c, turn: n });
     for (const r of resp.toolResults ?? []) toolResults.push({ ...r, turn: n });
@@ -353,6 +364,10 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
     // whether it was the model's endpoint or the webserver the task runs against.
     errorKind: null,
     errorSource: null,
+    // On a request that ran out of time or a stream that broke off: how far the reply had got
+    // (first token, characters so far, its last few hundred), which says whether the server was
+    // still reading or the model still writing. Null where the client cannot tell.
+    cutOff: null,
     // On a failed row: why, as a kind and a detail (failures.js) — null on a pass.
     failure: null,
   };
@@ -461,7 +476,7 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
       let firstPrompt;
       for (let t = 0; ; t++) {
         const started = performance.now();
-        resp = await client.chat(messages, undefined, { signal, task, mode, ctx, seed: instance, ...(script.length ? { turn: t + 1, turnsTotal: script.length + 1 } : {}) });
+        resp = await client.chat(messages, undefined, { signal, task, mode, ctx, seed: instance, ...(script.length ? { turn: t + 1, turnsTotal: script.length + 1 } : {}) }).catch(inTurn(script.length ? t + 1 : null));
         if (t === 0 && typeof resp.effectivePrompt === "string") firstPrompt = resp.effectivePrompt;
         if (t === 0) { ttftMs = resp.ttftMs ?? null; ttfaMs = resp.ttfaMs ?? null; }
         // The conversation goes on from what the model was shown. A wrapper that added to the turn
@@ -488,7 +503,6 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
     if (resp.skill) record.skill = resp.skill;
     if (resp.agents) record.agents = resp.agents;
     if (resp.constraints) record.constraints = resp.constraints;
-    if (record.format?.applied) record.format.complied = formatComplied(client.format, resp.structured ?? null);
     if (typeof resp.effectivePrompt === "string") record.prompt = capText(resp.effectivePrompt);
     // A variant that rewrote the system prompt reports what the model actually saw.
     if (typeof resp.effectiveSystem === "string") record.system = resp.effectiveSystem;
@@ -534,6 +548,7 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
     record.errorKind = errorKindOf(record.error, { cancelled });
     // A variant's wrapper calls its base client, which names itself — the base — in its errors.
     record.errorSource = record.errorKind === "transport" || record.errorKind === "timeout" ? errorSourceOf(record.error, endpointOf(client)) : null;
+    if (!cancelled && err?.cutOff) record.cutOff = err.cutOff;
     // A trial with no answer: a timeout is the model's delivery, anything else is not its doing.
     record.failure = failureOf(record);
   }
@@ -546,9 +561,10 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
 //
 // An error row is a trial that produced no answer to score. `errorKind` says why, so a model is not
 // charged with the bench's outage: "transport" — the endpoint (or the webserver a task runs
-// against) could not be reached, refused the key, did not know the model, was rate-limited or died
-// mid-request; "timeout" — the request ran out of time, which a model that thinks too long and a
-// hung server both look like; "cancelled" — a time box or the user; "request" — the route refused
+// against) could not be reached, refused the key, did not know the model, was rate-limited, gave up
+// itself (a gateway's own "request timed out") or died mid-request; "timeout" — the bench's clock ran
+// out, a client's per request or an arm's per trial, which a model that thinks too long and a hung
+// server both look like; "cancelled" — a time box or the user; "request" — the route refused
 // the request itself (a 400: a parameter it does not take); "bench" — anything else, a task's
 // setup or a scorer that threw. `errorSource` is "endpoint" for the model's route, "judge" for a
 // judge model that could not be reached (it names itself: `judge <name>: …`) and "server" for
@@ -557,16 +573,22 @@ export function errorKindOf(message, { cancelled = false } = {}) {
   const m = String(message ?? "");
   if (!m) return null;
   if (cancelled || /^cancelled\b/i.test(m)) return "cancelled";
-  if (/timed out|ETIMEDOUT/i.test(m)) return "timeout";
-  const http = m.match(/^HTTP (\d{3}) from /);
+  // What the route said comes before any word in it: "HTTP 504 from x: Request timed out" is the
+  // gateway's clock, not the bench's. A judge's refusal is not the route under test refusing.
+  const http = m.match(/^(judge \S+: )?HTTP (\d{3}) from /);
   if (http) {
-    const status = Number(http[1]);
-    return [401, 403, 404, 408, 429].includes(status) || status >= 500 ? "transport" : "request";
+    const status = Number(http[2]);
+    return [401, 403, 404, 408, 429].includes(status) || status >= 500 ? "transport" : http[1] ? "bench" : "request";
   }
   // "ended early" closes every stream failure the client throws (`<client>: <why> — the stream from
   // <url> ended early`: the provider's error mid-stream, no finish_reason and no [DONE], an empty
   // reply, no stream in the reply): the route's doing, and three in a row are an outage to check.
-  if (/fetch failed|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EPIPE|socket hang up|other side closed|^terminated$|: terminated\b|ended early$/i.test(m)) return "transport";
+  if (/fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EPIPE|socket hang up|other side closed|^terminated$|: terminated\b|ended early$/i.test(m)) return "transport";
+  // The bench's own clocks, by the whole message they write: the client's, an arm's (the label
+  // harness/util.js runs it under), and the client's as it was before it named itself. Anything else
+  // that "timed out" is some other clock — an arm that died says so with the last line its own
+  // program wrote, and that line may end the same way.
+  if (/^(?:judge \S+: )?(?:\S+: request|claude-code|pi|codex|thoth) timed out after [\d.]+ ?m?s$|^request timed out$/i.test(m)) return "timeout";
   return "bench";
 }
 

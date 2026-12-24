@@ -26,6 +26,7 @@ import { preflight, checkClientWith, checkServer } from "./preflight.js";
 import { holesOf, stillOpen, describeHoles, describeFill, gaugeRefusal } from "./holes.js";
 import { newRunId, saveRun, loadRun, resultsRoot } from "./results.js";
 import { pricingFor } from "./prices.js";
+import { describeCutOff } from "./failures.js";
 import { parseArgs } from "./args.js";
 import { benchVersions } from "./version.js";
 import { thermalState, sampleEnvironment, thermalSummary } from "./thermal.js";
@@ -121,6 +122,33 @@ export function describeErrors(rows) {
   const by = {};
   for (const r of rows) if (r.error) { const k = r.errorKind ?? errorKindOf(r.error) ?? "bench"; by[k] = (by[k] ?? 0) + 1; }
   return Object.entries(by).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${n} ${k}`).join(", ");
+}
+
+/**
+ * What a finished run says of the trials that gave no answer, one line each for two different
+ * things. An outage — the endpoint, the webserver, the judge — is not the model's doing, and a fill
+ * runs it again. A model that ran out of time is outside the percentages too, but failures.js counts
+ * it as a failure of the model's, so it is not called an outage here: the line says how far the
+ * replies had got, and a longer limit is advised only where one had not begun. A run that is not
+ * saved (`saved: false`) has nothing to show or to fill, so its lines name no command.
+ */
+export function describeLost(rows, id, { saved = true } = {}) {
+  const fill = `node src/bench.js --replay ${id} --holes`;
+  const kindOf = (r) => r.errorKind ?? errorKindOf(r.error) ?? "bench";
+  const late = rows.filter((r) => r.error && kindOf(r) === "timeout" && r.errorSource !== "judge" && !/^judge \S/.test(r.error));
+  const lost = rows.filter((r) => r.error && !late.includes(r) && ["transport", "timeout"].includes(kindOf(r)));
+  const lines = lost.length ? [`${describeErrors(lost)} error row(s) are not the model's doing${saved ? ` — run them again with: ${fill}` : ""}`] : [];
+  if (late.length) {
+    const writing = late.filter((r) => typeof r.cutOff?.ttftMs === "number");
+    const silent = late.filter((r) => r.cutOff && typeof r.cutOff.ttftMs !== "number");
+    const how = [writing.length ? `${writing.length} while still writing` : "", silent.length ? `${silent.length} before a first token` : ""].filter(Boolean).join(", ");
+    const next = [
+      writing.length ? `see what one was writing with: node src/cli.js show ${id} --trial ${rows.indexOf(writing[0]) + 1}` : "",
+      writing.length < late.length ? `run them again under a longer limit (BENCH_TIMEOUT_MS; ARM_TIMEOUT_MS for a harness arm) with: ${fill}` : "",
+    ].filter(Boolean).join("; ");
+    lines.push(`${late.length} trial(s) ran out of time${how ? ` (${how})` : ""}: no answer, so not in the correct %, but counted as a failure of the model's${saved ? ` — ${next}` : ""}`);
+  }
+  return lines;
 }
 
 // A replay takes the saved run's tasks, modes, clients, count, parallelism, instance seed and
@@ -374,7 +402,7 @@ export async function main(argv = process.argv.slice(2), { source = "cli", every
       console.log(
         `${tick}${mark}  ${r.task.padEnd(wTask)} ${r.mode.padEnd(wMode)} ${String(r.model).padEnd(wModel)} #${r.index}  ${String(r.latencyMs).padStart(6)}ms  ${r.reason}`,
       );
-      if (r.error) console.log(`      error: ${r.error}`);
+      if (r.error) console.log(`      error: ${[r.error, describeCutOff(r)].filter(Boolean).join(" — ")}`);
       else if (!r.correct) console.log(`      answer: ${preview(isStructuredMode(r.mode) ? r.structured ?? r.answerText : r.answerText)}`);
     },
   });
@@ -394,11 +422,10 @@ export async function main(argv = process.argv.slice(2), { source = "cli", every
     else console.log("interrupted: no trial had completed — nothing saved");
     process.exit(130);
   }
-  // Error rows that are the bench's outage, not the model's doing, and how to fill them.
-  const lost = rows.filter((r) => r.error && (r.errorKind === "transport" || r.errorKind === "timeout")).length;
   const notRun = skipped.filter((s) => s.why === "endpoint down").reduce((n, s) => n + s.trials, 0);
   const id = newRunId();
   const fillHint = `node src/bench.js --replay ${id} --holes`;
+  const lost = describeLost(rows, id, { saved: !args.noSave }); // the trials that gave no answer: an outage's, and the model's own timeouts
   const run = {
     id,
     createdAt: rows[0]?.startedAt ?? new Date().toISOString(),
@@ -432,9 +459,9 @@ export async function main(argv = process.argv.slice(2), { source = "cli", every
       ...unresolved.map((line) => `client not run — ${line}`),
       ...describeSkipped(skipped),
       ...(timeBoxHit ? [`time box of ${args.timeBox} min reached: ${completed} of ${planned} trials completed`] : []),
-      ...(interrupted ? [`interrupted: ${completed} of ${planned} trials completed — run the rest with: ${fillHint}`] : []),
+      ...(interrupted ? [`interrupted: ${completed} of ${planned} trials completed${args.noSave ? "" : ` — run the rest with: ${fillHint}`}`] : []),
       ...down.map((d) => `${d.key} stopped answering and did not come back (${d.note}): ${notRun} trial${notRun === 1 ? "" : "s"} not run`),
-      ...(lost ? [`${describeErrors(rows)} error row(s) are not the model's doing — run them again with: ${fillHint}`] : []),
+      ...lost,
     ],
     progress: { completed: rows.length, total: rows.length },
     summary,
@@ -480,10 +507,10 @@ export async function main(argv = process.argv.slice(2), { source = "cli", every
   // (RESULTS_DIR, or a command started outside a bench home, whose runs go to the checkout's).
   const where = resolvePath(process.cwd(), "results") === resultsRoot() ? "" : `  (the results directory is ${resultsRoot()})`;
   if (!args.noSave) console.log(`\nsaved: results/runs/${run.id}.json${where}`);
-  if (timeBoxHit) console.log(`\ntime box: ${args.timeBox} min reached — ${completed} of ${planned} trials completed; the run is saved as "timeout"`);
+  if (timeBoxHit) console.log(`\ntime box: ${args.timeBox} min reached — ${completed} of ${planned} trials completed${args.noSave ? "" : '; the run is saved as "timeout"'}`);
   if (interrupted) console.log(`\ninterrupted: ${completed} of ${planned} trials completed${args.noSave ? "" : `; the run is saved as "cancelled" — run the rest with: ${fillHint}`}${gateSpec ? " (gates not evaluated)" : ""}`);
-  if (partial) console.log(`\npartial: ${down.map((d) => d.key).join(", ")} stopped answering — ${notRun} trial(s) were not run; the run is saved as "partial"`);
-  if (lost) console.log(`\n${describeErrors(rows)} error row(s) are not the model's doing — run them again with: ${fillHint}`);
+  if (partial) console.log(`\npartial: ${down.map((d) => d.key).join(", ")} stopped answering — ${notRun} trial(s) were not run${args.noSave ? "" : '; the run is saved as "partial"'}`);
+  for (const line of lost) console.log(`\n${line}`);
   if (parentRun) console.log(`\n${holes ? describeFill(parentRun, run, holes) : describeReplay(parentRun, run)}`);
   if (run.gates) console.log(`\n${describeRunGates(run.gates)}`);
 }

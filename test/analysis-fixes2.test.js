@@ -97,7 +97,7 @@ test("a compaction stamps why each failed row failed before it strips the text t
     f({ index: 4, task: "restock3", reason: "2/3 items restocked", toolUseOk: false, toolUseReason: "never updated 1 of the 3 low items" }),
     f({ index: 5, task: "clarify2", reason: "restocked before asking which item was meant", dialogue: [{ user: "u", answer: "Done — I restocked sku-1." }, { user: "u2", answer: "ok" }] }),
     f({ index: 6, task: "clarify2", reason: "never asked which item was meant", dialogue: [{ user: "u", answer: "I restocked sku-1 for you." }, { user: "u2", answer: "ok" }] }),
-    f({ index: 7, reason: "exception", error: "cp:m: request timed out after 120 s", answerText: "", structured: null, toolCalls: [] }), // an error row from before kinds were recorded
+    f({ index: 7, reason: "exception", error: "cp:m: request timed out after 120 s", answerText: "", structured: null, toolCalls: [], cutOff: { ttftMs: 900, ttfaMs: null, reasoningChars: 80_000, answerChars: 0, tail: "Wait, " } }), // an error row from before kinds were recorded
     f({ index: 8, reason: "answered 5, expected 7", failure: { kind: "value", detail: "near" } }), // stamped on its day: the stamp stands
     f({ index: 9, correct: true, reason: "ok" }),
   ];
@@ -119,6 +119,7 @@ test("a compaction stamps why each failed row failed before it strips the text t
   assert.ok(back.compacted);
   assert.ok(back.rows.every((r) => r.answerText === null && r.prompt === null), "the bulky text is gone");
   assert.equal(back.rows[4].dialogue[0].answer, null);
+  assert.deepEqual(back.rows[6].cutOff, { ttftMs: 900, ttfaMs: null, reasoningChars: 80_000, answerChars: 0, tail: null }, "how far a cut-off reply had got stays; its text goes");
   assert.deepEqual(indexed(), before, "failure_kind and failure_detail are what they were");
   // Each failed row carries the reading the index held, so a view over the file agrees with it.
   assert.deepEqual(back.rows.map((r) => r.failure ?? null), before.map((r) => (r.kind ? { kind: r.kind, detail: r.detail } : null)));

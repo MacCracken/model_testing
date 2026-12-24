@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { newStaircase, fitThreshold, estimateOf, runGauge, describeGauge, describeEstimate, pathText, rereadGauge, stopNote, gaugeArgs, gaugeCommand, unfinishedFamilies } from "../src/gauge.js";
+import { newStaircase, fitThreshold, estimateOf, runGauge, describeGauge, describeEstimate, pathText, rereadGauge, stopNote, clockNote, clockAdvice, CLOCK_ADVICE, WRITING_ADVICE, steadyNote, notesBeside, gaugeArgs, gaugeCommand, unfinishedFamilies } from "../src/gauge.js";
 import { seedFor } from "../src/tasks/gen.js";
 import { trialKey } from "../src/runner.js";
 
@@ -429,4 +429,126 @@ test("rereadGauge gives a saved gauge today's reading: a position the file recor
   assert.equal(f.position, "on");
   assert.doesNotMatch(describeGauge(rereadGauge(saved)), /clears the ladder/);
   assert.deepEqual(f.reach, { low: 4, high: 12 });
+});
+
+test("rereadGauge with a run's rows: a step takes the verdict its row carries now, the lost attempt aside, and the levels walked stay", () => {
+  const path = [2, 2, 3, 2, 2, 3].map((level, i) => ({ level, rung: level - 1, index: i + 1, correct: i !== 2 && i !== 5 }));
+  const gauge = { byFamily: { code: { family: "code", ladder: [1, 2, 3], path, ...estimateOf(path, [1, 2, 3]) } } };
+  const row = (step, correct, extra = {}) => ({ correct, gauge: { family: "code", level: path[step - 1].level, step, counted: true, ...extra } });
+  const rows = [row(1, true), row(2, true), row(3, false, { counted: false, lost: true }), row(3, true), row(4, true), row(5, true), row(6, true)];
+  const again = rereadGauge(gauge, rows).byFamily.code;
+  assert.deepEqual(again.path.map((s) => s.correct), [true, true, true, true, true, true]);
+  assert.deepEqual(again.path.map((s) => s.level), [2, 2, 3, 2, 2, 3], "the walk is the one that was run");
+  assert.equal(again.position, "over");
+  assert.equal(gauge.byFamily.code.path[2].correct, false, "the saved gauge is not written into");
+  assert.deepEqual(rereadGauge(gauge).byFamily.code.path, path, "without rows the walk is read as saved");
+});
+
+test("a miss by timeout is a miss and is said to be the clock's: on the step, beside the reading, and in a walk saved before the steps kept it", async () => {
+  // Two passes at 2 and 3, then a timeout at 4 every time: the walk goes 2 2 3 3 4× 3 3 4×.
+  const runOne = async ({ task, index }) => (task.name === "wordmath4"
+    ? { task: task.name, index, correct: false, error: "local:slow: request timed out after 300 s", errorKind: "timeout", errorSource: "endpoint" }
+    : { task: task.name, index, correct: true });
+  const fam = { family: "wordmath", ladder: [2, 3, 4], start: 2, taskFor: (level) => ({ name: `wordmath${level}`, harness: {} }) };
+  const { gauge, rows, partial } = await runGauge({ client: { name: "local:slow" }, families: [fam], instanceSeed: 1, maxTrials: 8, runOne });
+  const f = gauge.byFamily.wordmath;
+  assert.equal(partial, false, "a timeout is no outage");
+  assert.deepEqual(f.path.map((s) => [s.level, s.correct, s.timedOut ?? false]), [[2, true, false], [2, true, false], [3, true, false], [3, true, false], [4, false, true], [3, true, false], [3, true, false], [4, false, true]]);
+  assert.equal(clockNote(f), "2 of 2 misses timed out");
+  const text = describeGauge(gauge);
+  assert.match(text.split("\n").find((l) => l.startsWith("wordmath")), / {2}\[2 of 2 misses timed out\]$/);
+  assert.match(text.split("\n").at(-1), /BENCH_TIMEOUT_MS/);
+
+  // A gauge saved without the mark gets it from its rows, and reads the same otherwise.
+  const old = { ...gauge, byFamily: { wordmath: { ...f, path: f.path.map(({ timedOut: _t, ...s }) => s) } } };
+  assert.equal(clockNote(rereadGauge(old).byFamily.wordmath), "");
+  assert.deepEqual(rereadGauge(old, rows).byFamily.wordmath.path, f.path);
+  assert.deepEqual(rereadGauge(old, rows.map(({ errorKind: _k, ...r }) => r)).byFamily.wordmath.path, f.path, "a row that names no kind is read from its message");
+  assert.equal(describeGauge(rereadGauge(old, rows)), text);
+
+  // A wrong answer is not the clock's, and a walk with no timeout prints no word of one.
+  const wrong = rereadGauge(gauge, rows.map(({ error: _e, errorKind: _k, ...r }) => r));
+  assert.equal(clockNote(wrong.byFamily.wordmath), "");
+  assert.doesNotMatch(describeGauge(wrong), /timed out|BENCH_TIMEOUT_MS/);
+  assert.equal(clockNote({ path: [{ correct: false, timedOut: true }, { correct: false }, { correct: true }] }), "1 of 2 misses timed out");
+  assert.equal(clockNote({ path: [{ correct: false, timedOut: true }] }), "1 of 1 miss timed out");
+  assert.equal(clockNote({}), "");
+});
+
+test("a timeout in the middle of a reply is told from one before it: on the step, in the note, in the advice, and read again from the rows", async () => {
+  // The 9 B's inline `needlehop` walk: right in a minute or two, or writing on until the clock runs out.
+  const cut = { 3: { ttftMs: 44_000, ttfaMs: null, reasoningChars: 121_340, answerChars: 0, tail: "Wait, " }, 4: { ttftMs: null, ttfaMs: null, reasoningChars: 0, answerChars: 0, tail: "" } };
+  const walked = async (kinds) => {
+    let late = 0;
+    return runGauge({
+      client: { name: "local:m" }, instanceSeed: 1, maxTrials: 8,
+      families: [{ family: "needlehop", ladder: [1, 2, 3], start: 2, taskFor: (level) => ({ name: `needlehop${level}`, harness: {} }) }],
+      runOne: async ({ task, index }) => (task.name === "needlehop3"
+        ? { task: task.name, index, correct: false, error: "local:m: request timed out after 900 s", errorKind: "timeout", errorSource: "endpoint", cutOff: cut[kinds[late++ % kinds.length]] ?? null }
+        : { task: task.name, index, correct: true }),
+    });
+  };
+  const loops = await walked([3]);
+  const f = loops.gauge.byFamily.needlehop;
+  assert.deepEqual(f.path.filter((s) => !s.correct).map((s) => s.timedOut), ["writing", "writing"]);
+  assert.equal(clockNote(f), "2 of 2 misses timed out, still writing");
+  assert.deepEqual(clockAdvice(f), [WRITING_ADVICE], "a longer limit is not what this walk calls for");
+  assert.doesNotMatch(describeGauge(loops.gauge), /BENCH_TIMEOUT_MS/);
+  assert.match(describeGauge(loops.gauge), /show <run> --trial <n>/);
+
+  const slow = (await walked([4])).gauge.byFamily.needlehop;
+  assert.equal(clockNote(slow), "2 of 2 misses timed out, before a first token");
+  assert.deepEqual(clockAdvice(slow), [CLOCK_ADVICE]);
+
+  const both = await walked([3, 4]);
+  assert.equal(clockNote(both.gauge.byFamily.needlehop), "2 of 2 misses timed out, 1 still writing and 1 before a first token");
+  assert.deepEqual(clockAdvice(both.gauge.byFamily.needlehop), [CLOCK_ADVICE, WRITING_ADVICE]);
+  assert.equal(clockNote({ path: [{ correct: false, timedOut: true }, { correct: false, timedOut: "writing" }, { correct: false }] }), "2 of 3 misses timed out, 1 still writing", "a row that does not say is not guessed at");
+  assert.deepEqual(clockAdvice({ path: [{ correct: true }, { correct: false }] }), []);
+
+  // Read again from the rows: the same walk, also when the steps say only that they timed out.
+  assert.deepEqual(rereadGauge(both.gauge, both.rows).byFamily.needlehop.path, both.gauge.byFamily.needlehop.path);
+  const plain = { ...both.gauge, byFamily: { needlehop: { ...both.gauge.byFamily.needlehop, path: both.gauge.byFamily.needlehop.path.map((s) => (s.timedOut ? { ...s, timedOut: true } : s)) } } };
+  assert.equal(clockNote(rereadGauge(plain).byFamily.needlehop), "2 of 2 misses timed out");
+  assert.deepEqual(rereadGauge(plain, both.rows).byFamily.needlehop.path, both.gauge.byFamily.needlehop.path);
+});
+
+test("a break that a steady slip rate explains as well is not claimed: the reading says so, and a real break is left alone", () => {
+  const ladder = [2, 3, 4, 6, 8, 10, 12];
+  const pathOf = (s) => s.split(" ").map((m, i) => { const level = parseInt(m, 10); return { level, rung: ladder.indexOf(level), index: i + 1, correct: m.endsWith("+") }; });
+  // The 27 B's saved `follow` walk: right 9 of 12, its misses at 6, 6, 8 — and 81 of 94 at 6 and 8 hops when counted.
+  const slips = estimateOf(pathOf("6+ 6+ 8+ 8+ 10- 8- 6+ 6- 4+ 4+ 6- 4+"), ladder);
+  assert.equal(slips.position, "on");
+  assert.equal(slips.steady, 67);
+  assert.equal(steadyNote(slips), `or no break: a steady ${slips.steady}% right fits this walk too`);
+  // Ten passes under the limit and three misses over it: no one rate gives that.
+  const real = estimateOf(pathOf("6+ 6+ 8- 6+ 6+ 8- 6+ 6+ 8-"), ladder);
+  assert.equal(real.position, "on");
+  assert.equal(real.steady, null);
+  assert.equal(steadyNote(real), "");
+  // Only a reading "on" the ladder claims a break; the others claim none.
+  assert.equal(estimateOf(pathOf("10+ 10+ 12- 10+ 10+ 12+ 12+ 12+"), ladder).steady, null);
+  assert.equal(steadyNote({}), "");
+  assert.deepEqual(notesBeside({ trials: 3, stopped: "budget", steady: 80, path: [{ correct: false, timedOut: true }] }), ["budget", "1 of 1 miss timed out", "or no break: a steady 80% right fits this walk too"]);
+});
+
+test("over many seeded walks the note catches most breaks a flat 86% model is read to have, and few of a model that has one", async () => {
+  const { dice } = await import("../src/tasks/gen.js");
+  const ladder = [2, 3, 4, 6, 8, 10, 12];
+  const share = (passAt) => {
+    let on = 0, noted = 0;
+    for (let i = 1; i <= 300; i++) {
+      const d = dice(i * 7919);
+      const s = walkWith(newStaircase({ ladder }), (level) => d.int(1, 1000) <= 1000 * passAt(ladder.indexOf(level)));
+      const e = estimateOf(s.trials, ladder);
+      if (e.position === "on") { on++; if (e.steady !== null) noted++; }
+    }
+    return { on, noted, pct: (100 * noted) / on };
+  };
+  const flat = share(() => 0.86);
+  assert.ok(flat.on > 60 && flat.on < 150, `a flat model reads as breaking in ${flat.on} of 300 walks`);
+  assert.ok(flat.pct > 45, `noted ${flat.noted} of ${flat.on}`);
+  const breaks = share((rung) => 1 / (1 + Math.exp(3 * (rung - 3.5))));
+  assert.ok(breaks.on > 280, `a model with a limit reads as breaking in ${breaks.on} of 300 walks`);
+  assert.ok(breaks.pct < 25, `noted ${breaks.noted} of ${breaks.on}`);
 });

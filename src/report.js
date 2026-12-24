@@ -7,7 +7,7 @@ import { describeAbstention } from "./abstain.js";
 
 import { describeSignificance, describeUnmatched, twoByTwo, describeStability, describePaired, describePower, isStructuredMode } from "./runner.js";
 import { describeThermal } from "./thermal.js";
-import { describeFailures } from "./failures.js";
+import { describeCutOff, describeFailures } from "./failures.js";
 
 const fmtDelta = (d) => d
   ? `${d.noHarnessPct.toFixed(1)}% -> ${d.harnessPct.toFixed(1)}% (${d.deltaPp >= 0 ? "+" : ""}${d.deltaPp.toFixed(1)}pp)  [${describeSignificance(d)}]`
@@ -310,6 +310,7 @@ export function trialTimeline(row) {
   };
   const tag = (kind) => `${"".padStart(9)}  ${kind.padEnd(11)}`;
   for (const e of traceEvents(row)) {
+    if (row.error && e.kind === "assistant" && !e.text) continue; // no reply came: the lines below say what did
     const at = typeof e.ms === "number" ? `+${e.ms}ms` : "";
     let line;
     switch (e.kind) {
@@ -323,6 +324,10 @@ export function trialTimeline(row) {
   if (row.schemaValid !== null && row.schemaValid !== undefined) L.push(`${tag("schema")} ${row.schemaValid ? "valid" : `invalid: ${(row.schemaErrors ?? []).join("; ")}`}`);
   if (row.toolUseOk !== null && row.toolUseOk !== undefined) L.push(`${tag("tool use")} ${row.toolUseOk ? "correct" : "wrong"}${row.toolUseReason ? `: ${row.toolUseReason}` : ""}`);
   if (typeof row.judgeScore === "number") L.push(`${tag("judge")} ${row.judgeScore.toFixed(2)}${row.judgeReason ? `: ${row.judgeReason}` : ""}`);
+  if (row.cutOff) {
+    L.push(`${tag("cut off")} ${describeCutOff(row)}`);
+    if (row.cutOff.tail) L.push(`${tag("its end")} …${row.cutOff.tail.replace(/\s+/g, " ").trim().slice(-300)}`);
+  }
   L.push(`${tag("verdict")} ${verdict}`);
   return L.join("\n");
 }

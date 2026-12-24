@@ -22,6 +22,7 @@ import { getTask, capabilityMap, levelMap, seededMap } from "./tasks/registry.js
 import { failureOptsFrom, failureMetaOf } from "./failures.js";
 import { scoreRecord, summarize, isStructuredMode, judgedCalls } from "./runner.js";
 import { parseJSONLoose } from "./json.js";
+import { rereadGauge } from "./gauge.js";
 import { benchVersions } from "./version.js";
 import { usageFromTranscript } from "./harness/reread.js";
 
@@ -57,8 +58,7 @@ export async function rescoreRun(run, { judge = null, taskFor = getTask, now = n
     // The JSON reader is part of the scoring pipeline too: a structured answer is read again from
     // the final message the row keeps, so a reader fix reaches saved rows like a scorer fix does.
     if (isStructuredMode(row.mode) && typeof row.answerText === "string" && row.answerText.length) {
-      const again = parseJSONLoose(row.answerText);
-      if (JSON.stringify(again) !== JSON.stringify(row.structured ?? null)) { row.structured = again; reparsed++; }
+      row.structured = parseJSONLoose(row.answerText);
     }
     // An arm's usage is derived by its parser and by nothing else. Codex's cached input was once
     // added on top of the input that already held it; a row that kept its whole transcript has the
@@ -86,6 +86,8 @@ export async function rescoreRun(run, { judge = null, taskFor = getTask, now = n
       continue;
     }
     scored++;
+    // Counted once the row is scored: scoreRecord may read a later value of the reply than the reader's.
+    if (JSON.stringify(row.structured ?? null) !== JSON.stringify(original.structured ?? null)) reparsed++;
     rows.push(row);
     const after = verdicts(row);
     if (!!before.correct !== !!after.correct) {
@@ -110,6 +112,8 @@ export async function rescoreRun(run, { judge = null, taskFor = getTask, now = n
   // as `versions` — the note of the day says so, and nothing can put the original back.
   const note = { at: now.toISOString(), from: run.versions ?? null, by: benchVersions(), scored, flipped: flips.length, changed, reparsed, usageReread: reread, skipped: skipped.length };
   const out = { ...run, summary, rows, rescored: [...(run.rescored ?? []), note] };
+  // A gauge keeps its walk beside the rows, a verdict per step: a row that flipped takes its step along.
+  if (run.gauge) out.gauge = rereadGauge(run.gauge, rows);
   return { run: out, flips, skipped, scored, changed, reparsed, usageReread: reread, note: null };
 }
 

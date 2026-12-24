@@ -192,7 +192,7 @@ async function main() {
       // A gauge run: the reading per family first, read again from the walks the run kept.
       if (run.gauge) {
         const { describeGauge, rereadGauge } = await import("./gauge.js");
-        console.log(`${describeGauge(rereadGauge(run.gauge))}\n`);
+        console.log(`${describeGauge(rereadGauge(run.gauge, run.rows))}\n`);
       }
       printSummary(summary);
       if (args.table) console.log(`\n${summaryTable(summary)}`);
