@@ -33,6 +33,11 @@ newest, and they sit on top.
   its tests start in a fresh clone. `.env.example` said `SUT_PORT` moves the webserver; it moves where
   the bench looks for it, and the webserver listens on `PORT`.
 
+### Measured (docs/results.md, "The logs read inline")
+- **The 27 B's four timed-out 100k trials, run again with 22 minutes each** (2026-12-24): all four
+  ended by themselves within 15, one of them right. On the planted line and the two-step search it is
+  now right on 4 of 13 attempts at that size, where it was 3 of 10 (the fourth trial asks for a count).
+
 ## 0.5.0 — 2026-12-24 — a reviewed bench that gauges
 
 The first tagged release. Five things happened: the whole bench was reviewed by a second set of

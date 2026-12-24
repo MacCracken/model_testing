@@ -2726,7 +2726,7 @@ free-form.
 | restock, fanout, paged | clears the ladder (≥ 30, ≥ 16, ≥ 7) | not walked |
 | clarify, dialogue, toolpick | clears the ladder (≥ 6, ≥ 4, ≥ 13) | not walked |
 | follow | read as breaking at 7.6 (5.3–11.8); clears the ladder (≥ 12) on a longer walk on 2026-12-24 | not walked |
-| needle, needlehop | clears the ladder (≥ 100k) | right on 21 of 22 attempts to 64k and on 3 of 10 at 100k (planted line and two-step search), on 2026-12-24 ("The logs read inline") |
+| needle, needlehop | clears the ladder (≥ 100k) | right on 21 of 22 attempts to 64k and on 4 of 13 at 100k (planted line and two-step search), on 2026-12-24 ("The logs read inline") |
 
 With tools it breaks on no ladder. Two first readings said otherwise, or said nothing, and were
 walked again the next day ("Second walks"). `follow`'s 7.6 was a steady slip read as a limit.
@@ -2973,30 +2973,35 @@ and two of the five trials it had finished once before: free-form `code3` #3 in 
 **`qwen3.8:27b-mlx` is sound up to the 64k log and mostly fails at 100k, on both questions.** Three runs:
 the first walk (`20261224T101721-c7c7`, five minutes a request), a second that started at 100k
 (`20261224T125353-5e65`) and a fixed count of four at 100k (`20261224T152604-ee50`), both with
-fifteen. Every attempt on the planted-line and the two-step question that got as far as a first token:
+fifteen. The fixed count's four timeouts were then run again with 22 minutes (`20261224T192508-7afa`
+and `20261224T200046-e475`, below). Every attempt on the planted-line and the two-step question that
+got as far as a first token:
 
 | log size | planted line, attempts right | two-step search, attempts right |
 |---|---|---|
 | 16k | 2 of 2 | 2 of 2 |
 | 32k | 4 of 4 | 2 of 2 |
 | 64k | 5 of 6 | 6 of 6 |
-| 100k | 1 of 4 | 2 of 6 |
+| 100k | 2 of 6 | 2 of 7 |
 
 Counted once a log, by the first of these attempts that was read from the start, that is 16 of 16
-logs up to 64k and 2 of 6 at 100k (Fisher exact, p = 0.002). Unlike ornith's, its logs at 100k are
-not settled: of the four tried twice, two went one way once and the other way the next time. The
-seven 100k attempts that failed:
+logs up to 64k and 2 of 6 at 100k (Fisher exact, p = 0.002). Its logs at 100k are not settled, as
+ornith's were at the smaller sizes: of the four tried more than once, two came out right at one
+attempt and not at another. The nine 100k attempts that failed:
 
 - **Three say that a line is not there which is**: once the planted line itself, twice the line of the
   retried request, whose id it had just read out correctly.
-- **One quotes the line it was asked about with a message that is not in it** ("batch flushed",
-  where the log has "retry of req 4415ce"), so it never sees which request was retried and reports
-  the latency of the retry.
+- **Two join two lines into one**: both finished attempts on one log, the same way each time. They
+  quote the line they were asked about (194) with the end of another, 575 lines further down
+  (`bytes=471 msg="batch flushed"`, where line 194 ends in "retry of req 4415ce"). So they never see
+  which request was retried, and report the latency of the retry.
+- **One gives another request's line.** Asked for request `ca4e92` (543 ms, line 239), it gave the line
+  of `3a7f09` (754 ms, line 1628) under the id it was asked for, with the hour changed. The two lines
+  have nothing in common but the minute.
 - **Three were still writing at 15 minutes**, 19,000 to 42,000 characters after a first token at 440
   to 493 s: one going back over the same minutes of the log, one copying out request ids, one
   arguing with itself ("OK, I'm going to give my final answer. I'll go with 801ms. Hmm, actually").
-  Whether more time would have ended them is not known; an attempt that came out right was done
-  within 15 s of its first token.
+  An attempt that came out right was done within 15 s of its first token, but for one that took 127.
 
 The one miss at 64k is a line mixed up with a look-alike 579 lines further down: asked for request
 `d232ce` (253 ms), it gave the line of `d23a37` (397 ms; the same service, level and message) under
@@ -3006,12 +3011,22 @@ The fixed count also asked `needle`'s other two questions once each at 100k: it 
 with a CRITICAL event, and was still going through the log for one service's ERROR lines (33 of
 them) when its time ran out.
 
+**The four that ran out of time finished inside it the next time.** Run again from the start with 22
+minutes a request, all four ended by themselves in 9 to 15, so the longer limit was never used,
+although the laptop was slower than before (a first token after 473 to 553 s; other work was running
+on it). One is right: the planted line, found again. Two are the wrong answers described above. The
+fourth, the count of ERROR lines, says 15 for 33: of the 15 lines it lists, 11 are in the log as
+written, one is there an hour later, and three match no line at the time given (their host and
+message do, at another time, and two of those lines are on its list already). So how long this model
+goes on writing changes from one attempt to the next on the same log. What the first replies would
+have come to is still not known. With these four the fixed count is right on 4 of 8.
+
 Two things about the second walk. Its four 100k trials were first cut off at 301 s by a fault of the
 bench (CHANGELOG.md) and asked again at once, so Ollama had part of the prompt in its cache and
-answered sooner; the fixed count, read from the start, did no better (2 of 6 against 1 of 4). And
-its readings, "breaks at 85,600" for `needle` (noted as doubtful) and "breaks at 83,800" for
-`needlehop`, are what the count bears out: a limit between the 64k and the 100k log (85,000 and
-133,000 tokens as the model counts them).
+answered sooner; the fixed count's first attempts, read from the start, did no better (2 of 6
+against 1 of 4). And its readings, "breaks at 85,600" for `needle` (noted as doubtful) and "breaks
+at 83,800" for `needlehop`, are what the count bears out: a limit between the 64k and the 100k log
+(85,000 and 133,000 tokens as the model counts them).
 
 **On the logs both met, they fail in different places.** At 100k ornith finds the planted line in
 all four logs it was given, the 27 B's two among them; the 27 B gets neither of those two at its

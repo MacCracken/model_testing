@@ -169,7 +169,7 @@ remains, with the version that takes it:
 | Coding | twelve seeded kinds over three levels, hidden tests in a sandbox | a fourth level; repository-scale tasks would need a container | 0.7.0 / 0.9.0 |
 | Multi-turn | `dialogue`, `clarify` (a user who reacts), open candidates count | a second vague turn, longer scripts; arms through their session channels | 0.7.0 / 0.9.0 |
 | Tool use | the tool tasks, `fanout`, `follow`, `toolpick`, `paged`, `typed`, the BFCL anchors | a harder `typed`; a `toolpick` tier that differs by description; transient failures on reads | 0.7.0 |
-| Long context | needles and two-hop needles from 2 k to 400 k tokens | three local models not yet gauged; two jobs left on the two that are (G1) | 0.6.0 |
+| Long context | needles and two-hop needles from 2 k to 400 k tokens | three local models not yet gauged; one job left on the two that are (G1) | 0.6.0 |
 | Structured extraction | four tiers, injection through the document | a fifth tier (the 27 B clears the fourth inline) | 0.7.0 |
 | Statistics | everything in the table above | a suite that spends its trials where a model is near 50 % ([61]) | 0.6.0 |
 | Preference / open-ended | one absolute judge score | pairwise judging with human-calibrated ratings ([30]) | 0.9.0 |
@@ -261,9 +261,8 @@ items let a checkpoint be gauged with no hosted route in reach.
   every model meets the same instances at the levels they share. Both modes took about four hours on
   ornith and two and a half on the 27 B. For the inline logs on this machine set `BENCH_TIMEOUT_MS`
   to fifteen minutes: the 100k log takes the 27 B over seven to read. Left on the two that are done:
-  `needlehop100k` free-form on ornith, which its walks never reached, and the 27 B's timed-out 100k
-  trials under a longer limit, to see whether more time ends a reply that was still writing. The
-  result is a checkpoint card per model that says where each one breaks.
+  `needlehop100k` free-form on ornith, which its walks never reached. The result is a checkpoint card
+  per model that says where each one breaks.
 - **M2. `muse-glimmer:30b-mlx`** has no rows at all: the eight-task set, then the queue's batch.
   **`gemma4:31b-mlx` is back in the store** — its 175 lost rows fill with `replay --holes`
   (decision 2 below resolves itself).
