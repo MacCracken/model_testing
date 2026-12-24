@@ -548,7 +548,7 @@ export function settleStaleRuns({ olderThanMs = STALE_AFTER_MS, now = Date.now()
     saveRun({
       ...run,
       status: "interrupted",
-      finishedAt: new Date(mtimeMs).toISOString(),
+      finishedAt: new Date(Math.round(mtimeMs)).toISOString(), // a file time can sit a hair under its millisecond (Node 22's libuv cuts to microseconds)
       progress: { ...(run.progress ?? {}), completed: rows.length, total: total ?? rows.length },
       warnings: [...(run.warnings ?? []), `${INTERRUPTED_NOTE} — ${scored}${total ? ` of ${total}` : ""} trial${(total ?? scored) === 1 ? " was" : "s were"} scored; run the rest with: node src/cli.js replay ${id} --holes`],
       summary: summarize(withSeeded(rows), tagsOf(rows)),

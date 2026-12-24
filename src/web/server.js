@@ -859,7 +859,7 @@ export function serve({ port = 4000, host = "127.0.0.1", signals = true } = {}) 
       console.log(`llm-harness-bench UI  ->  ${url}`);
       const others = otherUrls(host, got);
       if (others.length) console.log(`also answers at       ->  ${others.join("  ")}`);
-      console.log(`system under test     ->  ${SUT_BASE}  (start it with: cd webserver && npm start)`);
+      console.log(`system under test     ->  ${SUT_BASE}  (start it with: npm start --prefix webserver)`);
       const warning = bindWarning(host);
       if (warning) console.warn(warning);
       resolvePromise({ server, url });

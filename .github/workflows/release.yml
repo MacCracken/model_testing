@@ -1,0 +1,66 @@
+name: Release
+
+# A release is a pushed tag that is the plain version: 0.6.0, no leading v.
+# The steps before the tag are in docs/development/releasing.md.
+on:
+  push:
+    # Wider than the tags we want, on purpose: `v0.6.0` or `0.6` fails the check below and says why,
+    # where a pattern for x.y.z alone would leave a mistyped tag with no run and no release.
+    tags: ['[0-9]*', 'v[0-9]*']
+
+# Read-only by default. Only the job that publishes can write, so the tests never run with that token.
+permissions:
+  contents: read
+
+jobs:
+  # First and on its own, so a wrong tag fails in seconds and not after the test matrix.
+  check:
+    name: Check the tag, the version and the changelog
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check
+        env:
+          TAG: ${{ github.ref_name }}
+        run: node scripts/release.js check "$TAG"
+
+  ci:
+    name: CI Gate
+    needs: [check]
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: Release
+    needs: [ci]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Write the notes from the changelog
+        env:
+          TAG: ${{ github.ref_name }}
+        run: node scripts/release.js notes "$TAG" > "$RUNNER_TEMP/notes.md"
+
+      - name: Publish
+        # `gh` is on the runner, so no third-party action is handed the write token. A job that is
+        # run again after the release exists brings its notes up to date, and publishes it if it was
+        # a draft.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release edit "$TAG" --draft=false --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          fi

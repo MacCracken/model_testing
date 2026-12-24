@@ -10,7 +10,7 @@ ones that file used and stay stable across the roadmap, the changelog and the re
 
 | Version | Theme | State |
 |---|---|---|
-| 0.5.0 | A reviewed bench that gauges: 125 confirmed defects fixed, failure kinds, open levels, the adaptive gauge, a job queue, the checkpoint card | **this release** — see the changelog |
+| 0.5.0 | A reviewed bench that gauges: 125 confirmed defects fixed, failure kinds, open levels, the adaptive gauge, a job queue, the checkpoint card | released 2026-12-24 — see the changelog |
 | 0.6.0 | The local picture, complete: every local model gauged and under treatment, the results the review invalidated run again | next |
 | 0.7.0 | Headroom: harder tiers where a model clears the ladder | open |
 | 0.8.0 | Checkpoints: contamination policy, the card and the gate in a training loop | waits on the first house checkpoint |
@@ -18,19 +18,19 @@ ones that file used and stay stable across the roadmap, the changelog and the re
 | 1.0.0 | A stable bench: frozen row schema, every table regenerable | criteria below |
 
 Minor versions are themes, not deadlines. A version is tagged when its items are in the changelog
-and `npm test` passes; nothing here is promised by date. Until 1.0.0 a minor version may change
-what a saved row means — the changelog says so when it does, and `cli rescore` brings saved rows
-to today's reading.
+and `npm test` passes ([releasing.md](releasing.md) has the steps); nothing here is promised by
+date. Until 1.0.0 a minor version may change what a saved row means — the changelog says so when it
+does, and `cli rescore` brings saved rows to today's reading.
 
 ## Start here (handoff, 0.5.0)
 
-- **Run it.** `npm test` (no model or server needed), then `node src/cli.js serve` for the UI on
-  :4000 and `node webserver/server.js` for the system under test on :3000. Node 22.13 or later
-  (the sandbox runs under the permission model and the index uses `node:sqlite`). The webserver
-  listens on `PORT`; the bench reads the server's port from `SUT_PORT`. Keys and `LOCAL_ENDPOINTS`
-  live in `.env`; runs land in `results/runs/`, the SQLite index beside them; `node src/cli.js
-  anchors fetch all` pulls the public sets into `anchors/` before a suite that includes them can
-  start (the preflight refuses otherwise).
+- **Run it.** `npm ci --prefix webserver` once, `npm test` (no model or server needed), then `node
+  src/cli.js serve` for the UI on :4000 and `node webserver/server.js` for the system under test on
+  :3000. Node 22.13 or later (the sandbox runs under the permission model and the index uses
+  `node:sqlite`). The webserver listens on `PORT`; the bench reads the server's port from `SUT_PORT`.
+  Keys and `LOCAL_ENDPOINTS` live in `.env`; runs land in `results/runs/`, the SQLite index beside
+  them; `node src/cli.js anchors fetch all` pulls the public sets into `anchors/` before a suite that
+  includes them can start (the preflight refuses otherwise).
 - **Leave it alone.** `node src/cli.js queue add <a bench line>` (or `--file tonight.txt`), then
   `queue run --sut`: one job at a time per endpoint, a webserver of the queue's own on :3001 (the
   desktop app's preview stops the shared one on its own schedule), a refused preflight waits and
@@ -111,7 +111,7 @@ goes wrong, and a second reader finds what the author's tests pin in place.
 | Reading | the text report, CSV / JSONL export, the SQLite index, `cli card` (one page per model: capabilities, breaks, failure kinds, treatments, cost, gaps, a paired comparison by shared instance), the web UI |
 | UI | Ledger design; a setup panel with every treatment and an "add a level" box; a live grid drawn from the runner's own plan, grouped by task, with error cells apart from failures and endpoint notices; headline, 2×2, cost, calibration, abstention, gauge and failure-kind blocks; scorecard with radars and sparklines; lineage; curves; paired comparison (also for a one-model run against another run on its seed); a paged, searchable trial log; a trial drawer that is a dialog |
 | Sandbox | a child Node process under the permission model with an empty environment; results compared in the parent, so a candidate cannot grade itself |
-| Tests | 865, none needing a model; the webserver, the web server and the sandbox run in-process or as child processes |
+| Tests | 874 (865 at 0.5.0), none needing a model, run by CI on Ubuntu and macOS; the webserver, the web server and the sandbox run in-process or as child processes |
 
 ### Where the models stand
 

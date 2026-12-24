@@ -845,7 +845,7 @@ itself.
   `main` in the cli process. `show` and `export` take `--with-fills` (the run read together with
   its fills; plain `show` says when fills exist), `gate` always reads them, and a `--mode` that
   names no mode is an error rather than an empty table.
-- `test/` — `npm test` (node:test, no deps). Scorers are tested with synthetic ground values, the
+- `test/` — `npm test` (node:test, no deps but the webserver's own express: `npm ci --prefix webserver` once). Scorers are tested with synthetic ground values, the
   runner with a fake client; nothing in the suite needs a model, a key or a running webserver
   (the tests that exercise the system under test start it in-process on a port of their own).
 
@@ -1179,4 +1179,14 @@ until 0.5.0); `CHANGELOG.md` records what shipped by version and date and `docs/
 every measurement table. When something ships, move it from the roadmap to the changelog, and keep
 every claim tied to what the tests and saved runs actually show. The bench's version is
 `package.json`'s (recorded on every run as `versions.bench`); a release is tagged when its roadmap
-items are in the changelog and `npm test` passes.
+items are in the changelog and `npm test` passes. **Versions and tags are plain: `0.6.0`, never
+`v0.6.0`.** New work goes under a top changelog section headed `## Unreleased — what it is`, which
+becomes `## 0.6.0 — YYYY-MM-DD — what it is` for the release. `scripts/release.js` holds the checks
+(`check [tag]`: the version, the tag and the changelog's top section agree; without a tag also that the
+checkout is a clean `main`, the same commit as origin's, and the tag free here and there) and the release's text (`notes <version>`: the changelog section,
+unwrapped, its links absolute); `npm run release:check` runs the first by hand.
+`.github/workflows/ci.yml` runs `npm test` on Ubuntu (the `engines` floor and every later LTS Node)
+and macOS; `release.yml` runs on a pushed tag — the check, then ci.yml as its gate, then `gh release
+create` in the one job that may write. Actions are pinned by commit. The steps are in
+`docs/development/releasing.md`. `npm test` names its files by a pattern (`"test/*.test.js"`): given a
+directory, `node --test` fails on Node 22 and 24.

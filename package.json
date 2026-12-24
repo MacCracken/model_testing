@@ -8,7 +8,8 @@
     "llm-harness-bench": "src/cli.js"
   },
   "scripts": {
-    "test": "node --test test/",
+    "test": "node --test \"test/*.test.js\"",
+    "release:check": "node scripts/release.js check",
     "serve": "node src/cli.js serve",
     "bench": "node src/cli.js",
     "one": "node src/bench.js",

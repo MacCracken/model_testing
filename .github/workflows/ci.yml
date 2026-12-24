@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_call:        # release.yml runs this same workflow as its gate
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # The suite needs no key, no model and no running server, so there is nothing to configure and
+  # no secret to hand it.
+  test:
+    name: Test (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        # The oldest Node that `engines` in package.json allows, exactly, then each later LTS line.
+        node: ['22.13.0', '24', '26']
+        include:
+          # Where the bench is mostly run: the thermal readings and `ps` differ from Linux.
+          - os: macos-latest
+            node: '26'
+    steps:
+      # Actions are pinned by commit, because a tag can be moved. `persist-credentials: false`
+      # keeps the token out of .git/config, where every later step could read it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+
+      - name: Install the webserver's packages
+        # The bench itself has no dependencies. The webserver it tests uses express, and the tests
+        # start that webserver in-process.
+        working-directory: webserver
+        run: npm ci --no-audit --no-fund
+
+      - name: Test
+        run: npm test

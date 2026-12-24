@@ -238,7 +238,7 @@ function renderSUT(sut) {
   let host = sut.url;
   try { host = new URL(sut.url).host; } catch { /* keep raw */ }
   node.querySelector(".status-text").textContent = sut.up ? `webserver · ${host}` : "webserver · down";
-  node.title = sut.up ? "Harness tools call this server" : `${sut.error ?? "unreachable"} — start it: cd webserver && npm start`;
+  node.title = sut.up ? "Harness tools call this server" : `${sut.error ?? "unreachable"} — start it: npm start --prefix webserver`;
 }
 
 // Re-probe both the system under test and the local daemon. Rebuild the model list only when the

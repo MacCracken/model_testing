@@ -143,7 +143,9 @@ test("a run a stopped server left running is settled: interrupted, summarized, i
   assert.equal(trialsOf(stale.id), 0, "a running run's trials are not indexed");
   // The stale and the live file were last written an hour ago; the fresh one just now.
   const hourAgo = new Date(Date.now() - 3600_000);
-  for (const r of [stale, live]) utimesSync(join(dir, "runs", `${r.id}.json`), hourAgo, hourAgo);
+  // A microsecond short of the millisecond, which is how Node 22 stores about half of all times.
+  const stored = (hourAgo.getTime() - 0.001) / 1000;
+  for (const r of [stale, live]) utimesSync(join(dir, "runs", `${r.id}.json`), stored, stored);
 
   const settled = store.settleStaleRuns({ olderThanMs: 600_000, isLive: (id) => id === live.id });
   assert.deepEqual(settled, [{ id: stale.id, completed: 3, total: 4 }], "not the run this process holds, not the one another process saved a moment ago");

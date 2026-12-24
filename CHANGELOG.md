@@ -11,6 +11,28 @@ A note on the dates: the entries dated 2026-09-15 to 2026-09-21 were written on 
 run finished). From the entries of 2026-09-19 on, dates are calendar dates — so they are the
 newest, and they sit on top.
 
+## Unreleased — CI, and a release that is one tag
+
+### Added
+- **CI** (`.github/workflows/ci.yml`): `npm test` on every push to `main` and every pull request into it,
+  on Ubuntu with Node 22.13.0 (the oldest `engines` allows), 24 and 26, and on macOS with 26. It needs
+  no key and no secret.
+- **A release is a pushed plain tag** (`.github/workflows/release.yml`): `0.6.0`, never `v0.6.0`. The
+  tag, `package.json` and the changelog's top section have to agree, the CI matrix has to pass, and the
+  GitHub release's text is that changelog section. A tag with a `v` fails in seconds and says why.
+  `npm run release:check` makes the same checks before the tag exists, and that the checkout is a clean
+  `main`, the same commit as origin's, with the tag still free. The steps are in [docs/development/releasing.md](docs/development/releasing.md).
+
+### Fixed
+- **`npm test` could not run on Node 22 or 24**, which the bench says it supports. It handed
+  `node --test` a directory, which those versions take for a module and fail to find
+  (nodejs/node#64555); Node 26 runs it. It names the test files by a pattern now.
+- A run left behind by a stopped server could be given a finish time one millisecond early on Node 22,
+  which stores a file's time a hair under it about half the time (`settleStaleRuns` in `src/store.js`).
+- The setup steps left out installing the webserver's packages, without which neither the webserver nor
+  its tests start in a fresh clone. `.env.example` said `SUT_PORT` moves the webserver; it moves where
+  the bench looks for it, and the webserver listens on `PORT`.
+
 ## 0.5.0 — 2026-12-24 — a reviewed bench that gauges
 
 The first tagged release. Five things happened: the whole bench was reviewed by a second set of

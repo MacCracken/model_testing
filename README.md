@@ -86,10 +86,14 @@ Node 22.13 or later (`engines` in `package.json`): the index is built on `node:s
 code tasks' sandbox starts its child process under `--permission`.
 
 ```bash
-cp .env.example .env      # fill in keys; local Ollama needs none
-cd webserver && npm start # the system under test, on http://localhost:3000
-npm test                  # unit tests — no model or server needed
+cp .env.example .env         # fill in keys; local Ollama needs none
+npm ci --prefix webserver    # the webserver's one dependency (express); the bench itself has none
+npm test                     # unit tests — no model or server needed
+npm start --prefix webserver # the system under test, on http://localhost:3000; keeps running
 ```
+
+CI runs the same `npm test` on Ubuntu and macOS for every push to `main` and every pull request into
+it. How a version is released: [docs/development/releasing.md](docs/development/releasing.md).
 
 ## Web UI
 
