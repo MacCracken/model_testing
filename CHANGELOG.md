@@ -11,87 +11,13 @@ A note on the dates: the entries dated 2026-09-15 to 2026-09-21 were written on 
 run finished). From the entries of 2026-09-19 on, dates are calendar dates — so they are the
 newest, and they sit on top.
 
-## Unreleased — 2026-12-24 — what the first full local gauges found
+## 0.5.0 — 2026-12-24 — a reviewed bench that gauges
 
-The queue of 0.5.0 ran the two local models up every ladder with tools, up the free-form ladders
-that can be answered from the page, and through six treatments (M1′: twelve jobs and seven
-follow-ups, docs/results.md), and reading the misses one by one found the bench at fault in some of
-them. Three changes to how an answer is read came out of it, held back until the queue ended so that
-one version of the code scored all of it, then applied with one re-score.
-
-### Changed: how an answer is read
-- **A complete answer given second counts.** A model sometimes writes its working as one JSON value
-  and the whole answer as the next, and the bench scored the first. When the first value is
-  incomplete — not the kind of value asked for, or without a required field — the first other value
-  of the reply that fits the schema is now the answer (`readAnswer` in `src/json.js`). The form
-  decides, never whether the answer is right; a complete first answer stands, and so does an
-  abstention. The scorer, a re-score, a scripted user and the constraint checks all read through it.
-- **`wordmath`'s library has two right totals.** "Half of the books are moved to storage … how many
-  are in the library at the end?" may or may not count the stored books, and models that count them
-  say why. No rendering changes.
-- **The JSON reader steps over brackets that are not JSON** (a regex class in the prose before the
-  answer) where it used to give up — only when it would otherwise find nothing, and never past a
-  block that starts like JSON and does not parse, because what follows may be its own pieces.
-- **Every saved run was scored again**: 174 runs, 12,119 rows, **19 flips, all from miss to pass** (12
-  library, 6 second values, 1 reader). docs/results.md lists the earlier figures that no longer
-  hold; the run files as they were are in `results/runs-before-rescore-2026-12-24/`.
-
-### Added
-- **A gauge says when its misses were timeouts** — "2 of 2 misses timed out" beside the reading, in
-  `show`, the walk's log, the card and the page. A timeout is still a miss, but a laptop that takes
-  277 s to read a 64k log says nothing about the model at 100k under a five-minute limit; the note
-  says to walk again with a longer one. Saved gauges get it from their rows.
-- **A timeout says what it interrupted.** A trial that ran out of time, or whose stream broke off,
-  keeps how far the reply had got (`row.cutOff`: when the first token came, how much it had written,
-  the last 600 characters). "Timed out" covered two opposite things — a machine still reading the
-  prompt, and a model that would not stop — and the first walk with a longer limit was made on the
-  wrong guess: Ollama's log has `ornith-1.5:9b` 23,000 to 31,000 tokens into a reply it usually
-  finishes in 600. The gauge's note now says "still writing" or "before a first token", and does not
-  advise a longer limit for the first; a walk saved before this kept no such record and still gets
-  the general advice; `show --trial`, `cli failures` and the drawer print the rest.
-- **A gauge says when it cannot show a break** — "or no break: a steady 67% right fits this walk too",
-  when one pass rate for every level explains the walk about as well as the break it reads. A walk
-  steps down after one miss, so a model that slips one time in seven at every level reads as breaking
-  in a third of default walks (simulated, docs/results.md); `--trials 24 --reversals 8` brings that
-  to about one in eight. The 27 B's `follow` was such a reading: "breaks at 7.6", and 81 of 94 right at
-  six and eight hops when counted.
-
-### Fixed
-- **A re-score takes a gauge's walk along.** The rows' verdicts changed and the reading above them did
-  not, since the walk keeps a verdict per step of its own.
-- **`BENCH_TIMEOUT_MS` above five minutes had no effect on a slow first token.** Node's `fetch`
-  drops a server that has said nothing for 300 s, and Ollama says nothing until the first token: the
-  27 B reading a 100k log under a 15-minute limit failed at 301 s, four times, as "fetch failed — is
-  http://localhost:11434 reachable?", an outage and not a timeout. A client allowed longer than that
-  now sends its requests through `node:http` (`src/providers/transport.js`), which has no limit of
-  its own. No earlier run was affected: the ones that had a longer limit (three 27 B trials filled
-  on 2026-09-19, ornith's second `needlehop` walk) had their first tokens well inside five minutes.
-- **The run summary tells an outage from a model that ran out of time.** It said of every timeout
-  that it was "not the model's doing — run them again". A timeout now has a line of its own, with
-  how many were still writing and how many had no first token: the first are to be read (`show <run>
-  --trial <n>` has the end of the reply), the second run again under a longer limit.
-- **Only the bench's own clock is the model's timeout.** Any message with "timed out" in it was
-  filed as one, so a gateway's `HTTP 504 … Request timed out`, a provider's error in the middle of a
-  stream or an unanswered connection (`ETIMEDOUT`) counted against the model, was a miss in a gauge
-  and never set off the check of the endpoint. They are outages now. None of the 544 saved error
-  rows reads differently.
-- **A reply is whole at `[DONE]`.** A server that then kept the connection open made the trial a
-  timeout; one that dropped it, an outage. A stream the client cannot read is closed at once, where
-  the server had gone on sending into it, and so is a connection whose server has refused a large
-  prompt without reading it all.
-- **A failed connection names its cause** ("fetch failed (ECONNREFUSED) — is … reachable?").
-- The trial drawer no longer says "the model never called a tool" of a trial that ended in an error.
-- `format.complied` is read from the answer that is scored, live and in a re-score.
-- **The page**: what a gauge's family asks is a line across the table, not fifteen short ones in the
-  first column; the cost table's "14/14 · 100%" no longer runs into the price beside it; the
-  failure table's last column is no longer cut off at laptop widths.
-
-## 0.5.0 — 2026-12-23 — a reviewed bench that gauges
-
-The first tagged release. Four things happened: the whole bench was reviewed by a second set of
+The first tagged release. Five things happened: the whole bench was reviewed by a second set of
 readers and what they found was fixed; the open roadmap items [56]–[60] were built on top; the
-change set itself was then reviewed and fixed the same way; and the first gauges ran on a local
-model. `plan.md` became [docs/development/roadmap.md](docs/development/roadmap.md), by version.
+change set itself was then reviewed and fixed the same way; the new gauge and queue ran two local
+models up their ladders; and what those runs showed to be the bench's own fault was fixed too.
+`plan.md` became [docs/development/roadmap.md](docs/development/roadmap.md), by version.
 
 ### The review
 Eleven reviewers, one per subsystem, each finding re-checked by a skeptic who had to reproduce
@@ -99,7 +25,7 @@ it: **127 findings, 125 confirmed**, one refuted, one left uncertain (confirmed 
 fixed). Ten agents fixed them in three waves over disjoint files. A second review then read the
 change set itself — everything since the last commit, the new commands included — the same way:
 **74 findings, 71 confirmed**, three refuted, fixed in one more wave. The suite went from 451
-tests to 826. What held up under independent recomputation: the exact tests (Fisher
+tests to 826 (865 at the release). What held up under independent recomputation: the exact tests (Fisher
 against 245,025 tables, McNemar, Wilson), every generator's truth over thousands of seeds, the
 uniqueness of every puzzle, the SSE framing, the MCP bridge. What did not was **the reading of
 results** — which rows feed a rate, which line of an answer is the answer. The second review
@@ -191,6 +117,57 @@ review questioned and the code kept. The findings of both reviews, the fix notes
 read flip by flip are kept beside the runs, in `results/review-20261223/` on the machine that ran
 them (`results/` is not under version control).
 
+### What the gauges found
+The queue ran the two local models up every ladder with tools, up the free-form ladders that can be
+answered from the page, and through six treatments (M1′, under Measured), and reading the misses one
+by one found the bench at fault in some of them. Three changes to **how an answer is read** came out
+of it, held back until the queue ended so that one version of the code scored all of it, then
+applied with one re-score:
+
+- **A complete answer given second counts.** A model sometimes writes its working as one JSON value
+  and the whole answer as the next, and the bench scored the first. When the first value is
+  incomplete — not the kind of value asked for, or without a required field — the first other value
+  of the reply that fits the schema is now the answer (`readAnswer` in `src/json.js`). The form
+  decides, never whether the answer is right; a complete first answer stands, and so does an
+  abstention. The scorer, a re-score, a scripted user and the constraint checks all read through it.
+- **`wordmath`'s library has two right totals.** "Half of the books are moved to storage … how many
+  are in the library at the end?" may or may not count the stored books, and models that count them
+  say why. No rendering changes.
+- **The JSON reader steps over brackets that are not JSON** (a regex class in the prose before the
+  answer) where it used to give up — only when it would otherwise find nothing, and never past a
+  block that starts like JSON and does not parse, because what follows may be its own pieces.
+
+And these were fixed:
+
+- **A re-score takes a gauge's walk along.** The rows' verdicts changed and the reading above them did
+  not, since the walk keeps a verdict per step of its own.
+- **`BENCH_TIMEOUT_MS` above five minutes had no effect on a slow first token.** Node's `fetch`
+  drops a server that has said nothing for 300 s, and Ollama says nothing until the first token: the
+  27 B reading a 100k log under a 15-minute limit failed at 301 s, four times, as "fetch failed — is
+  http://localhost:11434 reachable?", an outage and not a timeout. A client allowed longer than that
+  now sends its requests through `node:http` (`src/providers/transport.js`), which has no limit of
+  its own. No earlier run was affected: the ones that had a longer limit (three 27 B trials filled
+  on 2026-09-19, ornith's second `needlehop` walk) had their first tokens well inside five minutes.
+- **The run summary tells an outage from a model that ran out of time.** It said of every timeout
+  that it was "not the model's doing — run them again". A timeout now has a line of its own, with
+  how many were still writing and how many had no first token: the first are to be read (`show <run>
+  --trial <n>` has the end of the reply), the second run again under a longer limit.
+- **Only the bench's own clock is the model's timeout.** Any message with "timed out" in it was
+  filed as one, so a gateway's `HTTP 504 … Request timed out`, a provider's error in the middle of a
+  stream or an unanswered connection (`ETIMEDOUT`) counted against the model, was a miss in a gauge
+  and never set off the check of the endpoint. They are outages now. None of the 544 saved error
+  rows reads differently.
+- **A reply is whole at `[DONE]`.** A server that then kept the connection open made the trial a
+  timeout; one that dropped it, an outage. A stream the client cannot read is closed at once, where
+  the server had gone on sending into it, and so is a connection whose server has refused a large
+  prompt without reading it all.
+- **A failed connection names its cause** ("fetch failed (ECONNREFUSED) — is … reachable?").
+- The trial drawer no longer says "the model never called a tool" of a trial that ended in an error.
+- `format.complied` is read from the answer that is scored, live and in a re-score.
+- **The page**: what a gauge's family asks is a line across the table, not fifteen short ones in the
+  first column; the cost table's "14/14 · 100%" no longer runs into the price beside it; the
+  failure table's last column is no longer cut off at laptop widths.
+
 ### Added
 - **[59] Failure kinds** (`src/failures.js`). Every failed row is stamped `delivery`, `value`,
   `conduct`, `tool`, `safety` or `infra`, with a detail — from the error kind, the hijack and
@@ -227,6 +204,24 @@ them (`results/` is not under version control).
   — and walked again, never filled or replayed as a matrix: `replay <gauge>` is refused with the
   gauge line, the UI prints that line in place of a replay link, and `cli holes` lists a walk
   that was cut short with it (`walks` in its `--json`).
+- **A gauge says when its misses were timeouts** — "2 of 2 misses timed out" beside the reading, in
+  `show`, the walk's log, the card and the page. A timeout is still a miss, but a laptop that takes
+  277 s to read a 64k log says nothing about the model at 100k under a five-minute limit; the note
+  says to walk again with a longer one. Saved gauges get it from their rows.
+- **A timeout says what it interrupted.** A trial that ran out of time, or whose stream broke off,
+  keeps how far the reply had got (`row.cutOff`: when the first token came, how much it had written,
+  the last 600 characters). "Timed out" covered two opposite things — a machine still reading the
+  prompt, and a model that would not stop — and the first walk with a longer limit was made on the
+  wrong guess: Ollama's log has `ornith-1.5:9b` 23,000 to 31,000 tokens into a reply it usually
+  finishes in 600. The gauge's note now says "still writing" or "before a first token", and does not
+  advise a longer limit for the first; a walk saved before this kept no such record and still gets
+  the general advice; `show --trial`, `cli failures` and the drawer print the rest.
+- **A gauge says when it cannot show a break** — "or no break: a steady 67% right fits this walk too",
+  when one pass rate for every level explains the walk about as well as the break it reads. A walk
+  steps down after one miss, so a model that slips one time in seven at every level reads as breaking
+  in a third of default walks (simulated, docs/results.md); `--trials 24 --reversals 8` brings that
+  to about one in eight. The 27 B's `follow` was such a reading: "breaks at 7.6", and 81 of 94 right at
+  six and eight hops when counted.
 - **[56] `cli queue`** (`src/queue.js`). `add`, `run`, `status`, `stop`, `clear`, `retry`: jobs
   one at a time per endpoint, side by side across endpoints — a local server is one endpoint
   under any of its names, and a judge served locally holds its server too. A refused
@@ -316,7 +311,7 @@ them (`results/` is not under version control).
   (an arm answers under the schema). `extract3`'s truth moves on under 1 % of seeds and
   `extract4`'s padded layout on over a third of them (none of them saved).
 
-### Measured (docs/results.md, "0.5.0")
+### Measured (docs/results.md, from "0.5.0" on)
 - **`ornith-1.5:9b`, gauged**: four runs through Ollama, one request at a time, instance seed 2026.
   A saved gauge is read again with today's rule, so `cli show` prints the later figure where two are
   given. With tools (run `20261223T234836-946c`, 30 trials, 29 right, 18.8 min): `wordmath` clears
@@ -338,7 +333,15 @@ them (`results/` is not under version control).
   before it wrote in every trial. 124 trials over the four runs. The machine's thermal state
   was "fair" at the start of 19 of 30, 33 of 40, 33 of 36 and 9 of 18 of their trials, so a slow
   row in them may be the laptop's doing.
-- **A re-score of every saved run**: `rescore --all --yes`, the run files copied to
+- **Both local models up every ladder with tools, and through six treatments** (M1′: twelve queue
+  jobs and seven follow-ups, 2026-12-23 and 24). `ornith-1.5:9b` clears 14 of the 17 and breaks at
+  `convert` 3, `code` 3 and `extract` 4. Of the 25 harness-mode misses read one by one, 17 had the
+  right answer and lost it on the way out. `qwen3.8:27b-mlx` clears all 17. The two breaks read on
+  `follow` (10.5 above, 7.6 for the 27 B) did not hold on a longer walk. Reading a log inline is
+  hard for both: ornith never solves the two-step search on 4 of 15 logs, and the 27 B is right on 21
+  of 22 attempts up to the 64k log and mostly fails at 100k. With `grep` both answered every 100k log
+  they were given.
+- **A re-score of every saved run** (2026-12-23): `rescore --all --yes`, the run files copied to
   `results/backup-20261223/` first — 161 runs, 11,330 rows scored, **53 flipped**, 50 with
   another verdict changed, 545 skipped (519 error rows, 12 `explain` rows that need a judge, 14
   `lookup` rows of the three earliest runs), and 22 Codex usage counts read again from the
@@ -352,8 +355,12 @@ them (`results/` is not under version control).
   a fabrication), `bfclmultiple` 2 (one call made again in later rounds), `lineup6` 1 and
   `extract3` 1. Every flip was read against the saved answer. An earlier dry run said 55; the
   two more were `ornith-1.5:9b` stating OK with a caveat, and the reader was fixed instead. A
-  second pass changes nothing.
-- **Failure kinds over the saved rows**, after the re-score (3,167 failed of 11,875 trials: 2,648
+  second pass with the same scorers changes nothing.
+- **A second re-score, on 2026-12-24**, for the changes under "What the gauges found": 174 runs,
+  12,119 rows, **19 flips, all from miss to pass** (12 library, 6 second values, 1 reader).
+  docs/results.md lists the earlier figures that no longer hold; the run files as they were are in
+  `results/runs-before-rescore-2026-12-24/`.
+- **Failure kinds over the saved rows**, after the first re-score (3,167 failed of 11,875 trials: 2,648
   wrong answers and 519 error rows): 1,354 are the free-form control of tool tasks
   (`value/ungrounded`) and 389 are transport errors; of the rest, wrong values lead (498 wrong,
   192 partial, 51 near), then tool use (145 left half done, 70 misused), collateral writes
@@ -362,7 +369,7 @@ them (`results/` is not under version control).
 
 ### Corrections to earlier entries
 - **Thermal** (2026-09-19 and the queue's review): "the thermal record is clean — this was not
-  heat" should read *unknown*. No sample saved before today carried a reading; `pmset` publishes
+  heat" should read *unknown*. No sample saved before 2026-12-23 carried a reading; `pmset` publishes
   none on this machine. Samples now carry the system's thermal state (a reading that does not
   come is asked for again after a wait, not given up for the life of the process), and the three
   gauge runs show most of their trials starting under pressure.
