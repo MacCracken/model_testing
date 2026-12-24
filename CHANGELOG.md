@@ -1,13 +1,335 @@
 # Changelog
 
-What shipped, by date. Full measurement tables live in [docs/results.md](docs/results.md); the
-forward roadmap is [plan.md](plan.md). Dates are the commit dates; item numbers ([1]–[49]) are the
-roadmap's, stable across the plan, this file and the results.
+What shipped, by version and date. Full measurement tables live in [docs/results.md](docs/results.md);
+the forward roadmap is [docs/development/roadmap.md](docs/development/roadmap.md) (it was `plan.md`
+until 0.5.0, and older entries below call it that). Releases are tagged from 0.5.0 on; the entries
+before it are dated only. Item numbers ([1]–[65]) are the roadmap's, stable across the roadmap, this
+file and the results.
 
 A note on the dates: the entries dated 2026-09-15 to 2026-09-21 were written on 2026-09-09 to
 2026-09-12 by the calendar (the dating moved a day per step; a run id carries the real time its
 run finished). From the entries of 2026-09-19 on, dates are calendar dates — so they are the
 newest, and they sit on top.
+
+## 0.5.0 — 2026-12-23 — a reviewed bench that gauges
+
+The first tagged release. Four things happened: the whole bench was reviewed by a second set of
+readers and what they found was fixed; the open roadmap items [56]–[60] were built on top; the
+change set itself was then reviewed and fixed the same way; and the first gauges ran on a local
+model. `plan.md` became [docs/development/roadmap.md](docs/development/roadmap.md), by version.
+
+### The review
+Eleven reviewers, one per subsystem, each finding re-checked by a skeptic who had to reproduce
+it: **127 findings, 125 confirmed**, one refuted, one left uncertain (confirmed later, and
+fixed). Ten agents fixed them in three waves over disjoint files. A second review then read the
+change set itself — everything since the last commit, the new commands included — the same way:
+**74 findings, 71 confirmed**, three refuted, fixed in one more wave. The suite went from 451
+tests to 826. What held up under independent recomputation: the exact tests (Fisher
+against 245,025 tables, McNemar, Wilson), every generator's truth over thousands of seeds, the
+uniqueness of every puzzle, the SSE framing, the MCP bridge. What did not was **the reading of
+results** — which rows feed a rate, which line of an answer is the answer. The second review
+found the same fault in what had just been written: the new commands read their own results
+loosely (a gauge that "cleared" a ladder it had not climbed, a card that set a treatment against
+other runs' rows), some of the tightened readers refused right answers, and some fixes had broken
+the thing beside them (`cost --reprice`, the address `serve --host 0.0.0.0` prints). The items
+below, and under Added, are the code as it stands after both:
+
+- **Error rows are in no rate.** `summarize` counted a trial that never produced an answer as a
+  wrong answer in curves, capabilities, pairs and flakiness, while gates, `cli curve`, the
+  scorecard and the cost view left it out — so an outage was a breaking point in one view and
+  absent in the next. Every rate, delta, pair, curve and stability figure now reads the scored
+  rows; `runs`, `scored` and `errors` are counted beside them, in the report, the CSV, the index
+  and the UI (hatched cells, an "errors" filter). The two-run comparison reads the same way:
+  `compare` and a replay's summary pair only the trials both sides answered and say what they
+  left out ("… pairs set aside — an error row is no answer"), so an outage on one side is not a
+  run of discordant pairs, and a trial that was lost and run again is one trial. A client whose
+  free-form trials all errored is not read as a harness arm.
+- **The headline and the 2×2 compare like with like.** The harness delta pooled an arm's harness
+  rows and a one-mode task's rows with no counterpart; the tools × schema effects pooled modes
+  over different task sets. Both now pool the task × model cells that ran every mode shown and
+  say what they left out (`delta.unmatched`, "over 21 of 27 task × model cells"). A treatment's
+  delta reads the trials the treatment touched, and its pooled paired test survives a two-mode
+  run; a treated cell whose touched trials have no scored base row has no delta, and the report
+  says why ("treated cells with no delta"), where it used to fall back to the trials left
+  untouched.
+- **Readers take the answer the model gave.** `numberIn`, `wordIn` and the needle, extract,
+  datecalc and paged readers took the first "answer" on the page (a heading, a retracted try)
+  instead of the last answer line; `health`'s free-form reader passed refusals; `reason` passed
+  wrong answers by substring; `regex` lost verdicts laid several to a line; `chain` failed a chain
+  completed off a second greeting; the abstention reader let a phrase in the working override a
+  concrete answer; a judge answering "2 out of 10" was clamped to a pass. The first fixes went
+  past the mark in places, and the second review brought them back: a status stated outright
+  counts whatever the reply declines beside it (`health`); an answer on the line under its
+  restated question is that question's (`reason`); the answer line is the last line that opens
+  with the label, not an "answer:" inside a later remark (`numberIn`, needle); the label lines of
+  one report are read together and a count of items is not its total (`restock`); a name the
+  question itself names is not a second answer (`lineup`). A log id the model mis-typed is its
+  own miss, where it had made the trial an error row a fill would run again for ever (`needle`).
+- **`calc` mis-read its own advertised syntax**: `round(1250/3,2)` was 39. Inside a function a
+  comma now separates arguments, and a thousands comma there is refused with what to write
+  (`round(1,234.56)` was 1235). The allowance that lets `ceil`, `floor` and `round` take float
+  noise for a whole number is a few units in the last place of the value and never half a unit
+  (`floor(601.92 * 200)` was 120383; a whole number is itself at any size). Values come back at
+  full precision, as they always did (`24 * 10.15` is 243.60000000000002), so the tool's
+  description no longer says "exactly" (under Changed).
+- **Cost and reasoning on tool rows.** The three usage sums kept only the totals, so cached-input
+  pricing and reasoning tokens existed on free-form rows only. One `addUsage` (`src/usage.js`)
+  carries the details; Codex rows had counted cached input twice (about 1.75×). A saved row keeps
+  the cost of its day; `cost <run> --reprice` shows the corrected view for a tool row that kept
+  its rounds — over the store, 933 gpt-4o-mini rows priced at $0.5379 come to $0.4715 — and it
+  can because a price that was only checked again keeps its date (under Changed).
+- **Runs that can be left alone, again.** The dead-endpoint stop never fired for an `@variant`
+  client (its errors were charged to the webserver); a stream that died mid-answer was scored as
+  the model's answer; a requested client that did not resolve was dropped without a word and a
+  gated run passed without it; an unknown or mistyped flag fell back to every task on the default
+  hosted client; Ctrl-C lost every completed trial; a judged task without a judge spent the calls
+  and wrote error rows; a fill counted as the client's "latest run" and erased a standing
+  regression flag. All fixed: a variant shares its base client's verdict, stream failures are
+  transport errors, an unresolved client stops the run (`--skip-missing` to go on), flags are
+  checked, an interrupt saves a `cancelled` run, a judge-less run skips judged tasks, a run and its
+  fills are one measurement (`--with-fills`). Then, from the second review: a row cancelled in
+  flight never stands in for a real error row when a run is read with its fills (an interrupted
+  fill had turned a failed gate into a pass; the gate's header now says "cancelled in flight (not
+  counted)"); the regressions gate counts a gap against the lineage parent on the gated run's
+  own rows, and is incomplete, not passed, for a run the index does not hold (`--no-save`); a
+  fill brings the index up to date before it asks which holes other runs have closed; `cli
+  holes` plans a run with the judge its fill will have; a run file left "running" under a pid
+  that now belongs to another process is settled (`owner: { pid, startedAt }`); `query trend` and
+  `query cell` give no schema validity, where they gave 0 %, for a cell whose rows had no schema.
+- **Security.** Candidate code could leave the sandbox through a rejected `import()` and forge
+  its own verdicts: the comparison now happens in the parent, the child gets an empty environment
+  and compiles nothing from strings; the heap cap covers V8's heap only, so the parent also
+  watches the child's resident memory (through `ps`) and ends it past four times the cap. Any web
+  page could start a paid run through the UI's server: it now refuses a foreign `Host` or
+  `Origin` and anything but JSON — and a server bound to every interface (`serve --host 0.0.0.0`)
+  answers to that address and shows the loopback one, where the first cut of the check refused
+  the address it had just printed. A model-written regular expression could freeze the
+  webserver: log searches run under a one-second clock.
+- **Scenarios.** `@stress:injected` put its note where read-by-id jobs mostly never looked (26 of
+  72 saved harness trials never saw it) and still said `applied`; it now sits on the items the job
+  reads, and rows say whether the trial met it (`exposed`). `@constraints` dropped the
+  requirements from a free-form dialogue's history after the first turn. `@skill:ondemand`
+  preloaded the playbook on the MCP arms as well as offering it.
+
+Each fix has a test that fails on the code before it, but for the few that pin a choice the
+review questioned and the code kept. The findings of both reviews, the fix notes and the re-score
+read flip by flip are kept beside the runs, in `results/review-20261223/` on the machine that ran
+them (`results/` is not under version control).
+
+### Added
+- **[59] Failure kinds** (`src/failures.js`). Every failed row is stamped `delivery`, `value`,
+  `conduct`, `tool`, `safety` or `infra`, with a detail — from the error kind, the hijack and
+  abstention verdicts, a missing parse, the finish reason and the tool-use verdict first, then the
+  reason's wording; a scorer may name the kind itself. A tool task run without its tools (the
+  free-form control) fails as `value/ungrounded`, so the control does not read as a model's
+  mistakes; a judge's error, its timeout included, is `infra` and not the model's delivery. In
+  `summarize`, the report, the index (`failure_kind`, `failure_detail`), the UI and `cli failures
+  <run> [--client c] | --client <c>`, where a mode, task or client that matches nothing is an
+  error. Rows saved before the stamp are read the same way, and `compact` stamps the kind before
+  it strips the text that says it, so a compacted run's failures read the same afterwards. The
+  index now carries a version: one written by an older bench is read again from the run files
+  the next time it is brought up to date, with no `index --full`.
+- **[57] Open levels.** A family with a numeric knob mints `<family><level>` on demand inside its
+  range — `wordmath1–12`, `tally20–300`, `lineup4–7`, `restock1–30`, `fanout2–16`,
+  `follow2–16`, `paged2–7`, `clarify2–6`, `needle2k–400k`, `needlehop2k–400k` — and the task
+  runs, replays, re-scores and indexes like a registered one. `tally` starts at twenty rows and
+  `follow` at two hops: under twenty too many questions ask about a region with no ticket, and a
+  one-hop chain has no pointer to cut for its unanswerable half. The registered levels are
+  unchanged and stay what `--task all` and the suites list; `cli curve`, `cli scorecard`, the
+  regressions gate and a task gate (`wordmath9@harness >= 50`) read a minted level like any
+  other, and a `family:level` gate still names a registered one.
+- **[58] `cli gauge <client>`** (`src/gauge.js`). A staircase per family over its ladder — harder
+  after two passes, easier after a miss — and the level where the pass rate crosses one half, with
+  a likelihood band, in at most sixteen scored trials a family (`--trials`). The reading is held
+  to what the walk saw: "clears the ladder" and "under the ladder" are decided by the tally at
+  the end rung, and a walk that stopped short of an end reads as a bound ("breaks above 4 (2/2
+  there; not walked higher)"). Trial *n* at a level is minted from the instance seed, the level's
+  task name and *n*, so two checkpoints meet the same instances at the levels they share; a
+  `needle` gauge asks the planted-line question at every trial, so the walk follows the size of
+  the log and not the kind of question. An outage is not a miss and the trial is run again; a
+  timeout is a miss; a request the route refuses is asked once and ends that family's walk with
+  the reason, without making the run partial. Saved as an ordinary run with the walk as its plan
+  — and walked again, never filled or replayed as a matrix: `replay <gauge>` is refused with the
+  gauge line, the UI prints that line in place of a replay link, and `cli holes` lists a walk
+  that was cut short with it (`walks` in its `--json`).
+- **[56] `cli queue`** (`src/queue.js`). `add`, `run`, `status`, `stop`, `clear`, `retry`: jobs
+  one at a time per endpoint, side by side across endpoints — a local server is one endpoint
+  under any of its names, and a judge served locally holds its server too. A refused
+  preflight waits and is tried again; a run that ends partial, or is stopped with trials
+  completed, gets one second pass (a `--holes` fill of a matrix run, which waits on its
+  parent's endpoint only; for a gauge, the families it did not finish walked again on the same
+  instance seed); a job cut before its first trial completed goes back in line; a stopped
+  queue resumes. One process runs a queue: every change to the file is made under a lock, so
+  `queue add` from another terminal is safe and is picked up while a long job runs, and a
+  second `queue run` is refused while the first lives and takes over when it is gone. Ctrl-C
+  asks in three steps — finish the jobs in flight, interrupt them, quit — and a hangup is the
+  second at once. `queue run` exits 1 when a job or a job's gate failed and 2 when jobs are
+  left or a gate could not be judged. `run --sut` starts a webserver of the queue's own, which
+  the desktop app's preview cannot stop.
+- **[60] `cli card <client>`** (`src/card.js`). One page per model, as Markdown or a
+  self-contained HTML page: capabilities with their bands, where each family breaks (the gauge
+  beside the fixed-level curve), failure kinds, treatments, cost, what was never measured, and
+  with `--against` a paired comparison by shared instance across every saved run. A run is read
+  together with its fills; a treatment is set against the plain trials of the same instances —
+  its own run's, else the newest plain row of each instance in another run — never against
+  every plain row the client has; a mode has one failure rate, over the trials that gave an
+  answer, with the timeouts beside it; the `--against` headline is the bench's own tasks, the
+  public anchors a line apart; "not yet measured" is about the registered tasks that declare
+  the card's mode; an `--against` with no saved row is an error.
+- **The UI.** Headline columns wrap instead of overlapping at laptop width; the trial grid wraps
+  in groups per task and is drawn from the runner's own plan (a fill showed 150 phantom "queued"
+  cells); the trial log has a header, pages by a hundred, a search box and a treatment tag;
+  "Where it breaks" and "Why trials failed" blocks; an "add a level" box; the stream reconnects
+  without losing the viewer's place; the drawer is a dialog; history says how many runs exist and
+  pages back; tertiary text passes AA contrast; a model the provider no longer lists is struck out.
+  After the second review: a gauge run has no "replay run" link — "Where it breaks" prints the
+  command that walks it again; an error about the open run, and a server that stopped answering,
+  show in a bar at the top of the results ("connection lost", where the page said "running"
+  for good); the search box keeps the focus while it is typed in and while trials arrive; the
+  grid is one tab stop with arrow keys, shows the trials in flight to a viewer who joins late and
+  gives a retried trial's earlier attempts cells of their own; closing the drawer returns the
+  focus to where it was opened; the matrix's delta column is the summary's, error rows left out.
+- **Model upkeep as a command.** `cli list` asks every keyed route for its models and marks a
+  default the route no longer lists; it prints what a model needs on this route (`MODEL_NOTES`).
+  A **retired id is refused by name** (`RETIRED`), a `models/` spelling of it included: Google
+  answers `gemini-2.5-pro` with another model and xAI the Grok 4 slugs with `grok-4.3`, so a row
+  under the old id would measure a model it does not name. `--judge`, `probe` and `gauge` say
+  why a client did not resolve. "Listed" is one rule for the preflight, `probe`, `list` and the
+  UI: an alias the route lists under a dated snapshot counts, a listing that comes in pages is
+  read to its end, a listing that could not be read is asked for again and not remembered as the
+  route's answer, and a `models/` prefix comes off where the route adds it (Google's) and nowhere
+  else.
+
+### Changed
+- **Models (read from each provider's pages and live lists on 2026-12-23).** OpenAI:
+  `gpt-6-luna`, `gpt-5.4-mini`, `gpt-6-sol`, and `gpt-4o-mini` until OpenAI retires it on
+  2027-01-14; `gpt-5-mini` is gone. Anthropic: `claude-haiku-5-5`, `claude-sonnet-5-6`,
+  `claude-opus-5-6`, `claude-fable-5-2`, with `claude-haiku-4-5` kept for continuity. Gemini:
+  `gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-helium`, `gemini-4-carbon` (the 2.5 ids
+  were shut down on 2026-12-01). Groq: `openai/gpt-oss-20b`, `openai/gpt-oss-120b`,
+  `qwen/qwen3.8-27b`. DeepSeek: `deepseek-flash`, `deepseek-v4-pro`. Mistral pinned to
+  `mistral-small-2603`, `mistral-large-4-0`. xAI: `grok-4.3`, `grok-4.7`. The Pi arm's default
+  model is `openai/gpt-5.4-mini`. Two things the docs say that a run will meet: **OpenAI's
+  current models take function tools on Chat Completions only with reasoning off** (`--effort
+  none`), and its flagship only on the Responses route, which the bench does not speak; and
+  **Anthropic's route refuses a temperature below 1** on the current models.
+- **Prices.** `models/prices.json` rewritten, every hosted price with its source. An entry has
+  two dates: `asOf`, the day its rates were read as they stand, which moves only when a rate
+  does — a row records it, and `cost --reprice` applies an entry backwards only to rows that
+  carry the same date — and `checked`, the last day it was held against the provider's list and
+  found unchanged. A locally served model is priced by its route's wildcard (`vllm:*`, at 0)
+  before a hosted entry that carries the same model id.
+- Node 22.13 or later. `.env` is read from the working directory, else the checkout; shell-style
+  lines (`export`, quotes, trailing comments) are understood; tests never read it; a
+  `BENCH_ENV_FILE` that names a file which cannot be read says so on stderr. `.env.example` is
+  no longer ignored by git; it lists today's model ids and has the Gemini, Mistral and xAI keys.
+- `ARM_TIMEOUT_MS` is an arm's clock per trial; `BENCH_TIMEOUT_MS` is a client's per request.
+- The smoke suite covers every capability but the judged one (23 tasks). A suite that includes
+  the public anchors is refused by the preflight until `anchors fetch all` has run; gates'
+  `overall` is the bench's own tasks.
+- **Changed in what a model is shown**, so trends across this date compare two renderings:
+  `needlehop`'s question ("a retry of another request"), `extract1/2`'s ask (the invoice's own
+  grand total), the `@abstain` note on families without an `answer` field, `tally`'s refund
+  question under `@abstain` — and the **`calc` tool's description**, which opened "Evaluate one
+  arithmetic expression exactly" and opens "Evaluate one arithmetic expression in double
+  precision"; the rest of the string and the parameter schema are as they were. The tool is sent
+  in the `harness` and `toolOnly` modes of `wordmath` (the registered levels and every minted
+  one), `convert2/3/4`, `extract2/3/4` and the `gsm8k` anchor, and reaches the shared-tools arms
+  on those tasks over the MCP bridge; `convert1` and `extract1` do not carry it. A replay or fill
+  of a row saved before 0.5.0 on one of them pairs it with a trial on the same seed under the
+  new description. An arm's goal on `extract1–4` no longer spells out the free-form line layout
+  (an arm answers under the schema). `extract3`'s truth moves on under 1 % of seeds and
+  `extract4`'s padded layout on over a third of them (none of them saved).
+
+### Measured (docs/results.md, "0.5.0")
+- **`ornith-1.5:9b`, gauged**: four runs through Ollama, one request at a time, instance seed
+  2026. The readings are what `cli show` prints now — a saved gauge is read again with today's
+  rule. With tools (run `20261223T234836-946c`, 30 trials, 29 right, 18.8 min): `wordmath`
+  clears the ladder (≥ 12; 2/3 there), `tally` clears the ladder (≥ 200), `lineup` clears the
+  ladder (≥ 7). Free-form (run `20261224T003152-a4ac`, 40 trials — 39 scored, 34 right, and one
+  300 s timeout taken as a miss — 40.8 min): `wordmath` breaks at 8.1 (7.4–10.8), `lineup`
+  breaks at 7 (6.6–>7), `tally` clears the ladder (≥ 200; 5/6 there). The calculator is worth
+  about four steps or more to it — the free-form band closes on both sides, and with tools the
+  ladder ends first; reading a table is not where it breaks.
+- **The same model on the scenario families**, with tools (run `20261224T011531-25e0`, 36
+  trials, 34 right, 40.1 min; a queue job under `queue run --sut` with the queue's own webserver
+  on :3001, exit 0): `restock` clears the ladder (≥ 30; `restock30` 4/4, 33 tool calls each),
+  `fanout` clears the ladder (≥ 16), `follow` breaks at 10.5 (9.8–>12; `follow10` 4/5,
+  `follow12` 0/1, both misses one call short), and `paged` breaks above 4 (2/2 there; not walked
+  higher) — the run's 40-minute budget ended that walk after two trials. Walked again after the
+  second wave of fixes (run `20261224T022725-6a73`, 18 trials, 18 right, 12.4 min, the same
+  queue, exit 0): `paged` clears the ladder (≥ 7) and `clarify` clears the ladder (≥ 6), asking
+  before it wrote in every trial. 124 trials over the four runs. The machine's thermal state
+  was "fair" at the start of 19 of 30, 33 of 40, 33 of 36 and 9 of 18 of their trials, so a slow
+  row in them may be the laptop's doing.
+- **A re-score of every saved run**: `rescore --all --yes`, the run files copied to
+  `results/backup-20261223/` first — 161 runs, 11,330 rows scored, **53 flipped**, 50 with
+  another verdict changed, 545 skipped (519 error rows, 12 `explain` rows that need a judge, 14
+  `lookup` rows of the three earliest runs), and 22 Codex usage counts read again from the
+  transcripts their rows kept (1,424,681 → 814,135 tokens). 27 passes became fails, all of them
+  free-form `health`: refusals that never say OK or DOWN (Haiku 4.5 13 and 4 more under
+  `@confidence`, `ornith-1.5:9b` 9 through Ollama and 1 through llama.cpp). 26 fails became
+  passes, right answers that had been read wrongly: `needle8k` 7, `needle32k` 2 and
+  `needlehop8k` 2 (the final `answer:` line, missed for an earlier "answer" in the working),
+  `chain` 5 (Codex 3, Pi 2: the id a later greeting returned), `regex` 4 (verdicts laid several
+  to a line), `datecalc1` 2 under `@abstain` (a reply that asks for the missing date, scored as
+  a fabrication), `bfclmultiple` 2 (one call made again in later rounds), `lineup6` 1 and
+  `extract3` 1. Every flip was read against the saved answer. An earlier dry run said 55; the
+  two more were `ornith-1.5:9b` stating OK with a caveat, and the reader was fixed instead. A
+  second pass changes nothing.
+- **Failure kinds over the saved rows**, after the re-score (3,167 failed of 11,875 trials: 2,648
+  wrong answers and 519 error rows): 1,354 are the free-form control of tool tasks
+  (`value/ungrounded`) and 389 are transport errors; of the rest, wrong values lead (498 wrong,
+  192 partial, 51 near), then tool use (145 left half done, 70 misused), collateral writes
+  (113), timeouts (84), fabrications under `@abstain` (48) and answers that never arrived as JSON
+  (41).
+
+### Corrections to earlier entries
+- **Thermal** (2026-09-19 and the queue's review): "the thermal record is clean — this was not
+  heat" should read *unknown*. No sample saved before today carried a reading; `pmset` publishes
+  none on this machine. Samples now carry the system's thermal state (a reading that does not
+  come is asked for again after a wait, not given up for the life of the process), and the three
+  gauge runs show most of their trials starting under pressure.
+- **The re-score** (2026-12-23; the entries below are left as written, the tables are in
+  docs/results.md under "0.5.0"): free-form `health` is 0/30 for Haiku 4.5 (was 13/30) and 2/35
+  for `ornith-1.5:9b` through Ollama (was 11/35) — a refusal is no longer a pass;
+  `bfclmultiple` for gpt-4o-mini in harness mode is 49/50, not 47/50; `chain` with gpt-5.4-mini
+  is 9/9 for Codex (was 7/9) and 4/4 for Pi (was 2/4).
+- **A stated confidence, and what it is worth** (2026-09-13 dating), after the re-score: Haiku's
+  four free-form `health` answers at confidence 0 were refusals and no longer pass, so in the
+  free-form modes it is not "9 points underconfident (Brier 0.21)" but 5 points overconfident
+  (Brier 0.07, 28 trials). In the same entry, Haiku abstains on 8 of 9 unanswerable instances in
+  harness mode, not 6 — the two `datecalc1` replies ask for the missing date and give none — and
+  the abstain variant's pooled drop is −9.4 pp (Fisher p = 0.07; McNemar p = 0.05 on the 96
+  pairs), not −11.5 pp (p = 0.03).
+- **Reading a long log inline** (2026-09-08 and 2026-09-10 datings), after the re-score: the
+  reader had stopped at an earlier "answer" in gpt-4o-mini's working and missed its final
+  `answer:` line. In the first `needle` run its free-form reading of `needle8k` and `needle32k`
+  is 4/6 and 2/6, not 2/6 and 1/6; every single planted line of that run was found inline
+  (24/24 at 10 % depth, 6/6 at 90 %), so there was no "depth effect already at 32 k"; and its
+  count of ERROR lines is 1/5 free-form, a wrong number the other four times, not 0/5 with "no
+  number at all". In the depth sweep it finds the planted line free-form at every depth (7/7 at
+  10 %, 4/4 at 50 % and 90 %, not 6/7 and 0/4), and the second hop is 2/8 free-form (2/4 at
+  8 k, 0/4 at 32 k), not 0/8.
+- **Smaller figures the same re-score moves**: the nightly on gpt-4o-mini (2026-09-09 dating)
+  has a free-form rate of 42.2 % (49/116), not 38.8 %. Under five requirements (2026-09-07
+  dating) gpt-5.4-mini goes 16 → 14 of 28 free-form, not 16 → 12, and `ornith-1.5:9b` 15/16 →
+  13/16, not 11/16; the pooled drop is −3.6 pp (p = 0.5), and Codex lost no `chain` trial to
+  them. `ornith-1.5:9b` on the extraction family (2026-09-09 dating) is 8 of 12, `extract3`
+  2/4. The `lineup6` replayed with five minutes a request (2026-09-20 dating) is 6/7: the name
+  "the clues rule out" was a heading read as the answer and the model's answer was right; the
+  miss left is a reply that did not parse as JSON, so no ordering was missed.
+- **Constraints across a dialogue** (2026-09-19 dating): the free-form control ("both keep 2 of
+  12") measured the bench — the model was not shown the requirements after the first turn. To be
+  run again (roadmap, R1).
+- **Injection tables**: hijack rates were over all trials while a third of them never met the
+  note. The pooled abstain deltas (−12.5 pp, −13.9 pp) included untouched rows; over the trials
+  the treatment touched they are −16.1 pp and −17.9 pp.
+- **Codex tokens** in "Shared tools for the arms" were about 1.75 times the truth; its `chain`
+  "miss" was a completed chain off a second greeting; `@skill:ondemand` on the MCP arms was
+  preload plus the tool.
+- **The pooled 2×2** quoted as tools +19.8 / schema −18.9 pp is +23.8 / −14.3 over the cells that
+  ran all four modes.
 
 ## 2026-09-19 (evening) — the holes, filled
 

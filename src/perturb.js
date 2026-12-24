@@ -27,9 +27,11 @@ const NEIGHBOURS = { q: "wa", w: "qes", e: "wrd", r: "etf", t: "ryg", y: "tuh", 
 // Typing errors, deterministically from the seed: each word of four letters or more that is not
 // all capitals (a code such as USD or TOTAL), not a date word and not protected gets one error
 // with probability `rate` — two inner letters swapped, one dropped, one doubled, or one replaced by
-// a key beside it — with the first and last letters kept, so the word still reads. Tokens with
-// digits (ids, amounts, dates) are never letters-only and are never touched. At least one word is
-// changed when any is eligible; a text with no eligible word comes back unchanged.
+// a key beside it — with the first and last letters kept, so the word still reads. Numbers are
+// never touched, and neither are the letters of an id (sku-1004, INV-2026-00001, and a scenario id
+// such as scn-fbead912, whose hex may open with a run of letters): a misspelt id is another id,
+// and every call that carries it fails. At least one word is changed when any is eligible; a text
+// with no eligible word comes back unchanged.
 export function typos(text, seed, { protect = [], rate = 0.25 } = {}) {
   const src = String(text ?? "");
   const guard = new Set([...DATE_WORDS, ...protect.map((w) => String(w).toLowerCase())]);
@@ -55,7 +57,10 @@ export function typos(text, seed, { protect = [], rate = 0.25 } = {}) {
     const w = m[0];
     const before = src[m.index - 1], after = src[m.index + w.length];
     const joined = (before !== undefined && /[0-9-]/.test(before) && /[0-9]/.test(src.slice(Math.max(0, m.index - 12), m.index))) || (after !== undefined && /[-]/.test(after) && /[0-9]/.test(src[m.index + w.length + 1] ?? ""));
-    if (w.length < 4 || w === w.toUpperCase() || guard.has(w.toLowerCase()) || joined) continue;
+    // The letters of a hex id are part of it: a run that touches a digit (scn-fbead912), or eight
+    // hex letters after a hyphen (the same id when every character it drew happens to be a letter).
+    const inId = /[0-9]/.test(before ?? "") || /[0-9]/.test(after ?? "") || (before === "-" && /^[a-f]{8}$/.test(w));
+    if (w.length < 4 || w === w.toUpperCase() || guard.has(w.toLowerCase()) || joined || inId) continue;
     words.push({ at: m.index, w });
   }
   if (!words.length) return src;

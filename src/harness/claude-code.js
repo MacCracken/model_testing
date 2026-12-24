@@ -1,10 +1,11 @@
 // harness/claude-code.js — Claude Code as the harness arm.
 //
-// `claude -p <prompt> --bare --output-format json` runs one non-interactive turn and prints the
-// whole transcript as a JSON array: a system/init message (model, tools), assistant messages with
-// `tool_use` blocks, user messages with `tool_result` blocks (the tool's actual output — Bash
-// stdout included), and a final `result` with the answer text, usage, cost and turn count. That
-// is everything a trial needs, so this arm can score every task, including the ones whose truth
+// `claude -p <prompt> --bare --output-format stream-json --verbose` runs one non-interactive turn
+// and prints the transcript one message per line as it happens (which is what gives the arm its
+// event timings): a system/init message (model, tools), assistant messages with `tool_use`
+// blocks, user messages with `tool_result` blocks (the tool's actual output — Bash stdout
+// included), and a final `result` with the answer text, usage, cost and turn count. That is
+// everything a trial needs, so this arm can score every task, including the ones whose truth
 // comes from what the webserver served (see harness/util.js).
 //
 // `--bare` skips hooks, skills, CLAUDE.md and memory (the harness under test is Claude Code's loop
@@ -13,7 +14,7 @@
 // removed from the environment so the arm also works when the bench itself runs under Claude Code.
 
 import { parseJSONLoose } from "../json.js";
-import { goalPrompt, synthesizeToolResults, recentGreetings, splitCommand, runChild, eventTimings, skillBlock, nativeSkill } from "./util.js";
+import { goalPrompt, goalSkill, synthesizeToolResults, recentGreetings, splitCommand, runChild, eventTimings, skillBlock, nativeSkill, armTimeout, exitNote, ARM_TIMEOUT_MS } from "./util.js";
 import { startToolBridge, mcpServerSpec, bridgedToolName, sharedToolsNote, SERVER_NAME } from "./toolbridge.js";
 import { BASE } from "../tasks/util.js";
 
@@ -67,10 +68,13 @@ export function parseTranscript(raw) {
     } else if (m.type === "result") result = m;
   }
   if (!result) throw new Error("claude-code: no result message in the transcript");
+  // Anthropic reports the three input counts apart, so the prompt is their sum; the cache reads
+  // are also kept as a detail of it, which is what lets a price table's cached rate apply.
   const usage = result.usage
     ? { prompt_tokens: (result.usage.input_tokens ?? 0) + (result.usage.cache_read_input_tokens ?? 0) + (result.usage.cache_creation_input_tokens ?? 0), completion_tokens: result.usage.output_tokens ?? 0, total_tokens: 0 }
     : null;
   if (usage) usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
+  if (usage && typeof result.usage.cache_read_input_tokens === "number") usage.prompt_tokens_details = { cached_tokens: result.usage.cache_read_input_tokens };
   return {
     text: typeof result.result === "string" ? result.result : JSON.stringify(result.result ?? ""),
     isError: !!result.is_error,
@@ -87,14 +91,14 @@ export function parseTranscript(raw) {
 }
 
 export class ClaudeCodeClient {
-  constructor({ name = "claude-code", model = "claude-haiku-4-5", command = process.env.CLAUDE_CODE_CMD ?? "claude", tools = "Bash", apiKey = null, timeoutMs = 300_000, sharedTools = false } = {}) {
+  constructor({ name = "claude-code", model = "claude-haiku-4-5", command = process.env.CLAUDE_CODE_CMD ?? "claude", tools = "Bash", apiKey = null, timeoutMs = ARM_TIMEOUT_MS, sharedTools = false } = {}) {
     this.name = name;
     this.provider = "claude-code";
     this.model = model;
     this.command = command;
     this.tools = tools;
     this.apiKey = apiKey;
-    this.timeoutMs = timeoutMs;
+    this.timeoutMs = armTimeout(timeoutMs);
     this.structuredOnly = true;
     // Shared tools: the bench's own tools over MCP instead of Bash — every call runs in the bench
     // and is scored by the task's tool-use verdict (see harness/toolbridge.js).
@@ -112,7 +116,7 @@ export class ClaudeCodeClient {
     // tools through the MCP bridge, and the goal names them.
     const bridge = this.sharedTools ? await startToolBridge(tools ?? []) : null;
     const agentNote = agents ? ARM_AGENT_NOTE[agents.how] ?? ARM_AGENT_NOTE.available : null;
-    const goal = [goalPrompt(task, mode, prompt, ctx, native ? null : skill, constraints, confidence, { abstain, schema }), bridge ? sharedToolsNote(tools) : null, agentNote].filter(Boolean).join("\n\n");
+    const goal = [goalPrompt(task, mode, prompt, ctx, goalSkill(skill, { native, sharedTools: !!bridge }), constraints, confidence, { abstain, schema }), bridge ? sharedToolsNote(tools) : null, agentNote].filter(Boolean).join("\n\n");
     // Under shared tools a sub-agents variant also defines a worker agent that carries the bench's
     // tools, so what a sub-agent can do is the same as what the parent can.
     const worker = bridge && agents ? JSON.stringify({ [WORKER_AGENT]: { description: "Works one self-contained piece of the job with the bench's tools and reports the concrete results (ids, tickets, numbers).", prompt: "You are a sub-agent working one piece of a larger job. Use the tools to complete exactly the goal you are given, then reply with a concise final answer stating the concrete results. Do not ask questions; if part of the goal is impossible, say so.", tools: (tools ?? []).map((t) => `mcp__${SERVER_NAME}__${t.name}`) } }) : null;
@@ -137,12 +141,12 @@ export class ClaudeCodeClient {
     } finally {
       if (bridge) await bridge.close();
     }
-    const { stdout, stderr, code, lines } = run;
+    const { stdout, stderr, code, killedBy, lines } = run;
     const timing = eventTimings(lines,
       (l) => /"type":"assistant"/.test(l),
       (l) => /"type":"result"/.test(l));
     const endedAt = new Date().toISOString();
-    if (code !== 0 && !stdout.trim()) throw new Error(`claude-code exited ${code}: ${stderr.trim().split("\n").pop() ?? ""}`);
+    if (code !== 0 && !stdout.trim()) throw new Error(`claude-code ${exitNote({ code, killedBy, stderr })}`);
     const t = parseTranscript(stdout);
     if (t.isError) throw new Error(`claude-code: ${t.subtype ?? "error"}: ${t.text.slice(0, 200)}`);
     if (t.model) this.model = t.model;

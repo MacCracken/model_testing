@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { rescoreRun, describeRescore } from "../src/rescore.js";
 import { runTrial, scoreRecord } from "../src/runner.js";
 import { getTask } from "../src/tasks/registry.js";
+import { benchVersions } from "../src/version.js";
 
 // A task whose scorer can be swapped between "versions": what a re-score is for.
 const makeTask = (accept) => ({
@@ -51,8 +52,12 @@ test("the same scorer changes nothing; a stricter one flips the rows it disagree
   assert.equal(same.changed, 0);
   assert.deepEqual(same.skipped, [{ task: "fake", mode: "noHarness", client: "c", index: 3, why: "error row" }]);
   assert.equal(same.run.id, R.id, "a re-score is the same measurement read again, not a second run");
-  assert.deepEqual(same.run.rescored, [{ at: "2026-09-09T01:00:00.000Z", from: { bench: "0.1.0", git: "abc" }, scored: 2, flipped: 0, changed: 0, reparsed: 0, skipped: 1 }]);
-  assert.notEqual(same.run.versions.bench, undefined, "the verdicts now carry today's bench version");
+  // The note says which bench read the rows again (`by`); the run keeps the stamp of the bench that
+  // produced them. (This pinned the opposite until 2026-12-23: the re-scoring process's commit
+  // replaced the run's own, on 130 of 159 saved runs.)
+  assert.deepEqual(same.run.rescored, [{ at: "2026-09-09T01:00:00.000Z", from: { bench: "0.1.0", git: "abc" }, by: benchVersions(), scored: 2, flipped: 0, changed: 0, reparsed: 0, usageReread: 0, skipped: 1 }]);
+  assert.deepEqual(same.run.versions, { bench: "0.1.0", git: "abc" }, "the run keeps the version that produced its rows");
+  assert.notEqual(same.run.rescored[0].by.bench, undefined, "the note carries today's bench version");
   assert.equal(same.run.rows[2].error, "HTTP 500", "an error row is kept as it was");
   assert.ok(same.run.summary.cells.length >= 1, "the summary is recomputed");
   assert.deepEqual(R.rows[0], row(), "the run passed in is untouched");
@@ -169,4 +174,16 @@ test("a re-score judges validity against the schema the treatment asked for: an 
   const plain = await rescoreRun(run([row({ mode: "harness", answerText: JSON.stringify(abstention), structured: abstention, correct: false, reason: "differs", schemaValid: false })]), { taskFor: () => task });
   assert.equal(plain.run.rows[0].schemaValid, false);
   assert.match(plain.run.rows[0].schemaErrors.join(" "), /answer/);
+});
+
+test("the summary a re-score writes reads rows from before `seeded` per instance: different problems are not one flaky cell", async () => {
+  // wordmath4 mints its problem from the trial seed; these rows predate the flag that says so.
+  const task = { ...makeTask((a, g) => String(a ?? "").trim() === g), name: "wordmath4" };
+  const legacy = (i, answer) => { const { seeded: _s, ...r } = row({ task: "wordmath4", index: i, seed: 1000 + i, answerText: answer, ground: "7", canon: answer, correct: answer === "7" }); return r; };
+  const R = { ...run([legacy(1, "7"), legacy(2, "8"), legacy(3, "7"), legacy(4, "9")]), config: { tasks: ["wordmath4"], modes: ["noHarness"], clients: ["c"], count: 4 } };
+  const { run: out } = await rescoreRun(R, { taskFor: () => task });
+  const cell = out.summary.cells[0];
+  assert.deepEqual([cell.correct, cell.runs], [2, 4]);
+  assert.deepEqual([cell.repeatedInstances, cell.flaky, cell.agreementPct], [0, null, null], "four problems, each run once: nothing repeats");
+  assert.equal(out.rows[0].seeded, undefined, "the rows keep what was recorded");
 });

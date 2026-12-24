@@ -61,3 +61,17 @@ test("suites are bench arguments with a recorded name", () => {
   assert.throws(() => suiteArgs("nope"), /unknown suite/);
   assert.ok(SUITES.smoke.tasks.split(",").length >= 10);
 });
+
+test("the smoke suite has a task of every capability the bench's own tasks carry, but open-ended", async () => {
+  const { tasks } = await import("../src/tasks/registry.js");
+  const names = SUITES.smoke.tasks.split(",");
+  const byName = new Map(tasks.map((t) => [t.name, t]));
+  assert.deepEqual(names.filter((n) => !byName.has(n)), [], "every name in the preset is a registered task");
+  assert.equal(new Set(names).size, names.length, "no task twice");
+  assert.deepEqual(names.filter((n) => byName.get(n).source === "public"), [], "the smoke run needs no fetched anchor set");
+  assert.deepEqual(names.filter((n) => byName.get(n).eval?.needsJudge), [], "and no judge");
+  const covered = new Set(names.flatMap((n) => byName.get(n).capabilities ?? []));
+  const own = [...new Set(tasks.filter((t) => t.source !== "public").flatMap((t) => t.capabilities ?? []))];
+  assert.deepEqual(own.filter((c) => !covered.has(c)), ["open-ended"], "open-ended is graded by a judge, which a smoke run does not ask for");
+  assert.match(SUITES.smoke.description, /open-ended/, "and the description says what is left out");
+});

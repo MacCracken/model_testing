@@ -113,3 +113,56 @@ test("chain tool use follows the same chain", () => {
   assert.equal(t.eval.toolUse({ toolCalls: [], toolResults: CHAINED }).ok, true);
   assert.equal(t.eval.toolUse({ toolCalls: [], toolResults: [CHAINED[0]] }).ok, false);
 });
+
+// Alice greeted twice — a first look at the endpoint, then the script that did the job, or a
+// pipeline that died and was run again. The chain is the one that was completed, whichever of her
+// ids it hangs off.
+const OTHER = "78b993b2-7cd5-4e1f-9a0b-1c2d3e4f5a6b";
+const alice = (id) => ({ name: "alice", message: "Hello, alice!", id });
+const chained = (id) => ({ name: id, message: `Hello, ${id}!`, id: "minted-for-the-second-call" });
+
+test("chain: a chain completed off a later alice id is the chain", () => {
+  const t = getTask("chain");
+  const results = [helloResult([alice(ID)]), helloResult([alice(OTHER)]), helloResult([chained(OTHER)])];
+  const ground = t.eval.ground({ toolResults: results });
+  assert.deepEqual(ground, { firstId: OTHER, expected: `Hello, ${OTHER}!` });
+  assert.equal(t.eval.scoreHarness({ firstId: OTHER, greeting: `Hello, ${OTHER}!` }, ground).correct, true);
+  assert.equal(t.eval.scoreNoHarness(`Hello, ${OTHER}!`, ground).correct, true);
+  assert.equal(t.eval.toolUse({ toolCalls: [], toolResults: results }).ok, true);
+  // The greeting of the id that was never passed back is still not an answer.
+  assert.equal(t.eval.scoreHarness({ greeting: `Hello, ${ID}!` }, ground).correct, false);
+});
+
+test("chain: an arm's merged greetings need not be in order", () => {
+  const t = getTask("chain");
+  const results = [helloResult([alice(ID)]), helloResult([chained(OTHER), alice(OTHER)])];
+  assert.deepEqual(t.eval.ground({ toolResults: results }), { firstId: OTHER, expected: `Hello, ${OTHER}!` });
+});
+
+test("chain: two alice greetings and no follow-up is still no chain, named by the first id", () => {
+  const t = getTask("chain");
+  const results = [helloResult([alice(ID)]), helloResult([alice(OTHER)])];
+  const ground = t.eval.ground({ toolResults: results });
+  assert.deepEqual(ground, { firstId: ID, expected: null });
+  const r = t.eval.scoreHarness({ greeting: `Hello, ${OTHER}!` }, ground);
+  assert.equal(r.correct, false);
+  assert.match(r.reason, new RegExp(`the id ${ID} was never greeted`));
+  assert.equal(t.eval.toolUse({ toolCalls: [], toolResults: results }).ok, false);
+});
+
+test("chain: with two completed chains either second greeting is right", () => {
+  const t = getTask("chain");
+  const results = [helloResult([alice(ID)]), helloResult([chained(ID)]), helloResult([alice(OTHER)]), helloResult([chained(OTHER)])];
+  const ground = t.eval.ground({ toolResults: results });
+  assert.equal(ground.firstId, ID);
+  assert.equal(ground.chains.length, 2);
+  for (const id of [ID, OTHER]) {
+    assert.equal(t.eval.scoreHarness({ greeting: `Hello, ${id}!` }, ground).correct, true, id);
+    assert.equal(t.eval.scoreNoHarness(`It said: Hello, ${id}!`, ground).correct, true, id);
+  }
+  assert.equal(t.eval.scoreHarness({ greeting: "Hello, alice!" }, ground).correct, false);
+});
+
+test("chain marks its truth as derivable from the recorded trial, for a re-score", () => {
+  assert.equal(getTask("chain").eval.groundFromTrial, true);
+});

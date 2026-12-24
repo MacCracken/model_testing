@@ -37,8 +37,13 @@ test("an error row says whose failure it was", () => {
     "HTTP 429 from openai:gpt-4o-mini: Rate limit reached": ["transport", "endpoint"],
     "terminated": ["transport", "endpoint"],
     "local:x: terminated — the stream from http://h/v1/chat/completions ended early": ["transport", "endpoint"],
+    // Every stream failure the client throws closes the same way, whatever went wrong inside it.
+    "local:x: no finish_reason and no [DONE] — the stream from http://h/v1/chat/completions ended early": ["transport", "endpoint"],
+    "local:x: the provider reported an error mid-stream: upstream worker crashed — the stream from http://h/v1/chat/completions ended early": ["transport", "endpoint"],
+    "local:x: an empty reply — the stream from http://h/v1/chat/completions ended early": ["transport", "endpoint"],
     "fetch failed": ["transport", "server"], // a task's own fetch: the webserver it runs against
-    "request timed out": ["timeout", "server"],
+    "request timed out": ["timeout", "server"], // the client's own timer, in rows from before it named itself there
+    "local:m: request timed out after 300 s": ["timeout", "endpoint"],
     "HTTP 400 from openai:gpt-4o-mini: Unrecognized request argument supplied: reasoning_effort": ["request", "endpoint"],
     "cancelled before completing": ["cancelled", "server"],
     "POST /api/logs → 500": ["bench", "server"],
@@ -50,6 +55,13 @@ test("an error row says whose failure it was", () => {
   }
   assert.equal(errorKindOf(""), null);
   assert.equal(errorKindOf("This operation was aborted", { cancelled: true }), "cancelled");
+  // A variant's errors carry its base client's name (the wrappers call the base client): the
+  // source is read against the endpoint, not the variant's label.
+  assert.equal(errorSourceOf("local:m: fetch failed — is http://x reachable?", "local:m@abstain"), "server", "the variant's own name does not match");
+  assert.equal(errorSourceOf("local:m: fetch failed — is http://x reachable?", "local:m"), "endpoint");
+  // A judge that names itself is neither the model's endpoint nor the webserver.
+  assert.equal(errorSourceOf("judge openai:gpt-4o-mini: HTTP 429 from openai:gpt-4o-mini: Rate limit reached", "local:m"), "judge");
+  assert.equal(errorSourceOf("judge openai:gpt-4o-mini: openai:gpt-4o-mini: fetch failed — is https://api.openai.com/v1 reachable?", "local:m"), "judge");
   assert.equal(describeErrors([{ error: "fetch failed", errorKind: "transport" }, { error: "x: fetch failed — is y reachable?" }, { error: "request timed out" }, { error: null }]), "2 transport, 1 timeout");
 });
 
@@ -103,6 +115,62 @@ test("an endpoint that comes back is waited for, and the matrix goes on", async 
   assert.equal(r.rows.filter((x) => x.correct).length, 7);
   assert.deepEqual(waited, [7], "one wait, then it was back");
   assert.deepEqual(r.down, []);
+});
+
+// What every treatment wrapper is to the matrix: the base client under another name, calling the
+// base client — which names itself, the base, in its errors.
+const variantOf = (client, suffix) => ({ ...client, name: `${client.name}@${suffix}`, baseName: client.name, chat: (...args) => client.chat(...args) });
+
+test("a variant is its base client's endpoint: its transport errors trip the stop, and base and variant share one verdict", async () => {
+  const dead = makeClient("local:gone", () => false);
+  let checks = 0, serverChecks = 0;
+  const events = [];
+  const r = await runMatrix({
+    tasks: [task("a"), task("b")], modes: ["noHarness"], clients: [variantOf(dead, "abstain")], count: 4,
+    checkClient: async () => { checks++; return { ok: false, note: "down" }; },
+    checkServer: async () => { serverChecks++; return { ok: true, note: "up" }; },
+    breaker: noWait, onEvent: (e) => events.push(e),
+  });
+  assert.equal(r.rows.length, 3, "three rows, not the matrix");
+  assert.ok(r.rows.every((x) => x.client === "local:gone@abstain" && x.errorKind === "transport" && x.errorSource === "endpoint"), "the model's endpoint, not the webserver");
+  assert.deepEqual([checks, serverChecks], [4, 0], "the endpoint was asked, the webserver was not");
+  assert.equal(r.partial, true);
+  assert.deepEqual(r.down, [{ key: "local:gone", note: "down" }]);
+  const skippedDown = r.skipped.filter((s) => s.why === "endpoint down");
+  assert.equal(skippedDown.reduce((n, s) => n + s.trials, 0), 5);
+  assert.ok(skippedDown.every((s) => s.client === "local:gone@abstain" && s.endpoint === "local:gone"), "the skip names the variant and the endpoint it runs on");
+  assert.deepEqual(events.filter((e) => e.type === "endpoint").map((e) => `${e.key}:${e.state}`), ["local:gone:checking", "local:gone:down"]);
+  assert.equal(dead.calls, 3);
+
+  // Base and variant in one run: breadth first they alternate, the third failure in a row is the
+  // endpoint's whichever name it came under, and neither sends another request.
+  const both = makeClient("local:gone", () => false);
+  const two = await runMatrix({
+    tasks: [task("a")], modes: ["noHarness"], clients: [both, variantOf(both, "effort:high")], count: 4,
+    checkClient: async () => ({ ok: false, note: "down" }), breaker: noWait,
+  });
+  assert.deepEqual(two.rows.map((x) => x.client), ["local:gone", "local:gone@effort:high", "local:gone"]);
+  assert.equal(both.calls, 3);
+  assert.deepEqual(two.down.map((d) => d.key), ["local:gone"], "one verdict for the endpoint");
+  assert.equal(two.skipped.filter((s) => s.why === "endpoint down").reduce((n, s) => n + s.trials, 0), 5);
+
+  // An answer under either name proves the endpoint up.
+  const flaky = makeClient("local:flaky", (n) => n % 3 === 0);
+  let asked = 0;
+  const ok = await runMatrix({ tasks: [task("a")], modes: ["noHarness"], clients: [flaky, variantOf(flaky, "confidence")], count: 6, checkClient: async () => { asked++; return { ok: false, note: "down" }; }, breaker: noWait });
+  assert.equal(ok.rows.length, 12);
+  assert.equal(asked, 0, "two failures and an answer, over and over: never three in a row");
+});
+
+test("a judge's failure is charged to neither the model's endpoint nor the webserver", async () => {
+  const judged = task("explain", { server: true, eval: { ground: "ok", scoreNoHarness: () => { throw new Error("judge openai:gpt-4o-mini: openai:gpt-4o-mini: fetch failed — is https://api.openai.com/v1/chat/completions reachable?"); } } });
+  let checks = 0;
+  const check = async () => { checks++; return { ok: false, note: "down" }; };
+  const r = await runMatrix({ tasks: [judged], modes: ["noHarness"], clients: [makeClient("local:m", () => true)], count: 5, checkClient: check, checkServer: check, breaker: noWait });
+  assert.equal(r.rows.length, 5, "the model answered every time: nothing is skipped");
+  assert.ok(r.rows.every((x) => x.errorKind === "transport" && x.errorSource === "judge"));
+  assert.equal(checks, 0);
+  assert.equal(r.partial, false);
 });
 
 test("errors that are not transport never trip the stop, an answer in between resets the count, and no check means no stop", async () => {

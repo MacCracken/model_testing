@@ -148,3 +148,132 @@ test("a time box aborts the matrix: what completed is returned, the rest is canc
   const gated = evaluateGates([parseGate("tool-use>=50")], { rows: r.rows, capabilitiesOf: { slow: ["tool-use"] }, minTrials: 20 });
   assert.equal(gated.verdict, "incomplete"); assert.equal(gated.exitCode, 2);
 });
+
+test("a gate command with no gate in it is an error, not a pass", () => {
+  assert.throws(() => gatesFromArgs({ gate: [""] }, names), /--gate needs a spec/, "an unset variable in a CI step");
+  assert.throws(() => gatesFromArgs({ gate: [undefined] }, names), /--gate needs a spec/, "--gate with nothing after it");
+  assert.throws(() => gatesFromArgs({ gate: ["overall>=70", "  "] }, names), /--gate needs a spec/, "one blank spec among good ones");
+  assert.throws(() => gatesFromArgs({}, names), /no gates to evaluate/);
+  assert.throws(() => gatesFromArgs({ gate: [] }, names), /no gates to evaluate/);
+  assert.throws(() => parseGateFile(JSON.stringify({ name: "empty", gates: [] }), names), /no gates/);
+  assert.throws(() => parseGateFile("[]", names), /no gates/);
+  assert.equal(gatesFromArgs({ gate: "overall>=70" }, names).gates.length, 1, "a single spec, not in a list, still reads");
+  assert.equal(gatesFromArgs({ gate: null, gates: new URL("../gates/nightly.json", import.meta.url).pathname }, gateNames(tasks)).name, "nightly", "a file alone is enough");
+});
+
+test("a gate cannot name a level no task is registered at, or a rate over 100", () => {
+  const real = gateNames(tasks);
+  assert.deepEqual(real.levels.restock, [3, 6, 12, 30]);
+  assert.throws(() => parseGate("restock:7 >= 50", real), /unknown level 7 of family "restock" in gate \(known: 3, 6, 12, 30\)/);
+  assert.throws(() => normalizeGate({ family: "restock", level: 7, min: 50 }, real), /unknown level 7/);
+  assert.equal(parseGate("restock:6 >= 50", real).level, 6);
+  assert.equal(parseGate("restock:7 >= 50", names).level, 7, "names without levels (the older shape) check the family only");
+  assert.throws(() => parseGate("overall >= 120", real), /at most 100/);
+  assert.throws(() => normalizeGate({ capability: "tool-use", min: 101 }, real), /at most 100/);
+  assert.equal(parseGate("overall >= 100", real).value, 100);
+  assert.equal(parseGate("break:restock >= 300", real).value, 300, "a breaking point is a level, not a rate");
+  assert.equal(parseGate("errors <= 250", real).value, 250, "and a count is a count");
+});
+
+test("a rate exactly on the bar passes: the bar is met in whole trials, not in floating point", () => {
+  const g = (s) => parseGate(s);
+  for (const [k, n, bar] of [[57, 100, 57], [29, 50, 58], [29, 100, 29], [58, 100, 58], [87, 150, 58], [114, 200, 57]]) {
+    const r = evaluateGates([g(`overall>=${bar}`)], { rows: many("health", n, k), strict: true });
+    assert.equal(r.results[0].verdict, "pass", `${k}/${n} against ${bar}`);
+    assert.equal(r.exitCode, 0);
+  }
+  assert.equal(evaluateGates([g("overall>=57")], { rows: many("health", 100, 56) }).results[0].verdict, "inconclusive", "one trial short is still short");
+  assert.equal(evaluateGates([g("overall>=87.5")], { rows: many("health", 16, 14) }).results[0].verdict, "pass", "a fractional bar met exactly");
+});
+
+test("the break gate is unjudged while a level under the bar has too few scored trials to break", () => {
+  const all = { ...levelsOf, restock30: { family: "restock", level: 30 } };
+  const g = parseGate("break:restock>=12");
+  const judge = (rows, minTrials = 4) => evaluateGates([g, parseGate("restock:6>=50")], { rows, capabilitiesOf, levelsOf: all, minTrials }).results;
+  const timedOut = (task) => many(task, 4, 0, { error: "request timed out", errorKind: "timeout", reason: "exception" });
+  // Level 6 lost every trial: it has no point on the curve at all.
+  let [brk, lvl] = judge([...many("restock3", 4, 4), ...timedOut("restock6"), ...timedOut("restock12")]);
+  assert.equal(brk.verdict, "incomplete");
+  assert.match(brk.reason, /not judged below 12 — level 6: 0 scored of 4 needed \(3: 4\/4\)/);
+  assert.equal(lvl.verdict, "incomplete", "as the rate gate on the same rows says");
+  // Level 6 cut to three trials: 0/3 tops out at 56 %, so it could not have broken whatever it scored.
+  [brk] = judge([...many("restock3", 4, 4), ...many("restock6", 3, 0), ...many("restock12", 3, 0)]);
+  assert.equal(brk.verdict, "incomplete");
+  assert.match(brk.reason, /level 6: 3 scored of 4 needed/);
+  assert.doesNotMatch(brk.reason, /level 12/, "levels at or over the bar are not this gate's business");
+  // The same with minTrials 1 or 2: four is still the fewest trials a level can break on.
+  assert.equal(judge([...many("restock3", 2, 2), ...many("restock6", 2, 2)], 2)[0].verdict, "incomplete");
+  // A run that left a lower level out is unjudged too — it says nothing about that level.
+  assert.match(judge([...many("restock6", 4, 4), ...many("restock12", 4, 4)])[0].reason, /level 3: 0 scored of 4 needed/);
+  // Every level under the bar judged: pass, with or without a breaking point at or over it.
+  assert.equal(judge([...many("restock3", 4, 4), ...many("restock6", 4, 3)])[0].verdict, "pass");
+  assert.match(judge([...many("restock3", 4, 4), ...many("restock6", 4, 3), ...many("restock12", 4, 0)])[0].reason, /^breaks at 12/);
+  // A break under the bar is a failure on the evidence there is, whatever else is missing.
+  [brk] = judge([...many("restock3", 4, 0), ...timedOut("restock6")]);
+  assert.equal(brk.verdict, "fail");
+  assert.match(brk.reason, /breaks at 3, under 12/);
+  // A higher floor from the gate file applies to the levels as it does to the rates.
+  assert.match(judge([...many("restock3", 8, 8), ...many("restock6", 4, 4)], 8)[0].reason, /level 6: 4 scored of 8 needed/);
+});
+
+test("overall is the bench's own tasks: a public anchor's rows are set aside, and the reason says so", () => {
+  const caps = { ...capabilitiesOf, gsm8k: ["public:arithmetic"] };
+  const g = [parseGate("overall>=70")];
+  const own = many("health", 4, 4);
+  const pooled = evaluateGates(g, { rows: [...own, ...many("gsm8k", 8, 0, { source: "public" })], capabilitiesOf: caps, minTrials: 4 }).results[0];
+  assert.deepEqual([pooled.verdict, pooled.correct, pooled.runs], ["pass", 4, 4]);
+  assert.match(pooled.reason, /^4\/4 = 100% .* — 8 public-anchor trial\(s\) set aside$/);
+  // A row saved before `source` was recorded is known by its task's capabilities.
+  assert.equal(evaluateGates(g, { rows: [...own, ...many("gsm8k", 8, 0)], capabilitiesOf: caps, minTrials: 4 }).results[0].runs, 4);
+  // The anchors keep their own gates: a public capability is still a capability.
+  assert.equal(evaluateGates([parseGate("public:arithmetic>=50")], { rows: many("gsm8k", 8, 0, { source: "public" }), capabilitiesOf: caps, minTrials: 4 }).results[0].verdict, "fail");
+  assert.doesNotMatch(evaluateGates(g, { rows: own, capabilitiesOf: caps }).results[0].reason, /set aside/);
+  assert.match(evaluateGates(g, { rows: many("gsm8k", 8, 8, { source: "public" }), capabilitiesOf: caps, minTrials: 4 }).results[0].reason, /^no trials in this run — 8 public-anchor/);
+});
+
+test("gateRun asks for the regressions of the run in hand, not of whatever the client ran last", async () => {
+  const asked = [];
+  const run = { id: "20260901T000000-aaaa", createdAt: "2026-09-01T00:00:00.000Z", config: { clients: ["c"] }, rows: many("health", 4, 4) };
+  await gateRun(run, { gates: [parseGate("regressions<=0")], regressionsFor: async (client, about) => { asked.push([client, about]); return { flags: 0, compared: 0 }; } });
+  assert.deepEqual(asked, [["c", { runId: "20260901T000000-aaaa", upTo: "2026-09-01T00:00:00.000Z" }]]);
+});
+
+// A run started with `--task wordmath9` could not be gated on the task it ran: the names a gate may
+// use were the registered tasks, and the refusal said "not a task" of one the registry resolves
+// (2026-12-23). A task gate now takes any name the caller's `resolves` knows; a family:level gate
+// stays on the registered levels, as the documents say.
+test("a task gate may name a level the registry mints on demand; a family:level gate stays on the registered levels", async () => {
+  const { getTask } = await import("../src/tasks/registry.js");
+  const registered = gateNames(tasks);
+  const real = { ...registered, resolves: (name) => { try { return !!getTask(name); } catch { return false; } } };
+  assert.throws(() => parseGate("wordmath9 >= 50", registered), /unknown gate subject "wordmath9"/, "without `resolves`, the registered names only");
+  assert.deepEqual(parseGate("wordmath9@noHarness >= 50", real), { kind: "task", subject: "wordmath9", level: null, mode: "noHarness", op: ">=", value: 50, label: "wordmath9@noHarness >= 50%" });
+  assert.equal(parseGate("needle64k >= 50", real).kind, "task");
+  assert.equal(normalizeGate({ task: "wordmath9", min: 50 }, real).kind, "task", "in a gate file too");
+  assert.equal(parseGate("wordmath6 >= 50", real).kind, "task", "a registered one as before");
+  assert.equal(parseGate("arithmetic >= 50", real).kind, "capability");
+  // Outside the family's range nothing resolves, and a name that is no task at all is still refused.
+  assert.throws(() => parseGate("wordmath99 >= 50", real), /unknown gate subject "wordmath99"/);
+  assert.throws(() => normalizeGate({ task: "wordmath99", min: 50 }, real), /unknown task "wordmath99"/);
+  assert.throws(() => parseGate("wordmth9 >= 50", real), /unknown gate subject "wordmth9"/);
+  // family:level names a registered level — the levels a suite or a gate file can count on being run.
+  assert.throws(() => parseGate("wordmath:9 >= 50", real), /unknown level 9 of family "wordmath" in gate \(known: 2, 4, 6\)/);
+  assert.equal(parseGate("wordmath:6 >= 50", real).level, 6);
+
+  // And the gate is judged on the minted task's rows like any task's.
+  const rows = [1, 2, 3, 4].map((index) => ({ task: "wordmath9", mode: "noHarness", client: "c", index, correct: index !== 4, error: null }));
+  const res = evaluateGates([parseGate("wordmath9@noHarness >= 50", real)], { rows, minTrials: 4 });
+  assert.deepEqual([res.verdict, res.results[0].correct, res.results[0].runs], ["pass", 3, 4]);
+});
+
+// An unsaved run (`bench --no-save --gate "regressions <= 0"`) is not in the index, so nothing was
+// compared — which read "0 flag(s) over 0 comparison(s)" and passed, whatever the run scored.
+test("the regressions gate is incomplete for a run the index could not compare, not passed on zero comparisons", () => {
+  const g = [parseGate("regressions<=0")];
+  const rows = [{ task: "health", mode: "harness", client: "c", index: 1, correct: false, error: null }];
+  const unjudged = evaluateGates(g, { rows, regressions: { flags: 0, compared: 0, runs: 3, detail: "no scored trial of this run in the index, nothing to compare", unjudged: true } });
+  assert.deepEqual([unjudged.verdict, unjudged.exitCode, unjudged.results[0].count], ["incomplete", 2, null]);
+  assert.match(unjudged.results[0].reason, /no scored trial of this run in the index/);
+  // A run that is in the index and has nothing earlier to compare with is the first of its kind: a pass, as before.
+  assert.equal(evaluateGates(g, { rows, regressions: { flags: 0, compared: 0, runs: 1, detail: "first run of this client in the index, nothing to compare yet" } }).verdict, "pass");
+});

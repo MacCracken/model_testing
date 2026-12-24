@@ -74,8 +74,27 @@ test("the words: every clue kind renders in every scene, base and alternative, n
   assert.equal(placeIn("Bob was second.\nanswer: 2"), 2);
   assert.equal(placeIn("So he finished fourth."), 4);
   assert.ok(Number.isNaN(placeIn("answer: Carol")));
+  // the last answer line, not a heading above the working or a place the reply takes back
+  assert.equal(placeIn("## Answer\n\n3 clues put Bob ahead of Carol.\n\nanswer: second"), 2);
+  assert.equal(placeIn("answer: 4\n\nNo, clue 2 forbids it.\n\nanswer: third"), 3);
+  assert.equal(placeIn("answer: 2\n\nThe answer 3 would break clue 1."), 2);
   assert.deepEqual(ORDINALS.slice(0, 3), ["first", "second", "third"]);
   assert.equal(NAMES.length, 8);
+});
+
+test("the scorers: the answer line a reply ends on, and the one candidate a structured answer names", () => {
+  const task = lineupTasks[1];
+  const who = { answer: "Bob", candidates: ["Alice", "Bob", "Dave", "Erin", "Frank", "Hank"] };
+  // a saved lineup6 answer (local:ornith-1.5:9b), scored "answered Hank": the heading was read as the answer line
+  const saved = "- (5) Alice(1) < Erin(2) ✓\n- (6) Frank(3), Hank(4) — adjacent ✓\n\n## Answer\n\nHank is in house 4, so the immediately right house (5) is Bob.\n\nanswer: Bob";
+  assert.deepEqual(task.eval.scoreNoHarness(saved, who), { correct: true, reason: '"Bob" is right' });
+  assert.equal(task.eval.canon(saved, { structured: false }), "bob");
+  assert.equal(task.eval.scoreNoHarness("answer: Hank\n\nBob is in house 5, to Hank's right.", who).correct, false, "the line says Hank, whoever is named after it");
+  for (const [said, right] of [["Bob", true], ["bob", true], ["It is Bob", true], ["Bob.", true], ["**Bob**", true], ["Bob's", true], ["Bob or Alice", false], ["Alice, Bob, Dave", false], ["Bobby", false], ["Hank", false], ["", false], [null, false], [5, false]]) {
+    assert.equal(task.eval.scoreHarness({ work: [], answer: said }, who).correct, right, JSON.stringify(said));
+  }
+  const place = { answer: "3", candidates: null };
+  for (const [said, right] of [[3, true], ["3", true], ["third", true], ["3rd", true], [2, false], ["Bob", false]]) assert.equal(task.eval.scoreHarness({ work: [], answer: said }, place).correct, right, JSON.stringify(said));
 });
 
 test("the hooks: paraphrase re-renders from the structure, order shuffles, format lists, typos leave names and ordinals, the unanswerable variant frees the asked cell", () => {

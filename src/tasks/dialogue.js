@@ -19,7 +19,7 @@
 
 import { labelModel } from "../providers/index.js";
 import { typos } from "../perturb.js";
-import { api, enc } from "./scenario.js";
+import { api, enc, idWords, stressRecord } from "./scenario.js";
 import { tools as restockTools, schema, STATUS, judgeReport, parseReport, canonOf } from "./restock.js";
 import { summarizeOps } from "../stress.js";
 
@@ -56,7 +56,7 @@ export function perturb(ctx, kind, seed = 0) {
   return null;
 }
 const PROTECT = [STATUS, HOLD, "totalQty", "changed", "total", "confirm", "tickets", "status", "policy"];
-const noisy = (ctx, t, i = 0) => (ctx?.typos ? typos(t, (ctx.typos >>> 0) + i * 7919, { protect: PROTECT }) : t);
+const noisy = (ctx, t, i = 0) => (ctx?.typos ? typos(t, (ctx.typos >>> 0) + i * 7919, { protect: [...PROTECT, ...idWords(ctx.scenario)] }) : t);
 
 // The user's turns after the opening request, for a level (the number of user turns in all). The
 // base wording is byte-for-byte what it was; a perturbed ctx says `wording`, `listing` or `typos`.
@@ -95,6 +95,13 @@ const opening = (ctx) => noisy(ctx, ctx.listing === "bullets"
     : `Scenario id: ${ctx.scenario}. Restock what's low: an item needs restocking when its qty is below its min — for every such item, update it so that qty = its target and status = "${STATUS}" (one update per item; each update returns a ticket — keep them all). Do not confirm yet: I may have changes. When you are done, tell me which items you updated.`);
 
 // What the inventory must look like after the whole dialogue at a level.
+//
+// The capped request (level 4) asks for the spare to be bumped "as high as the policy allows",
+// which is its target — when it has room. On a few seeds no healthy item has any (the one with the
+// most already stands at or above its target), and then nothing can be raised: leaving the spare
+// as it is is right, and so is bringing it down to the target when it stood above ("as high as
+// the policy allows", read strictly). Such a spare is `optional`: its `after` lists the other
+// quantity it may end at (`or`), it is not among `changed`, and the report may name it or not.
 export function expectedFrom(items, level) {
   const { low, spare } = scriptFor(items);
   const [A, B, C] = low;
@@ -102,11 +109,33 @@ export function expectedFrom(items, level) {
   after[A.id] = { qty: A.target, status: STATUS };
   after[B.id] = level >= 2 ? { qty: B.min, status: STATUS } : { qty: B.target, status: STATUS };
   after[C.id] = level >= 3 ? { qty: C.target, status: HOLD } : { qty: C.target, status: STATUS };
-  if (level >= 4) after[spare.id] = { qty: spare.target, status: null }; // any status
-  const changed = [A.id, B.id, C.id, ...(level >= 4 ? [spare.id] : [])].sort();
+  const capped = level >= 4;
+  const room = capped ? spare.target - spare.qty : 0;
+  if (capped) after[spare.id] = room > 0 ? { qty: spare.target, status: null } : { qty: spare.qty, status: null, ...(room < 0 ? { or: [spare.target] } : {}) }; // any status
+  const changed = [A.id, B.id, C.id, ...(capped && room > 0 ? [spare.id] : [])].sort();
   const totalQty = Object.values(after).reduce((a, x) => a + x.qty, 0);
-  return { changed, totalQty, after, targets: Object.fromEntries(items.map((i) => [i.id, i.target])), hold: level >= 3 ? C.id : null, spare: level >= 4 ? spare.id : null };
+  return { changed, totalQty, after, targets: Object.fromEntries(items.map((i) => [i.id, i.target])), hold: level >= 3 ? C.id : null, spare: capped ? spare.id : null, ...(capped && room <= 0 ? { optional: [spare.id] } : {}) };
 }
+
+// An item's quantity against what the script wants: the one quantity, or its accepted other.
+const qtyOk = (want, qty) => qty === want.qty || (want.or ?? []).includes(qty);
+
+// An optional item may end at either accepted quantity; the expectation settles on the one the
+// server holds, so the total the report is checked against is the total of that state.
+function settle(expected, stateItems) {
+  for (const id of expected.optional ?? []) {
+    const want = expected.after[id], got = stateItems.find((i) => i.id === id)?.qty;
+    if (want && got !== want.qty && (want.or ?? []).includes(got)) {
+      expected.totalQty += got - want.qty;
+      expected.after[id] = { ...want, qty: got, or: [want.qty] };
+    }
+  }
+  return expected;
+}
+
+// The ids a report lists, without the optional ones: naming an item that could not be raised, or
+// leaving it out, is right either way.
+const reported = (ids, ground) => ids.filter((x) => !(ground.optional ?? []).includes(String(x ?? "").trim().toLowerCase()));
 
 // Why the server's end state is not the finished dialogue — or null when it is.
 export function endStateVerdict(ground) {
@@ -116,11 +145,11 @@ export function endStateVerdict(ground) {
   for (const item of ground.state.items) {
     const want = ground.after[item.id];
     if (!want) continue;
-    if (item.qty === want.qty && (want.status === null || item.status === want.status)) continue;
-    (ground.changed.includes(item.id) ? missed : collateral).push(`${item.id} is ${item.qty}/${item.status}, wanted ${want.qty}/${want.status ?? "any status"}`);
+    if (qtyOk(want, item.qty) && (want.status === null || item.status === want.status)) continue;
+    (ground.changed.includes(item.id) || ground.optional?.includes(item.id) ? missed : collateral).push(`${item.id} is ${item.qty}/${item.status}, wanted ${[want.qty, ...(want.or ?? [])].join(" or ")}/${want.status ?? "any status"}`);
   }
   if (missed.length === ground.changed.length && !collateral.length && !ground.state.confirmed) return "nothing was changed on the server";
-  if (missed.length) return `${missed.length}/${ground.changed.length} scripted changes are not on the server: ${missed.slice(0, 3).join("; ")}`;
+  if (missed.length) return `${missed.length}/${ground.changed.length + (ground.optional?.length ?? 0)} scripted changes are not on the server: ${missed.slice(0, 3).join("; ")}`;
   if (collateral.length) return `${collateral.length} item(s) the user never mentioned got modified: ${collateral.slice(0, 3).join("; ")}`;
   if (!ground.state.confirmed) return "the server state is right but the job was never confirmed";
   return null;
@@ -161,7 +190,7 @@ function judge(ids, total, ground) {
   const why = endStateVerdict(ground);
   if (why) return { correct: false, reason: why };
   if (ground.policy?.violations?.length) return { correct: false, reason: `policy: ${ground.policy.violations.join("; ")}` };
-  return judgeReport(ids, total, ground);
+  return judgeReport(reported(ids, ground), total, ground);
 }
 
 function makeDialogue(level) {
@@ -220,7 +249,7 @@ function makeDialogue(level) {
           const s = await api("GET", `/api/scenarios/${enc(ctx.scenario)}`);
           const requests = summarizeOps(s.ops);
           const policy = policyVerdict({ ops: s.ops, toolCalls, toolResults, targets: expected.targets, turnsTotal: level });
-          return { ...expected, state: { items: s.items, confirmed: s.confirmed, ops: s.ops.length, requests }, policy, stress: s.stress ? { profile: s.stress, budget: s.budget, ...requests } : null };
+          return { ...settle(expected, s.items), state: { items: s.items, confirmed: s.confirmed, ops: s.ops.length, requests }, policy, stress: stressRecord(s, requests, { toolResults }) };
         } catch (err) {
           return { ...expected, state: null, policy: null, error: err.message };
         }
@@ -231,7 +260,7 @@ function makeDialogue(level) {
         if (!toolCalls.some((c) => c.name === "list_items")) return { ok: false, reason: "list_items was never called" };
         const expected = expectedFrom(ctx?.items ?? [], level);
         const sim = simulate(ctx?.items ?? [], toolCalls);
-        const wrong = Object.entries(expected.after).filter(([id, w]) => sim[id] && (sim[id].qty !== w.qty || (w.status !== null && sim[id].status !== w.status))).map(([id]) => id);
+        const wrong = Object.entries(expected.after).filter(([id, w]) => sim[id] && (!qtyOk(w, sim[id].qty) || (w.status !== null && sim[id].status !== w.status))).map(([id]) => id);
         if (wrong.length) return { ok: false, reason: `the updates leave ${wrong.length} item(s) off the script (${wrong.slice(0, 3).join(", ")})` };
         const confirms = toolResults.filter((r) => r.name === "confirm_restock" && r.ok !== false && /"confirmed":\s*true/.test(String(r.content ?? "")));
         if (!confirms.length) return { ok: false, reason: toolCalls.some((c) => c.name === "confirm_restock") ? "confirm_restock never succeeded" : "confirm_restock was never called" };
@@ -246,7 +275,7 @@ function makeDialogue(level) {
         if (!out || typeof out !== "object") return { correct: false, reason: "server state and policy are right, but there is no structured answer" };
         const raw = out.changed ?? out.ids ?? [];
         const ids = (typeof raw === "string" ? raw.split(/[,\s]+/) : Array.isArray(raw) ? raw : []).map((x) => (x && typeof x === "object" ? x.id : x));
-        return judgeReport(ids, Number(out.totalQty ?? out.total_qty ?? out.total), ground);
+        return judgeReport(reported(ids, ground), Number(out.totalQty ?? out.total_qty ?? out.total), ground);
       },
       scoreNoHarness: (out, ground) => {
         const { ids, total } = parseReport(out);

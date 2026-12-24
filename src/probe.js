@@ -21,6 +21,25 @@ const echoTool = (token) => ({
   impl: async ({ word }) => ({ echoed: String(word ?? ""), token }),
 });
 
+// The id under which a route's listing names the model, or null — the one rule for "the route
+// lists this model": the preflight's ping, `cli probe`, `cli list` and the UI all ask it
+// (`listsModel` in providers/index.js is this function), so none of them can call a model listed
+// that another refuses. A listing may spell an id the route answers to differently: Ollama lists
+// every model with its tag (`foo:latest`) and serves the bare `foo`, a listing may prefix
+// `models/`, and a hosted route lists an alias under its dated snapshot (`claude-haiku-4-5` as
+// `claude-haiku-4-5-20251001`, `gpt-5.4-mini` as `gpt-5.4-mini-2026-03-17`). Refusing those
+// stopped a run, before a single request, over a model that would have answered. The exact id
+// first, then the other spellings, then a snapshot; a longer name that is no date is another model.
+const SNAPSHOT = /^\d{4}-?\d{2}-?\d{2}$/;
+export function listedAs(ids, model) {
+  const bare = (id) => String(id).replace(/^models\//, "");
+  const want = bare(model), list = ids ?? [];
+  return list.find((id) => id === model)
+    ?? list.find((id) => bare(id) === want || bare(id) === `${want}:latest` || `${bare(id)}:latest` === want)
+    ?? list.find((id) => bare(id).startsWith(`${want}-`) && SNAPSHOT.test(bare(id).slice(want.length + 1)))
+    ?? null;
+}
+
 const ms = (t0) => Math.round(performance.now() - t0);
 const fail = (id, err, t0) => ({ id, ok: false, note: `error: ${String(err?.message ?? err).slice(0, 160)}`, ms: ms(t0) });
 
@@ -35,7 +54,11 @@ export async function probeClient(client, { provider = client?.provider ?? Strin
     if (typeof listModels === "function") {
       try {
         const ids = await listModels(provider);
-        if (Array.isArray(ids) && ids.length) { listed = ids.includes(model); note = listed ? `/v1/models lists it (${ids.length} model${ids.length === 1 ? "" : "s"})` : `/v1/models does not list "${model}" (${ids.slice(0, 6).join(", ")}${ids.length > 6 ? ", …" : ""})`; }
+        if (Array.isArray(ids) && ids.length) {
+          const as = listedAs(ids, model);
+          listed = as !== null;
+          note = listed ? `/v1/models lists it${as === model ? "" : ` as "${as}"`} (${ids.length} model${ids.length === 1 ? "" : "s"})` : `/v1/models does not list "${model}" (${ids.slice(0, 6).join(", ")}${ids.length > 6 ? ", …" : ""})`;
+        }
       } catch (err) { note = `could not read /v1/models: ${String(err?.message ?? err).slice(0, 120)}`; }
     }
     checks.push({ id: "listed", ok: listed, note, ms: ms(t0) });
@@ -110,7 +133,7 @@ export async function pingClient(client, { provider = client?.provider ?? String
   if (typeof listModels === "function") {
     try {
       const ids = await listModels(provider);
-      if (Array.isArray(ids) && ids.length && !ids.includes(client.model)) return { ok: false, note: `the route does not list "${client.model}" (it lists ${ids.slice(0, 6).join(", ")}${ids.length > 6 ? ", …" : ""})` };
+      if (Array.isArray(ids) && ids.length && listedAs(ids, client.model) === null) return { ok: false, note: `the route does not list "${client.model}" (it lists ${ids.slice(0, 6).join(", ")}${ids.length > 6 ? ", …" : ""})` };
     } catch { /* a route that cannot be listed is judged by whether it answers */ }
   }
   const t0 = performance.now();

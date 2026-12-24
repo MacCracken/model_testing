@@ -117,3 +117,52 @@ test("the series behind a sparkline: one point per run in date order, and a @for
   assert.equal(lineageFor("v:c@format:work").checkpoint, "c");
   assert.equal(lineageFor("v:c@stress:flaky").checkpoint, "c");
 });
+
+test("a fill is folded into the run it fills before rows are read by run: the flag survives the fill, and a run is never compared with its own fill", async () => {
+  const { foldFills, measurementOf, regressionsFor } = await import("../src/trends.js");
+  // E scored 8/8; the latest run A scored 0/4 and lost four trials; F fills those four.
+  const E = rows("x", "E", "2026-09-01", "health", "harness", "11111111");
+  const A = rows("x", "A", "2026-09-05", "health", "harness", "0000");
+  const fill = (pattern) => rows("x", "F", "2026-09-06", "health", "harness", pattern).map((r) => ({ ...r, index: r.index + 4 }));
+  const meta = { E: { parent_run: null, parent_kind: null, created_at: "2026-09-01" }, A: { parent_run: null, parent_kind: null, created_at: "2026-09-05" }, F: { parent_run: "A", parent_kind: "fill", created_at: "2026-09-06" } };
+
+  const before = regressionsFor([...E, ...A], caps);
+  assert.deepEqual(before.flags.map((f) => [f.earlier.correct, f.earlier.runs, f.later.correct, f.later.runs, f.latestRuns]), [[4, 4, 0, 4, ["A"]]]);
+  // Unfolded, the fill is the latest run and the flag is compared away against its own parent.
+  assert.deepEqual(regressionsFor([...E, ...A, ...fill("0000")], caps).flags, [], "the masking this guards against");
+  const folded = foldFills([...E, ...A, ...fill("0000")], meta);
+  assert.deepEqual([...new Set(folded.map((r) => `${r.runId}@${r.createdAt}`))], ["E@2026-09-01", "A@2026-09-05"], "the fill's rows take the parent's id and date");
+  const after = regressionsFor(folded, caps);
+  assert.deepEqual(after.flags.map((f) => [f.earlier.correct, f.earlier.runs, f.later.correct, f.later.runs, f.latestRuns]), [[8, 8, 0, 8, ["A"]]], "the same flag, now over the whole measurement");
+  assert.deepEqual(after.latestRuns, ["A"]);
+  // A fill at 0/4 whose parent's own trials were 4/4 is half of one run, not a regression inside it.
+  const half = [...rows("x", "A", "2026-09-05", "health", "harness", "1111"), ...fill("0000")];
+  assert.equal(regressionsFor(half, caps).flags.length, 1, "unfolded: a run flagged against its own fill");
+  assert.deepEqual(regressionsFor(foldFills(half, meta), caps), { flags: [], compared: 0, latestRuns: [] });
+  // One point per measurement in the series.
+  assert.deepEqual(seriesFor(foldFills([...E, ...A, ...fill("0000")], meta), caps, { mode: "harness" }).map((p) => [p.runId, p.byCapability["tool-use"].harness.runs]), [["E", 8], ["A", 8]]);
+
+  // The walk: a fill of a fill reaches the root; a replay is a run of its own; a fill whose parent is
+  // gone stays one too; a cycle (hand-edited files) ends instead of spinning. A Map works as well.
+  const runs = new Map(Object.entries({ ...meta, G: { parent_run: "F", parent_kind: "fill", created_at: "2026-09-07" }, R: { parent_run: "A", parent_kind: "replay", created_at: "2026-09-08" }, O: { parent_run: "gone", parent_kind: "fill", created_at: "2026-09-09" }, C1: { parent_run: "C2", parent_kind: "fill", created_at: "c1" }, C2: { parent_run: "C1", parent_kind: "fill", created_at: "c2" } }));
+  assert.deepEqual(measurementOf("G", runs), { id: "A", createdAt: "2026-09-05" });
+  assert.deepEqual(measurementOf("R", runs), { id: "R", createdAt: "2026-09-08" });
+  assert.deepEqual(measurementOf("O", runs), { id: "O", createdAt: "2026-09-09" });
+  assert.equal(measurementOf("C1", runs).id, "C2");
+  assert.deepEqual(measurementOf("unknown", runs), { id: "unknown", createdAt: null });
+  const kept = { runId: "unknown", createdAt: "t", task: "health" };
+  assert.equal(foldFills([kept], runs)[0], kept, "a row of a run the index does not know is left as it is");
+});
+
+test("a public anchor's rows stay out of a checkpoint's pooled harness rate", async () => {
+  const { isPublicRow } = await import("../src/trends.js");
+  const withAnchors = { ...caps, gsm8k: ["public:arithmetic"] };
+  const anchor = rows("v:c", "r4", "2026-09-06", "gsm8k", "harness", "1111");
+  const stats = lineageStats([...all, ...anchor.map((r) => ({ ...r, source: "public" }))], withAnchors, loadLineage().entries);
+  assert.deepEqual([stats["v:c"].trials, stats["v:c"].harnessN, stats["v:c"].harnessCorrect, stats["v:c"].harnessPct], [12, 8, 0, 0], "counted as trials, not pooled");
+  // A row from before `source` was recorded is known by its task's capabilities.
+  assert.equal(lineageStats([...all, ...anchor], withAnchors, loadLineage().entries)["v:c"].harnessN, 8);
+  assert.equal(isPublicRow({ task: "gsm8k" }, withAnchors), true);
+  assert.equal(isPublicRow({ task: "health" }, withAnchors), false);
+  assert.equal(isPublicRow({ task: "unknown" }, withAnchors), false, "a task the registry does not know is not assumed to be an anchor");
+});

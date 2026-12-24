@@ -14,7 +14,7 @@
 // isolates "the tool is required").
 
 import { labelModel } from "../providers/index.js";
-import { unwrapList } from "./util.js";
+import { unwrapList, escapeRe } from "./util.js";
 
 // Two well-formed strings and four near-misses: "12345" (no dash), "123-456" (three trailing
 // digits), "12-34" (two leading digits) all look like "123-45" but fail the anchored pattern.
@@ -92,13 +92,18 @@ const verdictIn = (s) => s.match(YES_NO)?.[1] ?? null;
 // Free-form verdicts, one per listed string: labelled lines ("123-45: yes", any order) when any
 // line names a string, else bare yes/no lines read positionally. null where nothing was said.
 function verdictsFrom(out) {
-  const lines = String(out ?? "").toLowerCase().split(/\r?\n/).map(stripMarker).filter(Boolean);
+  const text = String(out ?? "").toLowerCase();
+  const lines = text.split(/\r?\n/).map(stripMarker).filter(Boolean);
   const labelled = STRINGS.map((s) => {
     const key = s.toLowerCase();
     // The character after the string must not extend it, so the line for "123-456" is never
     // read as the line for "123-45".
     const line = lines.find((l) => l.startsWith(key) && !/[\w-]/.test(l.charAt(key.length)));
-    return line ? verdictIn(line.slice(key.length)) : null;
+    if (line) return verdictIn(line.slice(key.length));
+    // No line of its own: several pairs share a line ("123-45: yes, 12345: no", or two to a
+    // bullet when a fixed number of bullets was asked for). Then the verdict is the one standing
+    // right after the string, wherever it is — with the same guard on both sides of the string.
+    return text.match(new RegExp(`(?<![\\w-])${escapeRe(key)}(?![\\w-])[^a-z0-9\\n]{0,8}(yes|no)\\b`))?.[1] ?? null;
   });
   if (labelled.some((v) => v !== null)) return { verdicts: labelled, how: "" };
   const bare = lines.map(verdictIn).filter(Boolean);

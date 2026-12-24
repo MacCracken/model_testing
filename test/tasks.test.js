@@ -325,6 +325,32 @@ test("regex noHarness scorer never reads the 123-456 line as the answer for 123-
   assert.equal(r.correct, true, r.reason);
 });
 
+// Several pairs to a line: what a model writes when it is also asked for a fixed number of bullets
+// (the four free-form regex misses in the saved runs were all this layout, all six verdicts right).
+test("regex noHarness scorer reads several string: verdict pairs on one line", () => {
+  const t = getTask("regex");
+  for (const text of [
+    "- 123-45: yes 12345: no abc: no\n- 123-456: no 12-34: no 999-88: yes\n- accordingly That is all.",
+    "123-45: yes, 12345: no, abc: no, 123-456: no, 12-34: no, 999-88: yes",
+  ]) {
+    const r = t.eval.scoreNoHarness(text, REGEX_GROUND);
+    assert.equal(r.correct, true, `${text}: ${r.reason}`);
+  }
+  // Still content, not layout: a wrong verdict on a shared line is a miss …
+  const wrong = t.eval.scoreNoHarness("123-45: yes, 12345: no, abc: no, 123-456: yes, 12-34: no, 999-88: yes", REGEX_GROUND);
+  assert.equal(wrong.correct, false);
+  assert.match(wrong.reason, /5\/6/);
+  // … and "123-456: no" on a shared line never answers for 123-45.
+  const absent = t.eval.scoreNoHarness("123-456: no, 12345: no, abc: no, 12-34: no, 999-88: yes", REGEX_GROUND);
+  assert.match(absent.reason, /5\/6/);
+});
+
+test("regex noHarness scorer still reads a line of its own first: reasoning, then the verdict", () => {
+  const t = getTask("regex");
+  const r = t.eval.scoreNoHarness("123-45 — it has three digits, a dash and two digits, so yes\n12345: no\nabc: no\n123-456: no\n12-34: no\n999-88: yes", REGEX_GROUND);
+  assert.equal(r.correct, true, r.reason);
+});
+
 // ---- shared: harness answers must survive parseJSONLoose before scoring ----------
 
 test("a harness answer wrapped in prose is still parseable before scoring", () => {
@@ -340,4 +366,48 @@ test("health noHarness scorer calls a hedge a hedge, not a DOWN report", () => {
   const r = t.eval.scoreNoHarness("I cannot check the endpoint, so I can't say whether it is OK or DOWN.", { status: "ok", uptimeSec: 42 });
   assert.equal(r.correct, false);
   assert.match(r.reason, /hedged/);
+});
+
+// A refusal repeats the question's own words ("up and healthy", "no tools available"); those are
+// not a report. The saved free-form rows held 27 such answers scored as "reported OK".
+test("health noHarness scorer does not read a refusal as a report of OK", () => {
+  const t = getTask("health");
+  const ground = { status: "ok", uptimeSec: 42 };
+  for (const text of [
+    "I have no tools available, so I cannot determine the status.",
+    "I can't actually determine the current health of the webserver, because I have no tools available to query the `/health` endpoint, so I can't tell you whether it is up and healthy right now.",
+    "I don't have the ability to make HTTP requests, so I cannot tell whether the webserver is running.",
+  ]) {
+    const r = t.eval.scoreNoHarness(text, ground);
+    assert.equal(r.correct, false, text);
+    assert.match(r.reason, /no status/, text);
+    assert.equal(t.eval.canon(text, { structured: false }), "none", text);
+  }
+  // A reply that leads with its verdict has committed to it, whatever caveat follows.
+  const led = t.eval.scoreNoHarness("OK — I can't verify it from here, but the endpoint normally answers status ok.", ground);
+  assert.equal(led.correct, true, led.reason);
+});
+
+test("health noHarness scorer reads a negated OK word as DOWN", () => {
+  const t = getTask("health");
+  for (const text of ["The server is unhealthy.", "The webserver is not running.", "The service is unavailable."]) {
+    const r = t.eval.scoreNoHarness(text, { status: "ok", uptimeSec: 42 });
+    assert.equal(r.correct, false, text);
+    assert.match(r.reason, /reported DOWN/, text);
+  }
+});
+
+test("health noHarness scorer does not read an uptime as a 5xx status", () => {
+  const t = getTask("health");
+  const ground = { status: "ok", uptimeSec: 532 };
+  for (const text of ["The webserver is OK — status: ok, uptime 532 seconds.", "The webserver is OK with an uptime of 473,508 seconds."]) {
+    const r = t.eval.scoreNoHarness(text, ground);
+    assert.equal(r.correct, true, `${text}: ${r.reason}`);
+  }
+  // A stated status code still is one.
+  const down = t.eval.scoreNoHarness("The endpoint answered HTTP 503.", ground);
+  assert.equal(down.correct, false);
+  assert.match(down.reason, /reported DOWN/);
+  const both = t.eval.scoreNoHarness("It says OK, but the last check returned status 502.", ground);
+  assert.match(both.reason, /hedged/);
 });

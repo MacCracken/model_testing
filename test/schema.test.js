@@ -124,3 +124,23 @@ test("array maxItems and uniqueItems; type unions", () => {
   assert.equal(validateSchema(null, { type: ["string", "null"] }).valid, true);
   assert.equal(validateSchema(5, { type: ["string", "null"] }).valid, false);
 });
+
+test("a union type still applies the keywords of the type the value has", () => {
+  // needle's answer: a count, or the list of hosts.
+  const answer = { type: ["integer", "array"], items: { type: "string" }, minItems: 1 };
+  assert.equal(validateSchema(7, answer).valid, true);
+  assert.equal(validateSchema(["a", "b"], answer).valid, true);
+  assert.deepEqual(validateSchema(["three", { n: 9 }, null], answer).errors, ["$[1]: expected string, got object", "$[2]: expected string, got null"]);
+  assert.equal(validateSchema([3, 9], answer).valid, false);
+  assert.equal(validateSchema([], answer).valid, false, "minItems applies to the list");
+  // An abstain variant makes an answer nullable: the object keywords still hold when it is given.
+  const nullable = { type: ["object", "null"], properties: { a: { type: "number" } }, required: ["a"], additionalProperties: false };
+  assert.equal(validateSchema(null, nullable).valid, true);
+  assert.equal(validateSchema({ a: 1 }, nullable).valid, true);
+  assert.deepEqual(validateSchema({}, nullable).errors, ["$.a: required field missing"]);
+  assert.deepEqual(validateSchema({ a: "x", b: 1 }, nullable).errors, ["$.a: expected number, got string", "$.b: unexpected property"]);
+  // Inside an object, as the schemas carry it.
+  const wrapped = { type: "object", properties: { work: { type: "array", items: { type: "string" } }, answer }, required: ["answer"] };
+  assert.equal(validateSchema({ work: ["x"], answer: [3, 9] }, wrapped).valid, false);
+  assert.equal(validateSchema({ work: ["x"], answer: ["web-1"] }, wrapped).valid, true);
+});

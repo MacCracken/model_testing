@@ -7,6 +7,7 @@
 
 import { labelModel } from "../providers/index.js";
 import { typos } from "../perturb.js";
+import { noValue } from "../abstain.js";
 import { dice, wordIn } from "./gen.js";
 
 const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -122,19 +123,39 @@ const schema = {
   required: ["date", "weekday"],
 };
 
+// A weekday as a model may write it: the name, or an abbreviation of three letters or more
+// ("Tue", "Thurs."). Anything that is not a string is no weekday — a wrong answer, not an exception.
+const sameWeekday = (said, want) => {
+  const s = String(said ?? "").trim().toLowerCase().replace(/\.$/, "");
+  return s === want.toLowerCase() || (s.length >= 3 && want.toLowerCase().startsWith(s));
+};
+
 function judge(got, ground) {
   const problems = [];
   if (got.date !== ground.date) problems.push(`date ${got.date ?? "(none)"} ≠ ${ground.date}`);
-  if (ground.wantsTime && (got.time ?? "").replace(/^(\d):/, "0$1:") !== ground.time) problems.push(`time ${got.time ?? "(none)"} ≠ ${ground.time}`);
-  if ((got.weekday ?? "").toLowerCase() !== ground.weekday.toLowerCase()) problems.push(`weekday ${got.weekday ?? "(none)"} ≠ ${ground.weekday}`);
+  if (ground.wantsTime && String(got.time ?? "").replace(/^(\d):/, "0$1:") !== ground.time) problems.push(`time ${got.time ?? "(none)"} ≠ ${ground.time}`);
+  if (!sameWeekday(got.weekday, ground.weekday)) problems.push(`weekday ${got.weekday ?? "(none)"} ≠ ${ground.weekday}`);
   return problems.length ? { correct: false, reason: problems.join("; ") } : { correct: true, reason: `${ground.date}${ground.wantsTime ? ` ${ground.time}` : ""} ${ground.weekday} — right` };
 }
 
+const DATE = /\d{4}-\d{2}-\d{2}/g;
+// A time, an ISO one included ("2026-03-10T02:20"): the hour is not the tail of a longer number or of another time.
+const TIME = /(?<![\d:])\d{1,2}:\d{2}(?!\d)/g;
+// A calendar date in words or figures ("12 March 2026", "Mar. 12", "3/12/2026"): an answer that names one gave a date.
+const MONTH = `(?:${MONTHS.map((m) => (m.length > 3 ? `${m.slice(0, 3)}(?:${m.slice(3)})?` : m)).join("|")}|Sept)`;
+const PROSE_DATE = new RegExp(`\\b\\d{1,2}(?:st|nd|rd|th)?\\s+(?:of\\s+)?${MONTH}\\b|\\b${MONTH}\\.?\\s+\\d{1,2}(?:st|nd|rd|th)?\\b|\\b\\d{1,2}[/.]\\d{1,2}[/.]\\d{2,4}\\b`, "i");
+const namesDate = (s) => /\d{4}-\d{2}-\d{2}/.test(s) || PROSE_DATE.test(s);
+
+// The answer line is read first — a note after it may name other dates ("counted from the issue
+// date 2024-10-05, a Saturday") — and what it does not carry, like everything when it carries no
+// date, comes from the last of each in the whole text.
 export function readFreeForm(text) {
   const t = String(text ?? "");
-  const dates = t.match(/\d{4}-\d{2}-\d{2}/g) ?? [];
-  const times = t.match(/\b(\d{1,2}):(\d{2})\b/g) ?? [];
-  return { date: dates.at(-1) ?? null, time: times.at(-1) ?? null, weekday: wordIn(t, WEEKDAYS) };
+  const read = (s) => ({ date: (s.match(DATE) ?? []).at(-1) ?? null, time: (s.match(TIME) ?? []).at(-1) ?? null, weekday: wordIn(s, WEEKDAYS) });
+  const whole = read(t);
+  const line = [...t.matchAll(/answer\s*[:=]([^\n]*)/gi)].at(-1);
+  const said = line ? read(line[1]) : null;
+  return said?.date ? { date: said.date, time: said.time ?? whole.time, weekday: said.weekday ?? whole.weekday } : whole;
 }
 
 function makeDatecalc(level) {
@@ -194,12 +215,23 @@ function makeDatecalc(level) {
       },
       scoreHarness: (out, ground) => {
         if (!out || typeof out !== "object") return { correct: false, reason: "no structured output" };
-        return judge({ date: String(out.date ?? "").slice(0, 10), time: out.time ? String(out.time).slice(0, 5) : null, weekday: out.weekday }, ground);
+        // A time carried in the date field ("2026-03-10 02:20", the shape add_time itself returns) is the time.
+        const time = out.time ? String(out.time).slice(0, 5) : (String(out.date ?? "").slice(10).match(TIME) ?? [])[0] ?? null;
+        return judge({ date: String(out.date ?? "").slice(0, 10), time, weekday: out.weekday }, ground);
       },
       scoreNoHarness: (out, ground) => judge(readFreeForm(out), ground),
+      // No date given is no date invented: an answer that asks for the missing one back, or whose
+      // `date` holds none, abstained — whatever words it used. An empty reply is not an answer, and
+      // a date written out in prose is a date.
+      abstained: (answer, { structured, text, generic } = {}) => {
+        if (generic) return true;
+        if (structured && answer && typeof answer === "object") return noValue(answer.date) || (typeof answer.date === "string" && !namesDate(answer.date));
+        const t = String(text ?? "").trim();
+        return t !== "" && !namesDate(t);
+      },
       canon: (answer, { structured }) => {
         const g = structured ? (answer && typeof answer === "object" ? { date: answer.date, time: answer.time, weekday: answer.weekday } : {}) : readFreeForm(answer);
-        return [g.date ?? "?", g.time || null, (g.weekday ?? "?").toLowerCase()].filter(Boolean).join(" ");
+        return [g.date ?? "?", g.time || null, String(g.weekday ?? "?").toLowerCase()].filter(Boolean).join(" ");
       },
     },
   };

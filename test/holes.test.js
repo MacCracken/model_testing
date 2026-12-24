@@ -117,3 +117,104 @@ test("a hole another run has since scored is closed: the same task, mode, client
   const otherKnobs = new Set([keyOf({ task: "a", mode: "noHarness", client: "local:m", seed: 111, modelParams: {} })]);
   assert.equal(stillOpen(holes, run, otherKnobs, keyOf).length, 2);
 });
+
+test("a run read with its fills: each hole takes the fill's scored row, a hole lost again stays an error row, nothing is counted twice", async () => {
+  const { answering, mergedRows, withFills } = await import("../src/holes.js");
+  const row = (t, index, extra = {}) => ({ task: t, mode: "noHarness", client: "local:m", index, correct: true, error: null, ...extra });
+  const lost = (t, index, why = "fetch failed") => row(t, index, { correct: false, error: why });
+  const parent = { id: "p", createdAt: "2026-09-11T00:00:00Z", summary: { stale: true }, rows: [row("a", 1), lost("a", 2), lost("a", 3), row("b", 1, { correct: false })] }; // b#2 never started
+  const fill1 = { id: "f1", createdAt: "2026-09-12T00:00:00Z", parent: { id: "p", kind: "fill" }, rows: [row("a", 2, { from: "f1" }), lost("a", 3, "request timed out"), lost("b", 2)] };
+  const fill2 = { id: "f2", createdAt: "2026-09-13T00:00:00Z", parent: { id: "f1", kind: "fill" }, rows: [row("a", 3, { correct: false, from: "f2" }), row("b", 2, { from: "f2" })] };
+
+  // One fill: a#2 is scored now, a#3 keeps an error row (the later attempt's), b#2 is appended as the fill ran it.
+  const one = mergedRows(parent, [fill1]);
+  assert.deepEqual(one.map((r) => `${r.task}#${r.index}:${r.error ? `lost(${r.error})` : r.correct ? "pass" : "fail"}`), ["a#1:pass", "a#2:pass", "a#3:lost(request timed out)", "b#1:fail", "b#2:lost(fetch failed)"]);
+  assert.equal(one.length, 5, "one row per trial");
+  // The fill of the fill closes the rest, whatever order the fills are handed over in.
+  const both = withFills(parent, [fill2, fill1]);
+  assert.deepEqual(both.rows.map((r) => `${r.task}#${r.index}:${r.error ? "lost" : r.correct ? "pass" : "fail"}`), ["a#1:pass", "a#2:pass", "a#3:fail", "b#1:fail", "b#2:pass"]);
+  assert.deepEqual(both.filledFrom, ["f1", "f2"], "the fills read, oldest first");
+  assert.equal(both.filled, 3, "three trials have a scored row from a fill");
+  assert.equal(both.summary, null, "the parent's summary described its own rows");
+  assert.equal(both.id, "p");
+  assert.equal(parent.rows.length, 4, "the parent is not touched");
+  // A scored row is never replaced: a fill runs holes only, so a second one is another measurement.
+  assert.equal(mergedRows(parent, [{ id: "x", createdAt: "2026-09-14", rows: [row("a", 1, { correct: false })] }])[0].correct, true);
+  // No fills: the run as it is, summary included.
+  const alone = withFills(parent, []);
+  assert.deepEqual([alone.rows, alone.summary, alone.filledFrom, alone.filled], [parent.rows, parent.summary, [], 0]);
+  // Rows that carry no index cannot be told apart, so they are never merged into one.
+  assert.equal(answering([{ task: "a", mode: "m", client: "c", error: "x" }, { task: "a", mode: "m", client: "c" }]).length, 2);
+});
+
+// A fill stopped by hand (Ctrl-C, a time box of its own, the page's cancel) saves the hole it was
+// on as a "cancelled" row. Read with its parent that row replaced the parent's transport row, the
+// errors gate — which counts cancelled rows for nothing — lost sight of the trial, and a gate that
+// failed on three lost trials passed with one of them still unscored (2026-12-23).
+test("a cancelled row is no evidence about its trial: merged with a fill it never replaces a real error row, and the gate says what the parent's rows said", async () => {
+  const { answering, mergedRows, withFills } = await import("../src/holes.js");
+  const { gateRun, parseGate, describeRunGates } = await import("../src/gates.js");
+  const row = (index, extra = {}) => ({ task: "reason", mode: "noHarness", client: "fake:m", index, correct: true, error: null, ...extra });
+  const lost = (index, errorKind = "transport") => row(index, { correct: false, reason: errorKind === "cancelled" ? "cancelled" : "exception", error: errorKind === "cancelled" ? "cancelled before completing" : errorKind === "timeout" ? "fake:m: request timed out after 120 s" : "fake:m: fetch failed", errorKind });
+  const parent = { id: "p", createdAt: "2026-01-01T00:00:00Z", config: { clients: ["fake:m"], count: 6 }, rows: [row(1), row(2), row(3), lost(4), lost(5), lost(6)] };
+  const stopped = { id: "f", createdAt: "2026-01-02T00:00:00Z", parent: { id: "p", kind: "fill" }, rows: [row(4), row(5), lost(6, "cancelled")] };
+  const show = (rows) => rows.map((r) => `${r.index}:${r.error ? r.errorKind : "ok"}`).join(" ");
+
+  assert.equal(show(mergedRows(parent, [stopped])), "1:ok 2:ok 3:ok 4:ok 5:ok 6:transport", "trial 6 keeps the row that says what happened to it");
+  const gates = [parseGate("errors <= 0"), parseGate("overall@noHarness >= 50")];
+  const before = await gateRun(parent, { gates, minTrials: 4 });
+  const after = await gateRun(withFills(parent, [stopped]), { gates, minTrials: 4 });
+  assert.deepEqual([before.verdict, before.exitCode], ["fail", 1]);
+  assert.deepEqual([after.verdict, after.exitCode], ["fail", 1], "the interrupted fill scored nothing for trial 6: the errors gate still sees it");
+  assert.match(describeRunGates(after), /✗ errors <= 0\s+1 error row\(s\) of 6 — over 0/);
+  assert.equal(after.byClient["fake:m"].cancelled, 0);
+
+  // A later real error still replaces an earlier one, and anything replaces a cancelled row.
+  const at = (rows) => show(answering(rows));
+  assert.equal(at([lost(1, "transport"), lost(1, "timeout")]), "1:timeout");
+  assert.equal(at([lost(1, "cancelled"), lost(1, "transport")]), "1:transport", "the parent was stopped on it, the fill lost it to the endpoint");
+  assert.equal(at([lost(1, "transport"), lost(1, "cancelled"), lost(1, "cancelled")]), "1:transport");
+  assert.equal(at([lost(1, "cancelled"), lost(1, "cancelled")]), "1:cancelled");
+  assert.equal(answering([lost(1, "cancelled"), { ...lost(1, "cancelled"), from: "later" }])[0].from, "later", "between two stops, the later attempt");
+  assert.equal(at([lost(1, "cancelled"), row(1)]), "1:ok");
+  assert.equal(at([row(1), lost(1, "cancelled")]), "1:ok", "a scored row stands, as it always did");
+  // A row saved before kinds were recorded says it in its reason.
+  assert.equal(answering([lost(1), { ...lost(1, "cancelled"), errorKind: undefined }])[0].errorKind, "transport");
+  // A trial that never started in the parent and was cut in the fill: the cancelled row is all there is, and it counts for nothing.
+  const cut = await gateRun(withFills({ ...parent, rows: parent.rows.slice(0, 5) }, [{ ...stopped, rows: [lost(6, "cancelled")] }]), { gates, minTrials: 4 });
+  assert.match(describeRunGates(cut), /over 5 trial\(s\), 1 cancelled in flight \(not counted\)/, "said as what it is — a Ctrl-C is not a time box");
+  assert.match(describeRunGates(cut), /✗ errors <= 0\s+2 error row\(s\) of 5/);
+});
+
+// A gauge run's config.tasks are the levels its staircase visited and config.count the most visits
+// any level got: planned as tasks × count, the two saved gauge runs had 18 and 27 "holes" the walk
+// never asked for, and `bench --replay <gauge> --holes` ran them as a fill of the gauge (2026-12-23).
+test("a gauge run is a walk, not a matrix: it has no holes, and gaugeCommandOf gives the line that walks it again", async () => {
+  const { gaugeCommandOf, gaugeRefusal } = await import("../src/holes.js");
+  const names = ["wordmath5", "wordmath6", "wordmath8"];
+  const tasks = names.map((n) => ({ ...task(n), family: "wordmath", level: Number(n.slice(8)) }));
+  const row = (t, index, extra = {}) => ({ task: t, mode: "noHarness", client: "local:m", index, correct: true, error: null, gauge: { family: "wordmath", level: Number(t.slice(8)), step: 1 }, ...extra });
+  // The walk: two at 5, six at 6 (one a timeout the walk counted as a miss), one at 8.
+  const rows = [row("wordmath5", 1), row("wordmath5", 2), ...[1, 2, 3, 4, 5].map((i) => row("wordmath6", i)), row("wordmath6", 6, { correct: false, error: "local:m: request timed out after 300 s", errorKind: "timeout" }), row("wordmath8", 1, { correct: false })];
+  const config = { tasks: names, modes: ["noHarness"], clients: ["local:m"], count: 6, parallel: 1, instanceSeed: 2026, modelParams: {}, judge: null, gauge: { up: 2, maxTrials: 14, maxReversals: 4, edge: 4, families: ["wordmath", "tally"], budgetMin: 45 } };
+  const run = { id: "20261224T003152-a4ac", status: "done", config, rows, gauge: { client: "local:m", mode: "noHarness", instanceSeed: 2026, byFamily: {} } };
+  const cells = planMatrix({ tasks, modes: ["noHarness"], clients: [client("local:m")], count: 6 }).cells;
+  assert.equal(cells.length * 6, 18, "the rectangle its config spans");
+  assert.deepEqual(holesOf(run, { cells }), [], "none of it is a hole — not the nine pairs the walk never visited, not the timeout it counted");
+  assert.equal(holesOf({ ...run, config: { ...config, gauge: undefined } }, { cells }).length, 10, "the same rows as a matrix run would have ten");
+  assert.deepEqual(holesOf({ ...run, status: "cancelled" }, { cells }), [], "cut short or not");
+
+  assert.equal(gaugeCommandOf(run), "node src/cli.js gauge local:m --families wordmath,tally --mode noHarness --instance-seed 2026 --trials 14");
+  assert.equal(gaugeCommandOf(run, { families: ["tally"] }), "node src/cli.js gauge local:m --families tally --mode noHarness --instance-seed 2026 --trials 14", "narrowed to what a cut walk left");
+  // The knobs the walk ran under come with it: another temperature is another measurement.
+  assert.equal(gaugeCommandOf({ config: { ...config, modelParams: { temperature: 0, seed: 11, effort: "low", think: false }, judge: "openai:gpt-4o-mini" } }),
+    "node src/cli.js gauge local:m --families wordmath,tally --mode noHarness --instance-seed 2026 --trials 14 --temperature 0 --seed 11 --effort low --model-param think=false --judge openai:gpt-4o-mini");
+  // A walk given its own reversals keeps them; a value a shell would split or expand is quoted.
+  assert.equal(gaugeCommandOf({ config: { ...config, gauge: { ...config.gauge, maxReversals: 6 }, modelParams: { stop: ["a b"] } } }),
+    `node src/cli.js gauge local:m --families wordmath,tally --mode noHarness --instance-seed 2026 --trials 14 --reversals 6 --model-param 'stop=["a b"]'`);
+  assert.match(gaugeRefusal(run), /^20261224T003152-a4ac is a gauge run: a walk, not a matrix — .*no holes to fill and no fixed list of trials to replay\. Walk it again on the same instances with: node src\/cli\.js gauge local:m --families wordmath,tally --mode noHarness --instance-seed 2026 --trials 14$/);
+  // Every flag of the line is one the gauge reads.
+  const { parseGaugeArgs } = await import("../src/gauge-cli.js");
+  const parsed = parseGaugeArgs(gaugeCommandOf({ config: { ...config, modelParams: { temperature: 0, think: false } } }).split(" ").slice(3));
+  assert.deepEqual([parsed._, parsed.families, parsed.mode, parsed.instanceSeed, parsed.trials, parsed.temperature, parsed.modelParam], [["local:m"], ["wordmath", "tally"], "noHarness", 2026, 14, 0, ["think=false"]]);
+});

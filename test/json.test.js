@@ -58,3 +58,19 @@ test("a fenced block that is not JSON does not hide the JSON fence after it; a b
   assert.deepEqual(parseJSONLoose("```json\nnot json at all\n```\nthen {\"a\":2}"), { a: 2 });
   assert.equal(parseJSONLoose("```\nno json here\n```"), null);
 });
+
+test("an answer that is valid JSON as a whole is read whole, whatever is fenced inside its strings", () => {
+  // The code family's answer: a fenced function in a string. The fence's first bracket is not the answer.
+  const code = { work: ["count each"], code: "```js\nfunction tally(xs = []) {\n  const seen = {};\n  return xs.length;\n}\n```" };
+  assert.deepEqual(parseJSONLoose(JSON.stringify(code)), code);
+  const braces = { code: "```js\nconst seen = {};\nfunction f(xs) { return xs; }\n```" };
+  assert.deepEqual(parseJSONLoose(JSON.stringify(braces)), braces);
+  const inline = { answer: 7, work: ["I checked with ```[1, 2, 3]``` first"] };
+  assert.deepEqual(parseJSONLoose(JSON.stringify(inline, null, 2)), inline);
+  assert.deepEqual(parseJSONLoose(`  ${JSON.stringify(["```json\n{\"a\":1}\n```"])}\n`), ["```json\n{\"a\":1}\n```"]);
+  // A fenced answer and a malformed one are read as before.
+  assert.deepEqual(parseJSONLoose("```json\n{\"a\":1}\n```"), { a: 1 });
+  assert.equal(parseJSONLoose('{"changed": ["sku-1"], "totalQty": 231-3}'), null, "a fragment of a malformed answer is not the answer");
+  assert.equal(parseJSONLoose("42"), 42, "a bare number or string is read as it always was");
+  assert.equal(parseJSONLoose('"ok"'), "ok");
+});

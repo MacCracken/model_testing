@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseSkillSuffix, withSkill, skillFor, listSkills } from "../src/skills.js";
-import { summarize } from "../src/runner.js";
+import { summarize, runTrial } from "../src/runner.js";
 import { goalPrompt } from "../src/harness/util.js";
 import { resolveClients } from "../src/providers/index.js";
 import { restockTasks } from "../src/tasks/restock.js";
@@ -54,9 +54,13 @@ test("preload puts the playbook into the system prompt and tags the response", a
   assert.match(calls[1].messages[0].content, /# Skill: restock/);
   assert.equal(calls[1].messages[1].content, "hi");
   assert.equal(c.skill.applied, "preload");
+  assert.equal(c.effectiveSystem, calls[1].messages[0].content, "the free-form path reports the system prompt too");
   const none = await w.runWithTools("do it", [], "sys", { task: { name: "reason" }, mode: "harness" });
   assert.equal(calls[2].system, "sys", "no playbook → the prompt is untouched");
   assert.deepEqual(none.skill, { how: "preload", name: null, applied: false, loaded: null });
+  const kept = await w.chat([{ role: "system", content: "be brief" }, { role: "user", content: "hi" }], undefined, { task: restockTasks[0], mode: "noHarness" });
+  assert.match(kept.effectiveSystem, /^be brief\n\n# Skill: restock/);
+  assert.equal((await w.chat([{ role: "user", content: "hi" }], undefined, { task: { name: "reason" }, mode: "noHarness" })).effectiveSystem, undefined, "no playbook, nothing rewritten");
 });
 
 test("ondemand offers a load_skill tool and counts loads; arms fall back to preload", async () => {
@@ -73,6 +77,47 @@ test("ondemand offers a load_skill tool and counts loads; arms fall back to prel
   assert.equal(arm.name, "arm:x@skill:ondemand");
   const a = await arm.runWithTools("do it", [], "sys", { task: restockTasks[1], mode: "harness" });
   assert.equal(a.skill.applied, "preload");
+});
+
+test("ondemand on an arm that holds the bench's tools: the playbook is the tool only — none of it rides in what the arm builds its goal from", async () => {
+  const seen = [];
+  // An arm that writes its goal from the skill it is handed, as every arm does through goalPrompt.
+  const arm = { name: "arm:x", model: "m", structuredOnly: true, sharedTools: true,
+    async runWithTools(prompt, tools, system, opts) {
+      const ls = tools.find((t) => t.name === "load_skill");
+      seen.push({ tools: tools.map((t) => t.name), skill: opts.skill, goal: goalPrompt(opts.task, opts.mode, prompt, opts.ctx ?? { scenario: "scn-1" }, opts.skill) });
+      if (ls && opts.read) await ls.impl({});
+      return { text: "{}", structured: {}, toolCalls: [], toolResults: [], rounds: 1 };
+    } };
+  const tools = [{ name: "x", impl: async () => "" }];
+  const idle = await withSkill(arm, "ondemand").runWithTools("do it", tools, "sys", { task: restockTasks[1], mode: "harness" });
+  assert.deepEqual(seen[0].tools, ["x", "load_skill"]);
+  assert.equal(seen[0].skill, null, "no playbook text in the options");
+  assert.doesNotMatch(seen[0].goal, /# Skill:|Restock playbook/);
+  assert.deepEqual(idle.skill, { how: "ondemand", name: "restock", applied: "ondemand", loaded: 0 }, "loaded 0 now means the model worked without it");
+  const read = await withSkill(arm, "ondemand").runWithTools("do it", tools, "sys", { task: restockTasks[1], mode: "harness", read: true });
+  assert.equal(read.skill.loaded, 1);
+  // Preload on the same arm is the other treatment: the playbook in the goal, no tool.
+  const pre = await withSkill(arm, "preload").runWithTools("do it", tools, "sys", { task: restockTasks[1], mode: "harness" });
+  assert.deepEqual(seen[2].tools, ["x"]);
+  assert.match(seen[2].goal, /# Skill: restock[\s\S]*Restock playbook/);
+  assert.equal(pre.skill.applied, "preload");
+  // An arm with its own tools has no loop for the tool to ride in: on demand is preload there, and says so.
+  const own = await withSkill({ ...arm, sharedTools: false }, "ondemand").runWithTools("do it", [], "sys", { task: restockTasks[1], mode: "harness" });
+  assert.deepEqual(seen[3].tools, []);
+  assert.match(seen[3].goal, /# Skill: restock/);
+  assert.equal(own.skill.applied, "preload");
+});
+
+test("a free-form @skill row records the system prompt the model saw", async () => {
+  const task = { name: "probe", skill: "restock", noHarness: { prompt: "what is low?" }, eval: { ground: () => 1, scoreHarness: () => ({ correct: true, reason: "" }), scoreNoHarness: () => ({ correct: true, reason: "" }) } };
+  let system = null;
+  const talker = { name: "local:m", model: "m", async chat(messages) { system = messages.find((m) => m.role === "system")?.content ?? null; return { text: "ok", usage: null }; }, async runWithTools() { throw new Error("no"); } };
+  const row = await runTrial({ task, mode: "noHarness", client: withSkill(talker, "preload"), index: 1 });
+  assert.equal(row.error, null, row.error);
+  assert.match(system, /# Skill: restock/);
+  assert.equal(row.system, system);
+  assert.equal((await runTrial({ task, mode: "noHarness", client: talker, index: 1 })).system, null, "the plain client has no system prompt here");
 });
 
 test("native: synthetic clients get preload; an arm reports the channel it took", async () => {

@@ -5,36 +5,33 @@
 //
 //   node src/cli.js serve --port 4000
 //
-// Dependency-free (node:http), consistent with the rest of the project.
+// Dependency-free (node:http), consistent with the rest of the project. There is no login: the
+// server is this machine's own tool, bound to loopback, and answers only requests addressed to
+// one of its own names — see "who may ask" below.
 
 import "../env.js";
-import { indexRuns, queryRuns, cellHistory } from "../store.js";
-import { listSkills, parseSkillSuffix } from "../skills.js";
-import { parseAgentsSuffix } from "../agents.js";
-import { parseStressSuffix } from "../stress.js";
-import { parseConstraintsSuffix } from "../constraints.js";
-import { parseFormatSuffix } from "../format.js";
-import { parseEffortSuffix } from "../effort.js";
-import { parseConfidenceSuffix } from "../confidence.js";
-import { parseAbstainSuffix } from "../abstain.js";
-import { parsePerturbSuffix } from "../perturb.js";
-import { lineageOf, loadLineage } from "../lineage.js";
 import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
+import { readdirSync, statSync } from "node:fs";
+import { hostname as machineName, networkInterfaces } from "node:os";
 import { extname, join, normalize, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { listTasks, getTask } from "../tasks/registry.js";
-import { endpointsFor, describeProviders, resolveClients } from "../providers/index.js";
-import { runMatrix, MODE_NAMES, DEFAULT_MODES } from "../runner.js";
+import { indexRuns, queryRuns, countRuns, cellHistory, measurementRows, rawQuery, fillsOf, holderGone, ownerRecord, INTERRUPTED_NOTE } from "../store.js";
+import { withFills, gaugeRefusal } from "../holes.js";
+import { listSkills } from "../skills.js";
+import { lineageOf, loadLineage, familyMembers, parentOf } from "../lineage.js";
+import { seriesFor, regressionsFor, parentGaps, familyScorecard, lineageStats, varianceBySetting, stabilityOverTime, instanceRows } from "../trends.js";
+import { tasks as registeredTasks, listTasks, getTask, taskInfo, families, capabilityMap, levelMap, seededMap } from "../tasks/registry.js";
+import { endpointsFor, describeProviders, resolveClients, unresolvedClients, describeUnresolved } from "../providers/index.js";
+import { runMatrix, planMatrix, summarize, capabilityStats, trialKey, MODE_NAMES, DEFAULT_MODES } from "../runner.js";
 import { describeSkipped, resolveJudge } from "../bench.js";
 import { preflight, checkClientWith, checkServer } from "../preflight.js";
-import { newRunId, saveRun, loadRun, listRuns, deleteRun, runHeader } from "../results.js";
+import { newRunId, saveRun, loadRun, deleteRun, runHeader, runsDir } from "../results.js";
 import { pricingFor } from "../prices.js";
 import { benchVersions } from "../version.js";
 import { thermalState, sampleEnvironment } from "../thermal.js";
 import { rowsToCsv, cellsToCsv } from "../export.js";
-import { summarize } from "../runner.js";
 
 const PUBLIC_DIR = join(dirname(fileURLToPath(import.meta.url)), "public");
 const SRC_DIR = resolve(PUBLIC_DIR, "..", "..");
@@ -43,9 +40,10 @@ const SUT_BASE = `http://localhost:${SUT_PORT}`;
 
 // Source modules the browser may import, so the UI summarizes runs with the runner's own code
 // (see runner.js). Served under /lib/ and nowhere else.
-// Every module runner.js imports (transitively) must be listed here, or the browser's import graph
-// fails and the UI goes blank — test/browser-lib.test.js checks it.
-const BROWSER_LIB = new Set(["runner.js", "schema.js", "tasks/gen.js", "format.js", "charts.js", "confidence.js", "abstain.js"]);
+// Every module the page imports, and every module those import in turn, must be listed here, or
+// the browser's import graph fails and the UI goes blank — test/browser-lib.test.js checks
+// runner.js's graph, test/web-server.test.js the page's own imports.
+const BROWSER_LIB = new Set(["runner.js", "schema.js", "tasks/gen.js", "format.js", "charts.js", "confidence.js", "abstain.js", "usage.js", "failures.js", "gauge.js"]);
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -55,11 +53,17 @@ const MIME = {
   ".json": "application/json; charset=utf-8",
 };
 
+// What the registry knows of a set of tasks, for a summary or a scorecard made here — minted
+// levels (wordmath9) included, since a saved run or the index may name one.
+const tagsFor = (names) => ({ capabilitiesOf: capabilityMap(names), levelsOf: levelMap(names), seededOf: seededMap(names) });
+const tasksIn = (rows) => [...new Set((rows ?? []).map((r) => r.task))];
+const REGISTERED = new Set(registeredTasks.map((t) => t.name));
+
 // ---- live run state ------------------------------------------------------------------------
 // Runs live in memory while executing and are flushed to results/runs/ as they progress, so a
 // reload mid-run still shows where things got to.
 
-const active = new Map();   // id -> { run, controller, subscribers:Set<res> }
+const active = new Map();   // id -> { run, controller, subscribers:Set<res>, inFlight:Set<trialKey>, stopping }
 
 function broadcast(id, event) {
   const entry = active.get(id);
@@ -70,34 +74,112 @@ function broadcast(id, event) {
   }
 }
 
-function startRun({ tasks, modes, clients, count, parallel = 1, instanceSeed = null, modelParams = {}, judge: judgeSpec = null, parent = null }) {
+// ---- a run nothing is running ----------------------------------------------------------------
+//
+// A live run's file says "running" after every trial. When its server stops between two trials
+// (a crash, a reboot, a kill) nothing writes the last status, and the file would say "running"
+// for good: its scored rows never indexed, so they reach no scorecard, and the page that opens it
+// waiting on a run nobody is running. Such a file is settled where it is met — on a load, in a
+// listing, when `serve` starts — as "interrupted", finished when it was last written, so its rows
+// are indexed and `replay --holes` can run the rest.
+//
+// Two bench servers can share one results directory (the UI and a preview of it), so "not in
+// flight here" is not enough: a run names the process that holds it (`owner`: its pid and when it
+// started) and is settled only when that process is gone — which a pid that answers does not
+// settle by itself: after a reboot, or once the numbers have come round, it is some other
+// process's. A file without an owner (written before runs named one) is settled once nothing has
+// written it for longer than a trial takes.
+// The rule and the sentence are the store's (`holderGone`; `settleStaleRuns` settles the same
+// files in the same words).
+const INTERRUPTED = INTERRUPTED_NOTE;
+// "Longer than a trial takes": twice the request timeout — ten minutes at a local endpoint's default five.
+const STALE_AFTER_MS = 10 * 60_000;
+const staleAfterMs = () => { const t = Number(process.env.BENCH_TIMEOUT_MS); return t > 0 ? 2 * t : STALE_AFTER_MS; };
+const interruptedNote = (run) => {
+  const scored = (run.rows ?? []).filter((r) => !r.error).length;
+  const total = run.progress?.total ?? run.planned?.length ?? null;
+  return `${INTERRUPTED} — ${scored}${total ? ` of ${total}` : ""} trial${(total ?? scored) === 1 ? " was" : "s were"} scored; run the rest with: node src/cli.js replay ${run.id} --holes`;
+};
+
+const ownerGone = (run, mtimeMs, now) => holderGone(run, { mtimeMs, now, olderThanMs: staleAfterMs() });
+
+// The run as it should be read: itself, or — when it says "running" and whoever ran it is gone —
+// settled and saved once. A run in flight here, or held by another live server, comes back as is.
+function settled(run, { now = Date.now() } = {}) {
+  if (!run || run.status !== "running" || active.has(run.id)) return run;
+  let saved;
+  try { saved = statSync(join(runsDir(), `${run.id}.json`)).mtime; } catch { return run; }
+  if (!ownerGone(run, saved.getTime(), now)) return run;
+  const rows = run.rows ?? [];
+  const next = {
+    ...run,
+    status: "interrupted",
+    finishedAt: saved.toISOString(), // its last save: the last trial it finished
+    progress: { completed: rows.length, total: run.progress?.total ?? run.planned?.length ?? rows.length },
+    warnings: [...(run.warnings ?? []), interruptedNote(run)],
+    summary: summarize(rows, tagsFor(tasksIn(rows))),
+  };
+  try { saveRun(next); } catch { /* a results directory that cannot be written: shown settled, asked again next time */ }
+  return next;
+}
+
+/** Settle every run file a stopped server left "running". → [{ id, completed, total }] */
+export function settleOrphans() {
+  let ids;
+  try { indexRuns(); ids = rawQuery("select id from runs where status = 'running'").map((r) => r.id); }
+  catch { ids = runFileIds(); }
+  const out = [];
+  for (const id of ids) {
+    const run = loadRun(id);
+    const after = settled(run);
+    if (after && after !== run) out.push({ id, completed: after.rows.length, total: after.progress?.total ?? null });
+  }
+  return out;
+}
+
+// Every .json under the runs directory, newest first by name (ids start with a timestamp). Some
+// are not runs (a stray document, a half-written file) — `loadRun` says which.
+function runFileIds() {
+  try { return readdirSync(runsDir()).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -".json".length)).sort().reverse(); }
+  catch { return []; }
+}
+
+// ---- launching -------------------------------------------------------------------------------
+
+let stopping = false; // `serve` was told to stop: nothing new is started while the runs in flight save
+
+// A validated launch resolved into what a run needs: the task objects, the clients, the judge and
+// the trials the runner will plan. Throws (→ 400) on a launch that could start nothing, so
+// nothing is asked of an endpoint and no run file is written for it.
+function prepare({ tasks, modes, clients, count, parallel = 1, instanceSeed = null, modelParams = {}, judge: judgeSpec = null, only = null }) {
   const taskObjs = tasks.map(getTask);
   const clientObjs = resolveClients(clients, { modelParams });
+  // Why each client that did not resolve did not — the same lines the CLI prints.
+  const missing = describeUnresolved(unresolvedClients(clients));
+  if (!clientObjs.length) throw new Error(`no usable clients — ${missing.length ? missing.join("; ") : "check the model names and that the provider's API key is set in .env"}`);
   const judge = resolveJudge(judgeSpec);
-  if (!clientObjs.length) throw new Error("no usable clients — check the model names and that the provider's API key is set in .env");
+  // The runner's own plan, counted the way it will run it (`only` narrows it to named trials).
+  const plan = planMatrix({ tasks: taskObjs, modes, clients: clientObjs, count, judge: !!judge });
+  const wanted = only ? new Set(only) : null;
+  let total = 0;
+  for (const { task, mode, client } of plan.cells) {
+    for (let index = 1; index <= count; index++) if (!wanted || wanted.has(trialKey({ task: task.name, mode, client: client.name, index }))) total++;
+  }
+  if (!total) {
+    const notes = describeSkipped(plan.skipped);
+    throw new Error(wanted && plan.total
+      ? "nothing to run — none of the trials this replay names can be planned here (a task, mode or model of its parent is missing)"
+      : `nothing to run — ${notes.length ? `${notes.slice(0, 3).join("; ")}${notes.length > 3 ? `; and ${notes.length - 3} more` : ""}` : "no selected task declares any of the selected modes"}`);
+  }
+  // What was asked for, as the CLI records it: a gate over the run answers for a client that did
+  // not resolve too (`notRun` in gates.js), instead of passing on the ones that did.
+  const requestedClients = clients.map((c) => (typeof c === "string" ? c.trim() : `${c.provider}:${c.model}`)).filter(Boolean);
+  return { tasks, taskObjs, modes, clientObjs, requestedClients, count, parallel, instanceSeed, modelParams, judge, only, missing, total };
+}
 
-  const canonical = (c) => {
-    const sk = parseSkillSuffix(c);
-    if (sk.how) return `${sk.base}@skill:${sk.how}`;
-    const ag = parseAgentsSuffix(c);
-    if (ag.how) return `${ag.base}@agents:${ag.how}`;
-    const st = parseStressSuffix(c);
-    if (st.how) return `${st.base}@stress:${st.how}`;
-    const co = parseConstraintsSuffix(c);
-    if (co.how) return `${co.base}@constraints:${co.how}`;
-    const fo = parseFormatSuffix(c);
-    if (fo.how) return `${fo.base}@format:${fo.how}`;
-    const ef = parseEffortSuffix(c);
-    if (ef.how) return `${ef.base}@effort:${ef.how}`;
-    const cf = parseConfidenceSuffix(c);
-    if (cf.how) return `${cf.base}@confidence`;
-    const ab = parseAbstainSuffix(c);
-    if (ab.how) return `${ab.base}@abstain`;
-    const pe = parsePerturbSuffix(c);
-    return pe.how ? `${pe.base}@perturb:${pe.how}` : c;
-  };
-  const missing = clients.filter((c) => !clientObjs.some((r) => r.name === canonical(c)));
+function startRun({ tasks, taskObjs, modes, clientObjs, requestedClients = null, count, parallel, instanceSeed, modelParams, judge, only, missing, total }, { parent = null, checkClient = checkClientWith() } = {}) {
   const controller = new AbortController();
+  const names = clientObjs.map((c) => c.name);
 
   const run = {
     id: newRunId(),
@@ -105,31 +187,34 @@ function startRun({ tasks, modes, clients, count, parallel = 1, instanceSeed = n
     finishedAt: null,
     status: "running",
     source: "web",
+    // The process that holds the run while it says "running" (see `settled`): its pid, and when
+    // it started — what tells it from a later process that was given the same number.
+    owner: ownerRecord(),
     // A replay names the run it re-runs; the index carries it, and the UI labels it.
     parent,
-    config: { tasks, modes, clients: clientObjs.map((c) => c.name), count, parallel, instanceSeed, modelParams, judge: judge?.name ?? null, lineage: lineageOf(clientObjs.map((c) => c.name)), endpoints: endpointsFor(clientObjs.map((c) => c.name)) },
+    config: { tasks, modes, clients: names, requestedClients, count, parallel, instanceSeed, ...(only ? { only } : {}), modelParams, judge: judge?.name ?? null, lineage: lineageOf(names), endpoints: endpointsFor(names) },
     versions: benchVersions(),
     env: (() => { const t = thermalState(); return t ? { thermal: { start: t, end: null } } : null; })(),
-    warnings: missing.length ? [`skipped (no API key or unknown provider): ${missing.join(", ")}`] : [],
-    // The real total arrives with the runner's "start" event, once undeclared (task, mode) pairs
-    // are dropped from the plan.
-    progress: { completed: 0, total: taskObjs.length * modes.length * clientObjs.length * count },
+    warnings: missing.length ? [`skipped — ${missing.join("; ")}`] : [],
+    // The runner's "start" event replaces both with what it planned, before this function returns.
+    progress: { completed: 0, total },
+    planned: null,
     summary: null,
     rows: [],
   };
 
-  active.set(run.id, { run, controller, subscribers: new Set() });
+  // `inFlight`: the trials started and not yet finished. The runner's "start" and its first
+  // trial-starts go out before this function returns — before the launch has been answered, so
+  // before any page can have subscribed — and a page that reconnects has missed more: the
+  // snapshot a subscriber gets carries the plan (on the run) and this set.
+  const entry = { run, controller, subscribers: new Set(), inFlight: new Set(), stopping: false };
+  active.set(run.id, entry);
   saveRun(run);
 
   (async () => {
     try {
-      // Ask before writing anything: the models' endpoints, and the webserver when a selected task
-      // runs against it. A no ends the launch here instead of as a run of error rows.
-      const checkClient = checkClientWith();
-      const pre = await preflight({ clients: clientObjs, tasks: taskObjs }, { checkClient });
-      if (!pre.ok) throw new Error(`not started — not answering: ${pre.problems.join("; ")}`);
       await runMatrix({
-        // The same checks mid-run: an endpoint that stops answering is waited on, then given up on.
+        // An endpoint that stops answering mid-run is waited on, then given up on.
         checkClient,
         checkServer,
         sampleEnv: sampleEnvironment,
@@ -141,16 +226,26 @@ function startRun({ tasks, modes, clients, count, parallel = 1, instanceSeed = n
         parallel,
         instanceSeed,
         judge,
+        only,
         signal: controller.signal,
         onEvent: (ev) => {
           if (ev.type === "start") {
             run.progress = { completed: 0, total: ev.total };
             run.config.instanceSeed = ev.instanceSeed; // chosen by the runner when none was given
+            // The trials in the order they will run: kept with the run, so a reload draws the same
+            // plan and a finished run still shows what was planned and never ran.
+            run.planned = ev.planned ?? null;
             run.warnings.push(...describeSkipped(ev.skipped));
             saveRun(run);
+            // Nobody can be listening yet (the launch has not been answered): what this says is on
+            // the run, which every snapshot carries.
+            broadcast(run.id, { type: "start", total: ev.total, instanceSeed: ev.instanceSeed, planned: run.planned, warnings: run.warnings });
           } else if (ev.type === "trial-start") {
-            broadcast(run.id, { type: "trial-start", key: `${ev.task}|${ev.mode}|${ev.client}|${ev.index}` });
+            const key = trialKey(ev);
+            entry.inFlight.add(key);
+            broadcast(run.id, { type: "trial-start", key });
           } else if (ev.type === "trial") {
+            entry.inFlight.delete(trialKey(ev.result));
             run.rows.push(ev.result);
             run.progress = { completed: ev.completed, total: ev.total };
             saveRun(run);
@@ -158,9 +253,13 @@ function startRun({ tasks, modes, clients, count, parallel = 1, instanceSeed = n
           } else if (ev.type === "endpoint") {
             broadcast(run.id, { type: "endpoint", key: ev.key, state: ev.state, note: ev.note });
           } else if (ev.type === "done") {
+            entry.inFlight.clear();
             run.summary = ev.summary;
-            // "partial": an endpoint stopped answering and the trials that needed it were not run.
-            run.status = ev.cancelled ? "cancelled" : ev.partial ? "partial" : "done";
+            // "interrupted": the server was told to stop, not the run. "partial": an endpoint
+            // stopped answering and the trials that needed it were not run.
+            const interrupted = entry.stopping && ev.cancelled;
+            run.status = interrupted ? "interrupted" : ev.cancelled ? "cancelled" : ev.partial ? "partial" : "done";
+            if (interrupted) run.warnings.push(interruptedNote(run));
             run.warnings.push(...describeSkipped(ev.skipped.filter((k) => k.why === "endpoint down")), ...(ev.down ?? []).map((d) => `${d.key} stopped answering and did not come back (${d.note})`));
           }
         },
@@ -174,13 +273,24 @@ function startRun({ tasks, modes, clients, count, parallel = 1, instanceSeed = n
       if (run.status === "running") run.status = "done";
       saveRun(run);
       broadcast(run.id, { type: "done", run: runHeader(run) });
-      const entry = active.get(run.id);
-      for (const res of entry?.subscribers ?? []) { try { res.end(); } catch { /* gone */ } }
+      for (const res of entry.subscribers) { try { res.end(); } catch { /* gone */ } }
       active.delete(run.id);
     }
   })();
 
   return run;
+}
+
+/**
+ * Stop every run in flight and wait for each to save its last status ("interrupted", with the rows
+ * it has) — what `serve` does when it is told to stop. → the number still in flight after `graceMs`
+ * (their files say "running" and are settled by the next server).
+ */
+export async function stopRuns({ graceMs = 5000 } = {}) {
+  for (const entry of active.values()) { entry.stopping = true; entry.controller.abort(); }
+  const until = Date.now() + graceMs;
+  while (active.size && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+  return active.size;
 }
 
 // ---- http ----------------------------------------------------------------------------------
@@ -200,7 +310,9 @@ async function readBody(req, limit = 1_000_000) {
     chunks.push(chunk);
   }
   if (!chunks.length) return {};
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("the request body must be a JSON object");
+  return body;
 }
 
 async function sendFile(res, file) {
@@ -233,10 +345,95 @@ async function probeSUT() {
   }
 }
 
+// ---- who may ask -------------------------------------------------------------------------------
+//
+// A browser is the way in for anyone who is not at this machine: a page on any site can send a
+// request here, and a DNS name rebound to 127.0.0.1 makes such a page same-origin, free to read
+// every run and start new ones on the user's keys. So:
+//   - every request must be addressed (its Host header) to one of this server's own names. The
+//     port is not compared: behind `ssh -L 8080:127.0.0.1:4000` the page is at localhost:8080,
+//     and the name alone is what a rebound page cannot have;
+//   - a request that changes something must come from this server's own page — or from no page at
+//     all (curl, a script): an Origin of another host, or a Sec-Fetch-Site that is not same-origin,
+//     is refused;
+//   - and its body must be declared JSON, which a cross-site form or a no-cors fetch cannot send
+//     without asking first.
+const parsed = (text) => { try { return new URL(text); } catch { return null; } };
+// A Host header (name, or name:port) as a URL reads it: `hostname` lower case, an IPv6 address in
+// brackets and in its short form; `host` with the port when it is not the default.
+const hostOf = (header) => parsed(`http://${header}`);
+const spelled = (host) => hostOf(String(host).includes(":") && !String(host).startsWith("[") ? `[${host}]` : String(host))?.hostname ?? null;
+const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
+const isLoopback = (host) => { const name = spelled(host) ?? ""; return LOOPBACK.includes(name) || /^127(\.\d+){3}$/.test(name); };
+const isWildcard = (host) => ["0.0.0.0", "[::]"].includes(spelled(host));
+
+/**
+ * The names this server answers to when bound to `host`: loopback, and the host it was given — and,
+ * bound to every interface, each of this machine's addresses and its name beside the wildcard
+ * itself. (A page at http://0.0.0.0:4000 can only be this machine's own: a rebound name is
+ * refused as the name it is, and the rules for a request that changes something are untouched.)
+ */
+export function ownHosts(host = "127.0.0.1") {
+  const names = new Set([...LOOPBACK, spelled(host)]);
+  if (isWildcard(host)) {
+    names.add(spelled(machineName()));
+    for (const list of Object.values(networkInterfaces())) for (const a of list ?? []) names.add(spelled(a.address));
+  }
+  names.delete(null); // a name a URL cannot spell is a name no request can be addressed to
+  return names;
+}
+
+/**
+ * Where this machine's browser finds a server bound to `host`: that address — or, bound to every
+ * interface, loopback: a wildcard is an address to listen on, not one to visit, and `--open` must
+ * land on a name the Host check takes.
+ */
+export function pageUrl(host, port) {
+  const name = isWildcard(host) ? (spelled(host) === "[::]" ? "[::1]" : "127.0.0.1") : spelled(host) ?? host;
+  return `http://${name}:${port}`;
+}
+
+/**
+ * The other addresses a server bound to every interface answers at (none for a single address):
+ * the machine's name and its addresses — the IPv4 ones alone under 0.0.0.0, and never a link-local
+ * one, whose zone a browser cannot spell.
+ */
+export function otherUrls(host, port) {
+  if (!isWildcard(host)) return [];
+  const v4only = spelled(host) === "0.0.0.0";
+  return [...ownHosts(host)].filter((n) => !isLoopback(n) && !isWildcard(n) && !(n.startsWith("[") && (v4only || /^\[fe80:/i.test(n)))).map((n) => `http://${n}:${port}`);
+}
+
+/** Why a request is refused, as { status, error } (`unaddressed` when it is the Host that is not ours) — or null when it may go on. */
+export function refusal(req, own) {
+  const at = typeof req.headers.host === "string" ? hostOf(req.headers.host) : null;
+  if (!at || !own.has(at.hostname)) return { status: 403, unaddressed: true, error: "refused: this server answers only requests addressed to it (localhost, 127.0.0.1, or the --host it was started with)" };
+  if (req.method === "GET") return null;
+  const origin = req.headers.origin;
+  if (origin !== undefined && parsed(String(origin))?.host !== at.host) return { status: 403, error: "refused: a request from another origin cannot change anything here" };
+  const site = req.headers["sec-fetch-site"];
+  if (site !== undefined && site !== "same-origin" && site !== "none") return { status: 403, error: "refused: a request from another site cannot change anything here" };
+  const sendsBody = Number(req.headers["content-length"]) > 0 || req.headers["transfer-encoding"] !== undefined;
+  const type = String(req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
+  if (sendsBody && type !== "application/json") return { status: 415, error: "send JSON: the Content-Type must be application/json" };
+  return null;
+}
+
+/** What `serve` says when it is bound past loopback, or null. */
+export function bindWarning(host) {
+  return isLoopback(host) ? null
+    : `warning: bound to ${host} — there is no login, so anyone who can reach this address can start runs on your API keys, read every saved run and delete them. Bind 127.0.0.1 (the default) unless the network is yours.`;
+}
+
+// ---- the launch body -----------------------------------------------------------------------------
+
+// A field the body leaves unsaid: absent, or the empty value of a form.
+const unsaid = (v) => v === undefined || v === null || v === "";
+
 // The launch body of a replay: whatever the body leaves unsaid comes from the parent run's config.
 export function withParentDefaults(body, parent) {
   const c = parent.config ?? {};
-  const pick = (own, theirs) => (own === undefined || own === null || own === "" ? theirs : own);
+  const pick = (own, theirs) => (unsaid(own) ? theirs : own);
   return {
     ...body,
     tasks: pick(body.tasks, c.tasks),
@@ -251,11 +448,13 @@ export function withParentDefaults(body, parent) {
   };
 }
 
-function validateLaunch(body) {
+export function validateLaunch(body) {
   const tasks = Array.isArray(body.tasks) ? body.tasks.filter(Boolean) : [];
   const modes = Array.isArray(body.modes) ? body.modes.filter((m) => MODE_NAMES.includes(m)) : [];
   const clients = Array.isArray(body.clients) ? body.clients.filter(Boolean) : [];
-  const count = Math.max(1, Math.min(20, Number(body.count) || 1));
+  // Whole trials: the runner plans cells × count and runs indices 1…count, so a fraction would
+  // run more trials than it planned (2.5 → "3 of 2.5").
+  const count = Math.max(1, Math.min(20, Math.floor(Number(body.count)) || 1));
   const parallel = Math.max(1, Math.min(16, Math.floor(Number(body.parallel)) || 1));
   const instanceSeed = body.instanceSeed === undefined || body.instanceSeed === null || body.instanceSeed === "" ? null : Math.floor(Number(body.instanceSeed));
   if (instanceSeed !== null && !Number.isFinite(instanceSeed)) throw new Error("instance seed must be an integer");
@@ -278,33 +477,127 @@ function validateLaunch(body) {
   return { tasks, modes, clients, count, parallel, instanceSeed, modelParams, judge: judgeSpec };
 }
 
-async function handle(req, res) {
-  const url = new URL(req.url, `http://${req.headers.host ?? "localhost"}`);
+/**
+ * The launch of a replay: the parent's configuration under whatever the body says, validated.
+ * The launch body itself takes only temperature and seed, but a replay keeps every knob its
+ * parent ran under (effort, think, max_tokens …) — dropped, the two runs are different
+ * configurations paired as one. And a fill ran a named few of its matrix's trials (`config.only`):
+ * its replay is those again, not the matrix. With other tasks, modes, models or another count in
+ * the body the keys would name other trials than the ones asked for, and the list is dropped —
+ * the rule `replayArgs` in bench.js applies to the command line.
+ */
+export function replayLaunch(body, parent) {
+  const launch = validateLaunch(withParentDefaults(body, parent));
+  launch.modelParams = { ...(parent.config?.modelParams ?? {}), ...launch.modelParams };
+  const only = parent.config?.only;
+  launch.only = Array.isArray(only) && only.length && ["tasks", "modes", "clients", "count"].every((k) => unsaid(body[k])) ? [...only] : null;
+  return launch;
+}
+
+// ---- the history listing ---------------------------------------------------------------------
+
+// A listing entry: what the history list and the comparison block show, and nothing a listing of
+// hundreds should carry (a run's summary alone was 30 kB of each entry).
+const listed = (h) => ({
+  id: h.id,
+  createdAt: h.createdAt ?? null,
+  finishedAt: h.finishedAt ?? null,
+  status: h.status ?? null,
+  parent: h.parent ?? null,
+  rowCount: h.rowCount ?? h.rows?.length ?? 0,
+  config: { tasks: h.config?.tasks ?? [], clients: h.config?.clients ?? [], modes: h.config?.modes ?? [], count: h.config?.count ?? null, instanceSeed: h.config?.instanceSeed ?? h.instanceSeed ?? null },
+});
+
+const LIST_FILTERS = ["q", "task", "client", "mode", "since", "seed", "parent"];
+const MAX_LISTED = 1000;
+
+// The index knows every run and only runs, and reads a file again only when it changed.
+function headersFromIndex(filters) {
+  indexRuns();
+  const headers = queryRuns({ ...filters, limit: MAX_LISTED });
+  // A query answers at most MAX_LISTED headers; past that the count is asked for, under the same filters.
+  return { headers, total: headers.length >= MAX_LISTED ? countRuns(filters) : headers.length };
+}
+
+// Without the index: every file read, newest first, the same filters applied by hand. A .json that
+// is not a run (a stray document, a half-written file) is not listed and not counted.
+function headersFromFiles({ q, task, client, mode, since, seed, parent } = {}) {
+  const needle = q ? String(q).toLowerCase() : null;
+  const headers = [];
+  for (const id of runFileIds()) {
+    const run = loadRun(id);
+    if (!run) continue;
+    const c = run.config ?? {};
+    if (needle && ![run.id, ...(c.tasks ?? []), ...(c.clients ?? [])].some((s) => String(s).toLowerCase().includes(needle))) continue;
+    if (task && !(c.tasks ?? []).includes(task)) continue;
+    if (client && !(c.clients ?? []).includes(client)) continue;
+    if (mode && !(c.modes ?? []).includes(mode)) continue;
+    if (since && !(String(run.createdAt ?? "") >= String(since))) continue;
+    if (!unsaid(seed) && Number(c.instanceSeed) !== Number(seed)) continue;
+    if (parent && run.parent?.id !== String(parent)) continue;
+    headers.push(listed(run));
+  }
+  // By date like the index, not by name: a CLI run is named when it ends and dated when it began.
+  headers.sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")));
+  return { headers, total: headers.length };
+}
+
+/**
+ * Run headers, newest first: { runs, total, indexed } — `total` the runs that match before `limit`
+ * (default 100, at most 1000), so a list can say how many lie further back.
+ */
+export function listRunHeaders({ limit = null, ...given } = {}, { viaIndex = headersFromIndex } = {}) {
+  const filters = Object.fromEntries(LIST_FILTERS.filter((k) => !unsaid(given[k])).map((k) => [k, given[k]]));
+  const n = Math.max(1, Math.min(MAX_LISTED, Math.floor(Number(limit)) || 100));
+  let found;
+  try { found = { ...viaIndex(filters), indexed: true }; }
+  catch (err) { found = { ...headersFromFiles(filters), indexed: false, error: err?.message ?? String(err) }; }
+  // A file a stopped server left "running" is settled as it is listed (see `settled`).
+  const runs = found.headers.slice(0, n).map((h) => (h.status === "running" && !active.has(h.id) ? settled(loadRun(h.id)) ?? h : h)).map(listed);
+  return { runs, total: found.total, indexed: found.indexed, ...(found.error ? { error: found.error } : {}) };
+}
+
+// The listing entry of each task of a run that the registry mints on demand (wordmath9): the page
+// knows the registered tasks from /api/meta and needs these to tag the run's rows the same way.
+function withTaskMeta(run) {
+  const minted = (run.config?.tasks ?? []).filter((name) => !REGISTERED.has(name)).map(taskInfo).filter(Boolean);
+  return minted.length ? { ...run, taskMeta: minted } : run;
+}
+
+async function handle(req, res, ctx) {
+  const { ask } = ctx;
+  let refused = refusal(req, ctx.own);
+  // Bound to every interface, the names are the machine's addresses as they were at start: one
+  // that came up since (a VPN, a new lease) is looked for once before its request is refused.
+  if (refused?.unaddressed && isWildcard(ctx.host)) { ctx.own = ownHosts(ctx.host); refused = refusal(req, ctx.own); }
+  if (refused) return sendJSON(res, refused.status, { error: refused.error });
+
+  const url = new URL(req.url, `http://${req.headers.host}`);
   const path = url.pathname;
 
   if (req.method === "GET" && path === "/api/meta") {
     const [providers, sut] = await Promise.all([describeProviders(), probeSUT()]);
-    return sendJSON(res, 200, { tasks: listTasks(), skills: listSkills(), modes: MODE_NAMES, defaultModes: DEFAULT_MODES, providers, sut, lineage: loadLineage().entries });
+    // Each family's ladder and range, so the page can suggest the levels that mint on demand.
+    const fams = families().map((f) => ({ family: f.family, open: f.open, min: f.min, max: f.max, levels: f.levels, ladder: f.ladder, names: Object.fromEntries([...new Set([f.min, f.max, ...f.ladder])].map((l) => [l, f.nameOf(l)])) }));
+    return sendJSON(res, 200, { tasks: listTasks(), families: fams, skills: listSkills(), modes: MODE_NAMES, defaultModes: DEFAULT_MODES, providers, sut, lineage: loadLineage().entries });
   }
 
   if (req.method === "GET" && path === "/api/sut") {
     return sendJSON(res, 200, await probeSUT());
   }
 
+  // One task by name — a registered one, or a level its family mints on demand (wordmath9,
+  // needle64k) — as /api/meta lists them; a name nothing resolves answers why not.
+  if (req.method === "GET" && path === "/api/task") {
+    const name = url.searchParams.get("name") ?? "";
+    try { getTask(name); } catch (err) { return sendJSON(res, 404, { error: err?.message ?? `unknown task: ${name}` }); }
+    return sendJSON(res, 200, { task: taskInfo(name) });
+  }
+
+  // The history: newest first, `?limit=` at a time, filtered by q / task / client / mode / since /
+  // seed / parent. From the index (kept current on every save); from the files when it cannot be read.
   if (req.method === "GET" && path === "/api/runs") {
-    const filters = ["q", "task", "client", "mode", "since", "seed", "parent"].filter((k) => url.searchParams.get(k));
-    if (filters.length) {
-      // Filtered listings come from the index (kept current on every save); the plain listing stays
-      // file-based so it never depends on the index existing.
-      try {
-        indexRuns();
-        const opts = Object.fromEntries(filters.map((k) => [k, url.searchParams.get(k)]));
-        return sendJSON(res, 200, { runs: queryRuns({ ...opts, limit: 100 }), indexed: true });
-      } catch (err) {
-        return sendJSON(res, 200, { runs: listRuns({ limit: 100 }), indexed: false, error: err?.message });
-      }
-    }
-    return sendJSON(res, 200, { runs: listRuns({ limit: 100 }) });
+    return sendJSON(res, 200, listRunHeaders({ limit: url.searchParams.get("limit"), ...Object.fromEntries(LIST_FILTERS.map((k) => [k, url.searchParams.get(k)])) }));
   }
 
   // A client's capability scorecard pooled over the index — or, with ?family=, a lineage family's
@@ -315,38 +608,30 @@ async function handle(req, res) {
     if (!client && !family) return sendJSON(res, 400, { error: "client or family is required" });
     try {
       indexRuns();
-      const { rawQuery } = await import("../store.js");
-      const { capabilityStats } = await import("../runner.js");
       const since = url.searchParams.get("since");
-      const q = (s) => s.replace(/'/g, "''");
       if (family) {
-        const { familyMembers } = await import("../lineage.js");
-        const { familyScorecard } = await import("../trends.js");
         const members = familyMembers(family);
         const rowsByClient = {};
-        for (const m of members) rowsByClient[m.id] = rawQuery(`select t.run_id as runId, t.task, t.mode, t.client, t.correct from trials t join runs r on r.id = t.run_id where t.client = '${q(m.id)}' and t.error is null and t.base_client is null${since ? ` and r.created_at >= '${q(since)}'` : ""}`).map((r) => ({ ...r, correct: !!r.correct }));
-        return sendJSON(res, 200, { family, ...familyScorecard(rowsByClient, Object.fromEntries(listTasks().map((t) => [t.name, t.capabilities])), members, { mode: url.searchParams.get("mode") ?? "harness" }) });
+        for (const m of members) rowsByClient[m.id] = measurementRows({ client: m.id, baseOnly: true, since });
+        return sendJSON(res, 200, { family, ...familyScorecard(rowsByClient, capabilityMap(tasksIn(Object.values(rowsByClient).flat())), members, { mode: url.searchParams.get("mode") ?? "harness" }) });
       }
-      const rows = rawQuery(`select t.task, t.mode, t.client, t.trial_index as "index", t.correct from trials t join runs r on r.id = t.run_id where t.client = '${q(client)}' and t.error is null${since ? ` and r.created_at >= '${q(since)}'` : ""}`).map((r) => ({ ...r, correct: !!r.correct }));
-      return sendJSON(res, 200, { client, trials: rows.length, capabilities: capabilityStats(rows, Object.fromEntries(listTasks().map((t) => [t.name, t.capabilities]))) });
+      const rows = measurementRows({ client, since });
+      return sendJSON(res, 200, { client, trials: rows.length, capabilities: capabilityStats(rows, capabilityMap(tasksIn(rows))) });
     } catch (err) {
       return sendJSON(res, 500, { error: err?.message ?? "index unavailable" });
     }
   }
 
-  // A client's capabilities per run over time — the series behind the sparklines.
+  // A client's capabilities per run over time — the series behind the sparklines. A run and its
+  // fills are one point (`measurementRows`), so a fill never reads as a later run.
   if (req.method === "GET" && path === "/api/trend") {
     const client = url.searchParams.get("client");
     if (!client) return sendJSON(res, 400, { error: "client is required" });
     try {
       indexRuns();
-      const { rawQuery } = await import("../store.js");
-      const { seriesFor } = await import("../trends.js");
-      const q = (s) => s.replace(/'/g, "''");
-      const since = url.searchParams.get("since");
       const mode = url.searchParams.get("mode");
-      const rows = rawQuery(`select t.run_id as runId, r.created_at as createdAt, t.task, t.mode, t.client, t.correct from trials t join runs r on r.id = t.run_id where t.client = '${q(client)}' and t.error is null${since ? ` and r.created_at >= '${q(since)}'` : ""}`).map((r) => ({ ...r, correct: !!r.correct }));
-      return sendJSON(res, 200, { client, mode: mode ?? null, runs: new Set(rows.map((r) => r.runId)).size, series: seriesFor(rows, Object.fromEntries(listTasks().map((t) => [t.name, t.capabilities])), { mode: mode ?? null, capability: url.searchParams.get("capability") ?? null }) });
+      const rows = measurementRows({ client, since: url.searchParams.get("since") });
+      return sendJSON(res, 200, { client, mode: mode ?? null, runs: new Set(rows.map((r) => r.runId)).size, series: seriesFor(rows, capabilityMap(tasksIn(rows)), { mode: mode ?? null, capability: url.searchParams.get("capability") ?? null }) });
     } catch (err) {
       return sendJSON(res, 500, { error: err?.message ?? "index unavailable" });
     }
@@ -359,14 +644,11 @@ async function handle(req, res) {
     if (!client) return sendJSON(res, 400, { error: "client is required" });
     try {
       indexRuns();
-      const { rawQuery } = await import("../store.js");
-      const { varianceBySetting, stabilityOverTime } = await import("../trends.js");
-      const { tasks } = await import("../tasks/registry.js");
-      const q = (s) => s.replace(/'/g, "''");
-      const seededOf = Object.fromEntries(tasks.map((t) => [t.name, t.seeded === true]));
       const by = url.searchParams.get("by") ?? "temperature";
-      const rows = rawQuery(`select t.run_id as runId, r.created_at as createdAt, r.model_params as params, t.task, t.mode, t.client, t.correct, t.canon, t.seed, t.trial_index as "index", t.source from trials t join runs r on r.id = t.run_id where t.client = '${q(client)}' and t.error is null and t.base_client is null`)
-        .map((r) => ({ ...r, correct: !!r.correct, seeded: seededOf[r.task] ?? false, params: (() => { try { return JSON.parse(r.params ?? "{}"); } catch { return {}; } })() }));
+      const found = measurementRows({ client, baseOnly: true, since: url.searchParams.get("since") || null });
+      // Read per instance as `cli variance` reads them: an inventory minted from another seed than
+      // the trial's (restock, before its scenario took it) is never a repeat of one problem.
+      const rows = instanceRows(found, seededMap(tasksIn(found)));
       return sendJSON(res, 200, { client, by, settings: varianceBySetting(rows, { by }), overTime: stabilityOverTime(rows, { by }) });
     } catch (err) {
       return sendJSON(res, 500, { error: err?.message ?? "index unavailable" });
@@ -376,16 +658,12 @@ async function handle(req, res) {
   // The lineage registry with what the index holds per checkpoint — the graph's data.
   if (req.method === "GET" && path === "/api/lineage") {
     try {
-      const { loadLineage } = await import("../lineage.js");
       const { file, entries } = loadLineage();
       let stats = {};
       if (Object.keys(entries).length) {
         indexRuns();
-        const { rawQuery } = await import("../store.js");
-        const { lineageStats } = await import("../trends.js");
-        const q = (s) => s.replace(/'/g, "''");
-        const rows = rawQuery(`select t.run_id as runId, r.created_at as createdAt, t.task, t.mode, t.client, t.correct from trials t join runs r on r.id = t.run_id where t.error is null and t.base_client is null and t.client in (${Object.keys(entries).map((id) => `'${q(id)}'`).join(",")})`).map((r) => ({ ...r, correct: !!r.correct }));
-        stats = lineageStats(rows, Object.fromEntries(listTasks().map((t) => [t.name, t.capabilities])), entries);
+        const rows = measurementRows({ clients: Object.keys(entries), baseOnly: true });
+        stats = lineageStats(rows, capabilityMap(tasksIn(rows)), entries);
       }
       return sendJSON(res, 200, { file, entries, stats });
     } catch (err) {
@@ -399,16 +677,13 @@ async function handle(req, res) {
     if (!client) return sendJSON(res, 400, { error: "client is required" });
     try {
       indexRuns();
-      const { rawQuery } = await import("../store.js");
-      const { regressionsFor, parentGaps } = await import("../trends.js");
-      const { parentOf } = await import("../lineage.js");
-      const q = (s) => s.replace(/'/g, "''");
-      const fetchRows = (c) => rawQuery(`select t.run_id as runId, r.created_at as createdAt, t.task, t.mode, t.client, t.correct from trials t join runs r on r.id = t.run_id where t.client = '${q(c)}' and t.error is null and t.base_client is null`).map((r) => ({ ...r, correct: !!r.correct }));
-      const caps = Object.fromEntries(listTasks().map((t) => [t.name, t.capabilities]));
+      const fetchRows = (c) => measurementRows({ client: c, baseOnly: true });
       const rows = fetchRows(client);
-      const own = new Set(rows.map((r) => r.runId)).size >= 2 ? regressionsFor(rows, caps) : { flags: [], compared: 0, latestRuns: [] };
       const parent = parentOf(client);
-      const vsParent = parent ? { parent, ...parentGaps(rows, fetchRows(parent), caps) } : null;
+      const parentRows = parent ? fetchRows(parent) : [];
+      const caps = capabilityMap(tasksIn([...rows, ...parentRows]));
+      const own = new Set(rows.map((r) => r.runId)).size >= 2 ? regressionsFor(rows, caps) : { flags: [], compared: 0, latestRuns: [] };
+      const vsParent = parent ? { parent, ...parentGaps(rows, parentRows, caps) } : null;
       return sendJSON(res, 200, { client, runs: new Set(rows.map((r) => r.runId)).size, own, vsParent });
     } catch (err) {
       return sendJSON(res, 500, { error: err?.message ?? "index unavailable" });
@@ -428,32 +703,63 @@ async function handle(req, res) {
   }
 
   if (req.method === "POST" && path === "/api/runs") {
+    if (stopping) return sendJSON(res, 503, { error: "not started — the server is stopping" });
+    let ready;
     try {
       const body = await readBody(req);
       // A replay: the parent's tasks, modes, models, count, instances and knobs, each overridable
       // by the body, and the new run parented to it.
       const parent = body.replayOf ? loadRun(String(body.replayOf)) : null;
       if (body.replayOf && !parent) return sendJSON(res, 404, { error: `unknown run: ${body.replayOf}` });
-      const run = startRun({ ...validateLaunch(parent ? withParentDefaults(body, parent) : body), parent: parent ? { id: parent.id, kind: "replay" } : null });
-      return sendJSON(res, 201, { run: runHeader(run) });
+      // A gauge run is a walk, not a matrix: replayed as its tasks × count it would run trials the
+      // walk never asked for, and no gauge. The answer names the command that walks it again.
+      if (parent?.config?.gauge) return sendJSON(res, 400, { error: gaugeRefusal(parent) });
+      ready = { launch: prepare(parent ? replayLaunch(body, parent) : validateLaunch(body)), parent: parent ? { id: parent.id, kind: "replay" } : null };
     } catch (err) {
       return sendJSON(res, 400, { error: err?.message ?? String(err) });
     }
+    // Ask before anything is created: the models' endpoints, the webserver when a selected task
+    // runs against it, the cached sets of the anchors. A no ends the launch here, with the reasons
+    // and no run file — not as an empty run in the history that says nothing. (A local endpoint
+    // loading its model can take minutes to answer; the request waits with it.)
+    const checkClient = checkClientWith();
+    const pre = await ask({ clients: ready.launch.clientObjs, tasks: ready.launch.taskObjs }, { checkClient });
+    if (!pre.ok) return sendJSON(res, 503, { error: `not started — ${pre.problems.join("; ")}`, problems: pre.problems });
+    // Whoever asked has gone (the tab was closed during the wait): nobody would see the run start.
+    if (stopping) return sendJSON(res, 503, { error: "not started — the server is stopping" });
+    if (res.destroyed || req.socket?.destroyed) return undefined;
+    const run = startRun(ready.launch, { parent: ready.parent, checkClient });
+    return sendJSON(res, 201, { run: runHeader(run) });
   }
 
   const runMatch = path.match(/^\/api\/runs\/([A-Za-z0-9._-]+)(\/[a-z]+)?$/);
   if (runMatch) {
     const [, id, sub] = runMatch;
+    // In flight here, or from its file — settled first when a stopped server left it "running".
     const live = active.get(id);
-    const run = live?.run ?? loadRun(id);
+    const run = live?.run ?? settled(loadRun(id));
     if (!run) return sendJSON(res, 404, { error: `unknown run: ${id}` });
 
-    if (req.method === "GET" && !sub) return sendJSON(res, 200, { run });
+    // The run as its file has it, with the fills there are of it named (`filledFrom`: a fill ran
+    // this run's lost trials as a run of its own) so the page can offer the merged reading; with
+    // ?fills=1 that reading itself — each hole replaced by the row a fill has for it, `filled` the
+    // count, `summary: null` for the page to summarise. A reading: the merged rows are never saved.
+    if (req.method === "GET" && !sub) {
+      let fills = [];
+      if (!live) { try { indexRuns(); fills = fillsOf(id); } catch { /* no index: the run as it is */ } }
+      if (url.searchParams.get("fills") === "1") {
+        const merged = withFills(run, fills.map((h) => loadRun(h.id)).filter(Boolean));
+        return sendJSON(res, 200, { run: withTaskMeta(merged), live: !!live });
+      }
+      return sendJSON(res, 200, { run: withTaskMeta(run), live: !!live, filledFrom: fills.map((h) => h.id) });
+    }
 
-    // CSV export: the trial rows by default, the task × model × mode cells with ?cells=1.
+    // CSV export: the trial rows by default, the task × model × mode cells with ?cells=1; ?raw=1
+    // leaves out the guard on cells a spreadsheet would read as formulas.
     if (req.method === "GET" && sub === "/csv") {
       const cells = url.searchParams.get("cells") === "1";
-      const body = cells ? cellsToCsv(run.id, summarize(run.rows)) : rowsToCsv(run);
+      const raw = url.searchParams.get("raw") === "1";
+      const body = cells ? cellsToCsv(run.id, summarize(run.rows, { seededOf: seededMap(tasksIn(run.rows)) }), { raw }) : rowsToCsv(run, { raw });
       res.writeHead(200, {
         "Content-Type": "text/csv; charset=utf-8",
         "Content-Disposition": `attachment; filename="${run.id}${cells ? "-cells" : ""}.csv"`,
@@ -464,6 +770,8 @@ async function handle(req, res) {
 
     if (req.method === "DELETE" && !sub) {
       if (live) return sendJSON(res, 409, { error: "run is still in progress — cancel it first" });
+      // Still "running" after `settled`: another bench server on this results directory holds it.
+      if (run.status === "running") return sendJSON(res, 409, { error: `run is in flight on another bench server${run.owner?.pid ? ` (pid ${run.owner.pid})` : ""} — cancel it there` });
       return sendJSON(res, 200, { deleted: deleteRun(id) });
     }
 
@@ -473,7 +781,8 @@ async function handle(req, res) {
       return sendJSON(res, 200, { cancelled: true });
     }
 
-    // Server-sent events: replay what has happened, then stream the rest.
+    // Server-sent events: replay what has happened, then stream the rest. `live` says whether this
+    // server holds the run in flight — a file can say "running" with nothing behind it.
     if (req.method === "GET" && sub === "/events") {
       res.writeHead(200, {
         "Content-Type": "text/event-stream; charset=utf-8",
@@ -481,7 +790,9 @@ async function handle(req, res) {
         Connection: "keep-alive",
         "X-Accel-Buffering": "no",
       });
-      res.write(`data: ${JSON.stringify({ type: "snapshot", run })}\n\n`);
+      // The run carries its plan (`planned`); `inFlight` is the trials running right now — both went
+      // out as events before anyone could be listening, and a reconnect has missed them again.
+      res.write(`data: ${JSON.stringify({ type: "snapshot", run: withTaskMeta(run), live: !!live, inFlight: live ? [...live.inFlight] : [] })}\n\n`);
 
       if (!live) {
         res.write(`data: ${JSON.stringify({ type: "done", run: runHeader(run) })}\n\n`);
@@ -505,23 +816,52 @@ async function handle(req, res) {
   return sendJSON(res, 405, { error: "method not allowed" });
 }
 
-export function createBenchServer() {
+/**
+ * The server, not yet listening. `host` is the address it will be bound to (what `--host` gave):
+ * requests addressed to any other name are refused. `preflight` is the check a launch waits on.
+ */
+export function createBenchServer({ host = "127.0.0.1", preflight: ask = preflight } = {}) {
+  const ctx = { host, own: ownHosts(host), ask };
   return createServer((req, res) => {
-    handle(req, res).catch((err) => {
+    handle(req, res, ctx).catch((err) => {
       if (!res.headersSent) sendJSON(res, 500, { error: err?.message ?? "internal error" });
       else res.end();
     });
   });
 }
 
-export function serve({ port = 4000, host = "127.0.0.1" } = {}) {
-  const server = createBenchServer();
+export function serve({ port = 4000, host = "127.0.0.1", signals = true } = {}) {
+  const server = createBenchServer({ host });
+  // Runs a stopped server left "running" are settled before the first page asks for them.
+  try {
+    for (const s of settleOrphans()) console.log(`settled ${s.id}: the server stopped mid-run, ${s.completed}${s.total ? ` of ${s.total}` : ""} trial(s) kept (interrupted)`);
+  } catch { /* best effort: each is settled when it is opened or listed */ }
+  // Told to stop (Ctrl-C, a kill): the runs in flight are cancelled and each saves its last status
+  // before the process goes, instead of leaving a file that says "running". A second signal quits now.
+  if (signals) {
+    let asked = false;
+    const stop = () => {
+      if (asked) process.exit(130);
+      asked = stopping = true;
+      if (active.size) console.log(`\nstopping — saving ${active.size} run${active.size === 1 ? "" : "s"} in flight (again to quit now)`);
+      stopRuns().then(() => process.exit(0), () => process.exit(1));
+    };
+    process.on("SIGINT", stop);
+    process.on("SIGTERM", stop);
+  }
   return new Promise((resolvePromise, reject) => {
     server.once("error", reject);
     server.listen(port, host, () => {
-      const url = `http://${host}:${port}`;
+      // The port it got (asked for 0, it is given one), an IPv6 address as a URL spells it, and —
+      // bound to every interface — loopback, with the other addresses it answers at beside it.
+      const got = server.address()?.port ?? port;
+      const url = pageUrl(host, got);
       console.log(`llm-harness-bench UI  ->  ${url}`);
+      const others = otherUrls(host, got);
+      if (others.length) console.log(`also answers at       ->  ${others.join("  ")}`);
       console.log(`system under test     ->  ${SUT_BASE}  (start it with: cd webserver && npm start)`);
+      const warning = bindWarning(host);
+      if (warning) console.warn(warning);
       resolvePromise({ server, url });
     });
   });

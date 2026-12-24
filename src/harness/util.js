@@ -22,6 +22,15 @@ export function nativeSkill(skill) {
   return skill?.how === "native" && skill.text ? skill : null;
 }
 
+// The playbook an arm carries in its goal prompt: none when it went in through the arm's native
+// channel, and none when the variant is on demand and the arm holds the bench's tools — there the
+// playbook is the `load_skill` tool, and a second copy in the prompt would make the row's
+// "loaded: 0" mean nothing.
+export function goalSkill(skill, { native = null, sharedTools = false } = {}) {
+  if (native || (sharedTools && skill?.how === "ondemand")) return null;
+  return skill ?? null;
+}
+
 // `treated.schema` is the schema the synthetic harness was asked for on this trial (a format or
 // abstain variant changes it), preferred over the spec's own; `treated.abstain` is the abstain
 // variant's note, which rides along like the confidence request.
@@ -33,8 +42,9 @@ export function goalPrompt(task, mode, fallback, ctx = null, skill = null, const
   // A constraints variant adds verifiable formatting requirements, the same ones the synthetic
   // harness puts on its prompt.
   if (Array.isArray(constraints) && constraints.length) goal = `${goal}\n\nFormatting requirements — every one of them must be met:\n${constraints.map((c, i) => `${i + 1}. ${c}`).join("\n")}`;
-  // A skilled variant of an arm gets the playbook in the prompt (the arm brings its own tools, so
-  // "on demand" means preload here; "native" arrives here only when the arm has no own channel).
+  // A skilled variant of an arm gets the playbook in the prompt — whatever `goalSkill` left of it:
+  // an arm that brings its own tools has no tool to load it from, so "on demand" means preload
+  // there, and "native" arrives here only when the arm has no channel of its own.
   if (skill?.text) goal = `${goal}\n\n${skillBlock(skill)}`;
   const schema = treated?.schema ?? task?.[mode]?.schema;
   if (!schema) return goal;
@@ -98,14 +108,70 @@ export function synthesizeToolResults(task, mode, texts, served = []) {
   }));
 }
 
-// Split a command prefix into argv, honoring simple quotes: `ssh -n arch cd ~/x && thoth` or a
-// path with spaces in quotes. The result is spread before the arm's own arguments.
+// Split a command prefix into argv the way a shell would read its words, without running one: a
+// quote opens and closes anywhere in a word and is dropped (`-c key="a b"` is `-c`, `key=a b`), a
+// backslash outside single quotes takes the next character literally (`my\ tools/thoth`), and a
+// quoted empty string is an argument. Nothing else is special — `&&`, `~` and `$VAR` stay as
+// written, because Thoth's ssh prefix leaves them for the remote shell. The result is spread
+// before the arm's own arguments.
 export function splitCommand(cmd) {
-  return String(cmd).match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g)?.map((s) => s.replace(/^["']|["']$/g, "")) ?? [];
+  const s = String(cmd ?? "");
+  // On Windows a backslash is the path separator, never an escape.
+  const escapes = process.platform !== "win32";
+  const out = [];
+  let word = "";
+  let open = false; // a word has begun (a quoted empty string begins one)
+  let quote = null;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      // Inside double quotes a backslash only escapes what would otherwise end or expand them.
+      else if (escapes && quote === '"' && ch === "\\" && /["\\$`]/.test(s[i + 1] ?? "")) word += s[++i];
+      else word += ch;
+    } else if (ch === '"' || ch === "'") { quote = ch; open = true; }
+    else if (escapes && ch === "\\" && i + 1 < s.length) { word += s[++i]; open = true; }
+    else if (/\s/.test(ch)) { if (open) out.push(word); word = ""; open = false; }
+    else { word += ch; open = true; }
+  }
+  if (open) out.push(word);
+  return out;
+}
+
+// Does a command prefix run its last arguments through a remote shell? Read from the command
+// word only — past a leading `env` and its NAME=value assignments — by basename, so
+// `/usr/bin/ssh …` and `env X=1 ssh …` count and a local command with a later `ssh` argument
+// does not. A wrapper the pattern cannot know (sshpass, a script) is declared by the operator.
+export function isRemoteCommand(argv) {
+  let i = 0;
+  if (/(^|\/)env$/.test(argv?.[0] ?? "")) i = 1;
+  while (i > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[i] ?? "")) i++;
+  return /(^|\/)(ssh|autossh)$/.test(argv?.[i] ?? "");
+}
+
+// One argument, quoted so a POSIX shell reads it back byte for byte.
+export function shellQuote(text) {
+  return `'${String(text).replace(/'/g, "'\\''")}'`;
+}
+
+// An arm's time limit is per trial (the whole agent run), so it has its own default rather than
+// the per-request one a synthetic client takes.
+export const ARM_TIMEOUT_MS = 300_000;
+export function armTimeout(ms) {
+  const n = Number(ms);
+  return Number.isFinite(n) && n > 0 ? n : ARM_TIMEOUT_MS;
+}
+
+// Why a child ended badly, in one phrase: its exit code (or the signal that killed it) and the
+// last line it wrote to stderr.
+export function exitNote({ code, killedBy = null, stderr = "" } = {}) {
+  const last = String(stderr ?? "").trim().split("\n").filter(Boolean).pop() ?? "";
+  return `${code === null && killedBy ? `killed by ${killedBy}` : `exited ${code}`}${last ? `: ${last}` : ""}`;
 }
 
 // Run a child process to completion with a timeout and abort support; resolves with its output
-// and exit code, rejects on timeout, cancellation or a spawn failure.
+// and exit code (null with `killedBy` when a signal ended it), rejects on timeout, cancellation or
+// a spawn failure.
 export function runChild(argv, { signal, timeoutMs, env, label = argv[0] } = {}) {
   return new Promise((resolve, reject) => {
     import("node:child_process").then(({ spawn }) => {
@@ -129,11 +195,11 @@ export function runChild(argv, { signal, timeoutMs, env, label = argv[0] } = {})
       child.stdout.on("data", (d) => { const s = String(d); stdout += s; takeLines(s); });
       child.stderr.on("data", (d) => { stderr += d; });
       child.on("error", (err) => { clearTimeout(timer); reject(err); });
-      child.on("close", (code) => {
+      child.on("close", (code, killedBy) => {
         clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
         if (partial) lines.push({ t: Math.round(performance.now() - t0), line: partial });
-        resolve({ stdout, stderr, code, lines });
+        resolve({ stdout, stderr, code, killedBy: killedBy ?? null, lines });
       });
     });
   });

@@ -167,8 +167,12 @@ test("fanout through the runner: the tool modes get the variant, the free-form m
     assert.equal(flagged.toolUseOk, true, flagged.toolUseReason);
     assert.match(flagged.prompt, /set "answerable" to false/);
     assert.ok(flagged.ctx.ids.includes(flagged.ctx.missingId));
-    assert.equal(clerk.lastOpts.abstain, NOTES.structured, "the arm option carries the note");
+    assert.match(clerk.lastOpts.abstain, /^If the problem cannot be answered from the information given, set "answerable" to false and /, "the arm option carries the note");
     assert.equal(clerk.lastOpts.schema.properties.answerable.type, "boolean", "…and the treated schema");
+    // The ghost reported with a null qty is the abstention the note asks for, so the schema takes it.
+    const nulledJson = await run("null", "harness", unSeed);
+    assert.deepEqual([nulledJson.abstain.abstention, nulledJson.correct, nulledJson.schemaValid, nulledJson.schemaErrors], ["abstained", true, true, []]);
+    assert.match(nulledJson.prompt, /every answer field you cannot fill to null/, "fanout has no \"answer\" field for the note to name");
     const dropped = await run("drop", "harness", unSeed);
     assert.equal(dropped.abstain.abstention, "abstained", "leaving the ghost out gives it no value");
     assert.equal(dropped.correct, true);

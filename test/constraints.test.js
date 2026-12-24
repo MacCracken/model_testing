@@ -15,12 +15,14 @@ test("pickConstraints is deterministic in the seed, sized by level, mode-aware",
   assert.equal(pickConstraints({ seed: 9, how: "light" }).length, 1);
   assert.equal(pickConstraints({ seed: 9, how: "heavy" }).length, 5);
   assert.notDeepEqual(pickConstraints({ seed: 9, how: "heavy" }).map((c) => c.id), pickConstraints({ seed: 10, how: "heavy" }).map((c) => c.id));
-  const structured = pickConstraints({ seed: 3, how: "heavy", structured: true, keys: ["work", "answer"] });
-  assert.equal(structured.length, 3, "the JSON pool has three families");
-  assert.ok(structured.every((c) => /^(key_order|attest:|minified)/.test(c.id)));
-  assert.equal(pickConstraints({ seed: 3, how: "heavy", structured: true, keys: ["answer"] }).length, 2, "key order needs two keys");
+  const structured = pickConstraints({ seed: 3, how: "medium", structured: true, keys: ["work", "answer"] });
+  assert.equal(structured.length, 3);
+  assert.ok(structured.every((c) => /^(key_order|attest:|minified)/.test(c.id)), "the first JSON list has three families");
+  const oneKey = pickConstraints({ seed: 3, how: "heavy", structured: true, keys: ["answer"] });
+  assert.ok(!oneKey.some((c) => c.id === "key_order"), "key order needs two keys");
   const arraySchema = pickConstraints({ seed: 3, how: "heavy", structured: true, keys: [], schemaType: "array" });
-  assert.deepEqual(arraySchema.map((c) => c.id), ["minified"], "an array answer has no keys to order and nowhere for an attestation");
+  assert.deepEqual(arraySchema.map((c) => c.id).sort(), ["ascii_only", "compact", "minified"], "an array answer has no keys to order and nowhere for a key of its own");
+  assert.equal(arraySchema[0].id, "minified");
   assert.match(constraintBlock(a), /^\n\nFormatting requirements — every one of them must be met:\n1\. /);
   assert.equal(constraintBlock([]), "");
 });
@@ -53,8 +55,71 @@ test("each free-form family checks what it says", () => {
   assert.equal(bullets.check(Array(n + 1).fill("- item").join("\n")), false);
 });
 
+test("a structured level draws what its name says: heavy is five on an object schema, and the requirements light and medium drew for a seed are still the ones they draw", () => {
+  const ids = (seed, how, keys = ["work", "answer"], schemaType = "object") => pickConstraints({ seed, how, structured: true, keys, schemaType }).map((c) => c.id);
+  // What these seeds drew before there was a second list (three families, capped): unchanged.
+  const before = { 1: ["attest:verified", "minified", "key_order"], 2: ["attest:final", "minified", "key_order"], 3: ["attest:verified", "key_order", "minified"], 7: ["attest:checked", "minified", "key_order"], 11: ["attest:verified", "minified", "key_order"] };
+  for (const [seed, trio] of Object.entries(before)) {
+    assert.deepEqual(ids(Number(seed), "light"), trio.slice(0, 1));
+    assert.deepEqual(ids(Number(seed), "medium"), trio);
+    assert.deepEqual(ids(Number(seed), "heavy").slice(0, 3), trio, "heavy keeps them, first and in order");
+  }
+  const extras = new Set();
+  for (let seed = 1; seed <= 200; seed++) {
+    const light = ids(seed, "light"), medium = ids(seed, "medium"), heavy = ids(seed, "heavy");
+    assert.equal(light.length, 1);
+    assert.equal(medium.length, 3);
+    assert.ok(medium.every((id) => /^(key_order|attest:|minified)/.test(id)), `seed ${seed}: medium is the first list alone`);
+    assert.equal(heavy.length, 5, `seed ${seed}: heavy is five, not medium again`);
+    assert.deepEqual(heavy.slice(0, 3), medium);
+    assert.deepEqual(medium.slice(0, 1), light);
+    assert.equal(new Set(heavy).size, 5);
+    for (const id of heavy.slice(3)) { assert.match(id, /^(echo:[A-Z]{4}|ascii_only|compact)$/); extras.add(id.split(":")[0]); }
+    assert.deepEqual(ids(seed, "heavy"), heavy, "deterministic");
+    // An object with one key has no order to ask for: two from the first list, three more make five.
+    const one = ids(seed, "heavy", ["answers"]);
+    assert.equal(one.length, 5);
+    assert.deepEqual(one.slice(0, 2).map((id) => id.split(":")[0]).sort(), ["attest", "minified"]);
+    assert.equal(ids(seed, "medium", ["answers"]).length, 3);
+    // An array answer takes the three families that need no key; the row's total says three.
+    assert.equal(ids(seed, "medium", [], "array").length, 3);
+    assert.equal(ids(seed, "heavy", [], "array").length, 3);
+    assert.deepEqual(ids(seed, "light", [], "array"), ["minified"]);
+  }
+  assert.deepEqual([...extras].sort(), ["ascii_only", "compact", "echo"], "every added family is drawn");
+  assert.ok(!ids(5, "heavy", ["ref", "answer"]).some((id) => id.startsWith("echo:")), "a schema with its own ref key is not asked for another");
+  // The free-form draw is what it was: nine families, five at heavy.
+  assert.deepEqual(pickConstraints({ seed: 9, how: "heavy" }).map((c) => c.id.split(":")[0]).length, 5);
+});
+
+test("the added JSON families check what they say", () => {
+  const all = Object.fromEntries([...Array(60).keys()].flatMap((seed) => pickConstraints({ seed, how: "heavy", structured: true, keys: ["work", "answer"] })).map((c) => [c.id.split(":")[0], c]));
+  const code = all.echo.id.split(":")[1];
+  assert.match(all.echo.text, new RegExp(`top-level key "ref" with the exact string value "${code}"`));
+  assert.equal(all.echo.check("", { answer: 1, ref: code }), true);
+  assert.equal(all.echo.check("", { answer: 1, ref: code.toLowerCase() }), false);
+  assert.equal(all.echo.check("", { answer: 1 }), false);
+  assert.equal(all.echo.check("", [{ ref: code }]), false);
+  assert.equal(all.ascii_only.check('{"work":["12 - 3 = 9"],"answer":9}'), true);
+  assert.equal(all.ascii_only.check('{"work":["12 − 3 → 9"],"answer":9}'), false);
+  assert.equal(all.ascii_only.check('{"name":"Jos\\u00e9"}'), true, "an escape is ASCII");
+  assert.equal(all.ascii_only.check('Voilà: {"answer":9}'), true, "prose around the JSON is not the JSON");
+  assert.equal(all.compact.check('{"work":["a b, c: d"],"answer":9}'), true, "spaces inside a string are content");
+  assert.equal(all.compact.check('{"work": ["a"], "answer": 9}'), false);
+  assert.equal(all.compact.check('{"work":["a"],\n"answer":9}'), false);
+  assert.equal(all.compact.check('{"work":["say \\"a b\\""],"answer":9}'), true, "an escaped quote does not end the string");
+  assert.equal(all.compact.check('[{"id":"a"},{"id":"b"}]'), true);
+  assert.equal(all.compact.check('["a", "b"]'), false);
+  assert.equal(all.compact.check('Here it is: ["a","b"]'), true);
+  const set = pickConstraints({ seed: 7, how: "heavy", structured: true, keys: ["work", "answer"] });
+  const good = { work: ["12-3=9"], attestation: "checked", answer: 9 };
+  const verdict = checkConstraints(set, JSON.stringify(good), good);
+  assert.deepEqual([verdict.total, verdict.met], [5, 5], JSON.stringify(verdict.list));
+  assert.equal(checkConstraints(set, JSON.stringify(good, null, 2), good).met, 3, "pretty-printed: not on one line, not compact");
+});
+
 test("each JSON family checks what it says", () => {
-  const set = pickConstraints({ seed: 1, how: "heavy", structured: true, keys: ["work", "answer"] });
+  const set = pickConstraints({ seed: 1, how: "medium", structured: true, keys: ["work", "answer"] });
   const order = byId(set, "key_order"), attest = byId(set, "attest"), minified = byId(set, "minified");
   assert.equal(order.check('{"work":["a"],"answer":5}'), true);
   assert.equal(order.check('{"answer":5,"work":["a"]}'), false);
@@ -157,12 +222,18 @@ test("a scripted dialogue: the requirements are stated once, on the first turn, 
   assert.equal(r.dialogue[1].user, "change of plan");
   // The free-form path (chat) says the same: the block on the first turn only, the last answer checked.
   const chats = [];
-  const talker = { name: "local:m", model: "m", async chat(messages, tools, opts) { chats.push({ content: messages.at(-1).content, opts }); return { text: opts.turn === 3 ? "changed: sku-1001\ntotal: 40" : "Noted.", toolCalls: [], finishReason: "stop", usage: null }; }, async runWithTools() { throw new Error("no"); } };
+  const talker = { name: "local:m", model: "m", async chat(messages, tools, opts) { chats.push({ content: messages.at(-1).content, history: messages, opts }); return { text: opts.turn === 3 ? "changed: sku-1001\ntotal: 40" : "Noted.", toolCalls: [], finishReason: "stop", usage: null }; }, async runWithTools() { throw new Error("no"); } };
   const free = await runTrial({ task: { ...task, noHarness: { prompt: "restock what is low", turns: () => ["change of plan", "confirm and report"], extract: "text" } }, mode: "noHarness", client: withConstraints(talker, "medium"), seed: 11 });
   assert.equal(chats.length, 3);
   assert.match(chats[0].content, /for your final report/);
   assert.equal(chats[1].content, "change of plan");
   assert.equal(chats[2].content, "confirm and report");
+  // Stated once, and still in the conversation when the report is asked for: the first user
+  // message of the history the model gets on the last turn is the one it was sent.
+  assert.deepEqual(chats[2].history.map((m) => m.role), ["user", "assistant", "user", "assistant", "user"]);
+  assert.equal(chats[2].history[0].content, chats[0].content);
+  assert.match(chats[1].history[0].content, /for your final report/);
+  assert.equal(chats[2].history.filter((m) => /Formatting requirements/.test(m.content)).length, 1);
   assert.deepEqual([free.constraints.statedTurn, free.constraints.checkedTurn, free.constraints.total], [1, 3, 3]);
   assert.match(free.prompt, /for your final report/);
   assert.match(free.dialogue[0].user, /for your final report/);

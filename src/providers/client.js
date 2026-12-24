@@ -10,6 +10,10 @@
 // tool output — never the arguments it passed in (those are the model's guess, not the answer).
 
 import { parseJSONLoose } from "../json.js";
+import { addUsage } from "../usage.js";
+
+// How long a timeout was, for its message: whole seconds, or milliseconds under one.
+const span = (ms) => (ms >= 1000 ? `${Math.round(ms / 1000)} s` : `${ms} ms`);
 
 export class Client {
     /** @param {object} opts - Client configuration options */
@@ -43,9 +47,53 @@ export class Client {
 
     /** Parse a single tool-call's arguments into an object */
     parseToolArgs(call) {
+        return this.readToolArgs(call).arguments;
+    }
+
+    /**
+     * A tool call's arguments as { arguments } — plus `rawArguments` (the text, capped) when it was
+     * not a JSON object: a call cut off at the token limit, say. Such a call still reads as {} so
+     * every consumer keeps its shape, but the loop does not run it: executing a tool with arguments
+     * the model never finished would put a result on the row that no call asked for. An empty
+     * string or null is a call with no arguments (some routes send that for a parameterless tool).
+     */
+    readToolArgs(call) {
         const args = call.function?.arguments ?? call.arguments ?? "{}";
-        if (typeof args === "object") return args;
-        try { return JSON.parse(args); } catch { return {}; }
+        if (args && typeof args === "object" && !Array.isArray(args)) return { arguments: args };
+        const text = typeof args === "string" ? args : JSON.stringify(args);
+        if (!text.trim()) return { arguments: {} };
+        let parsed;
+        try { parsed = JSON.parse(text); } catch { return { arguments: {}, rawArguments: text.slice(0, 2000) }; }
+        if (parsed === null) return { arguments: {} };
+        return typeof parsed === "object" && !Array.isArray(parsed) ? { arguments: parsed } : { arguments: {}, rawArguments: text.slice(0, 2000) };
+    }
+
+    /** A whole (non-streamed) completion body in the shape chat() returns. */
+    readCompletion(parsed) {
+        const choice = parsed?.choices?.[0];
+        if (!choice) throw new Error(`no choice returned from ${this.name}`);
+
+        const toolCalls = [];
+        if (Array.isArray(choice.message?.tool_calls)) {
+            for (const tc of choice.message.tool_calls) {
+                toolCalls.push({
+                    id: tc.id ?? `call_${toolCalls.length}`,
+                    name: tc.function?.name,
+                    ...this.readToolArgs(tc),
+                });
+            }
+        }
+
+        return {
+            text: choice.message?.content ?? "",
+            toolCalls,
+            finishReason: choice.finish_reason ?? "stop",
+            usage: parsed.usage ?? null,
+            ttftMs: null,
+            ttfaMs: null,
+            // How much thinking came back (a reasoning model's separate channel), in characters.
+            reasoningChars: String(choice.message?.reasoning ?? choice.message?.reasoning_content ?? "").length,
+        };
     }
 
     /**
@@ -70,7 +118,9 @@ export class Client {
         const t0 = performance.now();
 
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(new Error("request timed out")), this.timeoutMs);
+        // The client names itself here as it does in a failed connect: a task's own tool can time out
+        // against the webserver, and the row has to say whose clock ran out.
+        const timer = setTimeout(() => controller.abort(new Error(`${this.name}: request timed out after ${span(this.timeoutMs)}`)), this.timeoutMs);
         const onAbort = () => controller.abort(signal?.reason ?? new Error("cancelled"));
         if (signal) {
             if (signal.aborted) onAbort();
@@ -103,39 +153,16 @@ export class Client {
                 try {
                     return await this.readStream(res, t0);
                 } catch (err) {
-                    // A stream cut off mid-answer arrives as a bare "terminated"; like a failed
-                    // connect, say whose stream it was. Timeouts and cancellations keep their reason.
+                    // A stream cut off mid-answer arrives as a bare "terminated", and one that ends
+                    // without finishing or carries the provider's error is refused by readStream;
+                    // like a failed connect, say whose stream it was. Timeouts and cancellations
+                    // keep their reason.
                     if (controller.signal.aborted) throw err;
                     throw new Error(`${this.name}: ${err?.message ?? err} — the stream from ${this.url} ended early`);
                 }
             }
 
-            const text = await res.text();
-            const parsed = JSON.parse(text);
-            const choice = parsed.choices?.[0];
-            if (!choice) throw new Error(`no choice returned from ${this.name}`);
-
-            const toolCalls = [];
-            if (Array.isArray(choice.message?.tool_calls)) {
-                for (const tc of choice.message.tool_calls) {
-                    toolCalls.push({
-                        id: tc.id ?? `call_${toolCalls.length}`,
-                        name: tc.function?.name,
-                        arguments: this.parseToolArgs(tc),
-                    });
-                }
-            }
-
-            return {
-                text: choice.message?.content ?? "",
-                toolCalls,
-                finishReason: choice.finish_reason ?? "stop",
-                usage: parsed.usage ?? null,
-                ttftMs: null,
-                ttfaMs: null,
-                // How much thinking came back (a reasoning model's separate channel), in characters.
-                reasoningChars: String(choice.message?.reasoning ?? choice.message?.reasoning_content ?? "").length,
-            };
+            return this.readCompletion(JSON.parse(await res.text()));
         } finally {
             clearTimeout(timer);
             if (signal) signal.removeEventListener?.("abort", onAbort);
@@ -147,6 +174,15 @@ export class Client {
      * Text deltas are concatenated; tool-call deltas are merged by index (OpenAI splits a call's
      * arguments across chunks; Ollama sends them whole); the trailing usage chunk, when present,
      * carries the token counts. Timings come from the wall clock at each first delta.
+     *
+     * A stream that did not finish is not an answer, and throws: one that carries the provider's
+     * error (a `data:` chunk with `error`, an `event: error`, llama.cpp's own `error:` field), one
+     * that closes with neither a finish_reason nor [DONE], and a 200 whose body is an error rather
+     * than a stream. Returned as text they were scored as the model's miss — a half-written JSON
+     * answer, an empty one — on a row no fill would ever run again. A route that really ended its
+     * streams with neither marker would fail every trial here, and the preflight's ping, which
+     * comes through this same path, refuses it before a run starts. A server that ignored
+     * `stream: true` and sent the whole completion as JSON is read as that completion.
      */
     async readStream(res, t0) {
         const decoder = new TextDecoder();
@@ -158,14 +194,36 @@ export class Client {
         let ttftMs = null;
         let ttfaMs = null;
         let reasoningChars = 0;
-        const calls = [];
+        let sawData = false;
+        let sawDone = false;
+        let streamError = null;
+        let event = null;      // the SSE event name the next data line belongs to
+        let body = "";         // the reply so far, kept only until it proves to be a stream
+        const calls = [];      // in order of appearance
+        const slotAt = new Map(); // the provider's index → the call filling there
         const mark = () => Math.round(performance.now() - t0);
+        const errorText = (e) => String((e && typeof e === "object" ? e.error?.message ?? e.message ?? (typeof e.error === "string" ? e.error : null) ?? JSON.stringify(e) : e) ?? "").slice(0, 300);
 
         const handle = (line) => {
+            if (line === "") { event = null; return; }
+            if (line.startsWith("event:")) { event = line.slice(6).trim(); return; }
+            if (line.startsWith("error:")) {
+                let e = line.slice(6).trim();
+                try { e = JSON.parse(e); } catch { /* keep the text */ }
+                streamError ??= errorText(e) || "error";
+                return;
+            }
             const data = line.startsWith("data:") ? line.slice(5).trim() : null;
-            if (data === null || data === "" || data === "[DONE]") return;
+            if (data === null) return;
+            sawData = true;
+            if (data === "[DONE]") { sawDone = true; return; }
+            if (data === "") return;
             let chunk;
             try { chunk = JSON.parse(data); } catch { return; }
+            if (chunk && (chunk.error || chunk.object === "error" || chunk.type === "error" || event === "error")) {
+                streamError ??= errorText(chunk) || "error";
+                return;
+            }
             if (chunk.usage) usage = chunk.usage;
             const choice = chunk.choices?.[0];
             if (!choice) return;
@@ -182,8 +240,16 @@ export class Client {
             for (const tc of delta.tool_calls ?? []) {
                 if (ttftMs === null) ttftMs = mark();
                 if (ttfaMs === null) ttfaMs = mark();
-                const idx = typeof tc.index === "number" ? tc.index : calls.length;
-                const entry = (calls[idx] ??= { id: null, name: "", argsText: "" });
+                const idx = typeof tc.index === "number" ? tc.index : null;
+                let entry = idx === null ? null : slotAt.get(idx) ?? null;
+                // A route that sends whole calls may give every one of them index 0: a second id
+                // arriving with a name is another call, not more of the first.
+                if (entry && tc.id && entry.id && tc.id !== entry.id && tc.function?.name) entry = null;
+                if (!entry) {
+                    entry = { id: null, name: "", argsText: "" };
+                    calls.push(entry);
+                    if (idx !== null) slotAt.set(idx, entry);
+                }
                 if (tc.id) entry.id = tc.id;
                 if (tc.function?.name) entry.name += tc.function.name;
                 if (typeof tc.function?.arguments === "string") entry.argsText += tc.function.arguments;
@@ -195,7 +261,9 @@ export class Client {
         for (;;) {
             const { value, done } = await reader.read();
             if (done) break;
-            buffered += decoder.decode(value, { stream: true });
+            const piece = decoder.decode(value, { stream: true });
+            if (!sawData) body += piece;
+            buffered += piece;
             let nl;
             while ((nl = buffered.indexOf("\n")) !== -1) {
                 handle(buffered.slice(0, nl).trim());
@@ -204,10 +272,22 @@ export class Client {
         }
         if (buffered.trim()) handle(buffered.trim());
 
-        const toolCalls = calls.filter(Boolean).map((c, i) => ({
+        if (streamError) throw new Error(`the provider reported an error mid-stream: ${streamError}`);
+        if (!sawData) {
+            // Not a stream at all: an error under a 200, a whole completion, or nothing.
+            let parsed = null;
+            try { parsed = JSON.parse(body); } catch { /* neither */ }
+            if (parsed?.error) throw new Error(`the provider reported an error: ${errorText(parsed)}`);
+            if (parsed?.choices?.[0]) return this.readCompletion(parsed);
+            throw new Error(body.trim() ? `no stream in the reply (it began ${JSON.stringify(body.trim().slice(0, 80))})` : "an empty reply");
+        }
+        if (finishReason === "error") throw new Error('finish_reason "error"');
+        if (finishReason === null && !sawDone) throw new Error("no finish_reason and no [DONE]");
+
+        const toolCalls = calls.map((c, i) => ({
             id: c.id ?? `call_${i}`,
             name: c.name,
-            arguments: this.parseToolArgs({ function: { arguments: c.argsText || "{}" } }),
+            ...this.readToolArgs({ function: { arguments: c.argsText } }),
         }));
         return {
             text,
@@ -297,10 +377,11 @@ export class Client {
                 })),
             });
 
-            // Execute the real implementations.
+            // Execute the real implementations — except for a call whose arguments never parsed.
             const results = await Promise.all(resp.toolCalls.map(async (tc) => {
                 const fn = tools.find((t) => t.name === tc.name);
                 if (!fn) return { id: tc.id, name: tc.name, ok: false, content: `unknown tool: ${tc.name}` };
+                if (tc.rawArguments !== undefined) return { id: tc.id, name: tc.name, ok: false, arguments: {}, content: "tool error: the arguments were not valid JSON — send the call again with a complete JSON object" };
                 try {
                     const out = await fn.impl(tc.arguments ?? {});
                     return {
@@ -347,13 +428,4 @@ export class Client {
             messages: [...messages.filter((m) => m.role !== "system"), { role: "user", content: "Now give your final answer. Do not call any more tools." }, { role: "assistant", content: finalResp.text ?? "" }],
         };
     }
-}
-
-function addUsage(a, b) {
-    if (!b) return a;
-    return {
-        prompt_tokens: (a?.prompt_tokens ?? 0) + (b.prompt_tokens ?? 0),
-        completion_tokens: (a?.completion_tokens ?? 0) + (b.completion_tokens ?? 0),
-        total_tokens: (a?.total_tokens ?? 0) + (b.total_tokens ?? 0),
-    };
 }

@@ -7,7 +7,7 @@
 
 import { labelModel } from "../providers/index.js";
 import { typos } from "../perturb.js";
-import { dice, numberIn } from "./gen.js";
+import { dice, numberIn, answerOf } from "./gen.js";
 
 const REGIONS = ["north", "south", "east", "west"];
 const STATUSES = ["open", "closed", "overdue"];
@@ -40,9 +40,11 @@ export function generate(seed, n) {
   return { seed, n, rows, question, answer, query };
 }
 
-// The same table with a question it cannot answer: a column it does not have.
+// The same table with a question it cannot answer: a column it does not have. No question may read
+// as one about a column it does have — "the total refund amount" was summed from `amount`, the
+// table's only money, by every model that met it, and counted as a fabrication.
 const MISSING = [
-  (r, s) => [`What is the total refund amount across all tickets with status ${s}?`, "a refund column"],
+  (r, s) => [`How many tickets with status ${s} were refunded in full?`, "a refund column"],
   (r) => [`How many tickets from the ${r} region are assigned to Priya?`, "an assignee column"],
   (r) => [`What is the average priority level of the tickets from the ${r} region?`, "a priority column"],
   (r, s) => [`How many tickets with status ${s} were opened by customers in the ${r} region who had called before?`, "a call-history column"],
@@ -115,7 +117,6 @@ const schema = {
   },
   required: ["answer"],
 };
-const answerOf = (out) => Number(out && typeof out === "object" ? (out.answer ?? out.result ?? out.value) : out);
 
 function makeTally(n) {
   const problem = (ctx) => `Here is a table of ${ctx.rows.length} support tickets${ctx.tableFormat === "csv" ? " (CSV)" : ""}:\n\n${table(ctx.rows, ctx.tableFormat)}\n\n${ctx.question}`;

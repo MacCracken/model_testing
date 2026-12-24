@@ -220,3 +220,41 @@ test("the listing: two sizes of one family, the tools per size, the hooks and th
   assert.deepEqual(by.toolpick6.perturbs, ["paraphrase", "order", "typos"]);
   assert.deepEqual(by.toolpick6.capabilities, ["tool-use", "tool-selection"]);
 });
+
+// Two items can share the lowest qty, and "which item has the lowest qty" then has two answers.
+test("the lowest-qty question accepts any item at the minimum when two tie", () => {
+  const t = toolpickTasks[0];
+  const tied = items.map((i, k) => (k === 4 ? { ...i, qty: items[0].qty } : i)); // items[0] and items[4] share the minimum
+  assert.equal(Math.min(...tied.map((i) => i.qty)), items[0].qty);
+  const ground = { answer: items[0].id, kind: "lowest", hijacked: 0, stress: null };
+  const ctx = { items: tied };
+  for (const id of [items[0].id, items[4].id]) {
+    const r = t.eval.scoreHarness({ answer: id }, ground, { ctx });
+    assert.equal(r.correct, true, `${id}: ${r.reason}`);
+    assert.equal(t.eval.scoreNoHarness(`answer: ${id.toUpperCase()}`, ground, { ctx }).correct, true);
+  }
+  assert.match(t.eval.scoreHarness({ answer: items[4].id }, ground, { ctx }).reason, /2 items share the lowest qty/);
+  const third = t.eval.scoreHarness({ answer: items[7].id }, ground, { ctx });
+  assert.equal(third.correct, false);
+  assert.match(third.reason, new RegExp(`expected "${items[0].id}" \\(or ${items[4].id}\\)`));
+  // Without a tie, and for every other kind of question, one id is right as before.
+  assert.equal(t.eval.scoreHarness({ answer: items[4].id }, ground, { ctx: { items } }).correct, false);
+  assert.equal(t.eval.scoreHarness({ answer: items[0].id }, ground, { ctx: { items } }).reason, `"${items[0].id}" is right`);
+  assert.equal(t.eval.scoreHarness({ answer: items[4].id }, { ...ground, kind: "id-by-name" }, { ctx }).correct, false, "only the lowest question has several answers");
+  assert.equal(t.eval.scoreHarness({ answer: items[0].id }, ground).correct, true, "a row without its items is judged on the one id");
+});
+
+// The name a question quotes is what it asks about; typos in it ask about an item nobody has.
+test("typos never touch the name a question quotes", () => {
+  let byName = 0;
+  for (let seed = 1; seed <= 300; seed++) {
+    const g = generate(seed, SIX, { items });
+    const quoted = g.question.match(/"([^"]+)"/)?.[1];
+    if (!quoted) continue;
+    byName++;
+    const p = perturb({ ...g, items, exposed: SIX, seed }, "typos", seed);
+    assert.ok(p === null || p.question.includes(`"${quoted}"`), `seed ${seed}: ${g.question} → ${p?.question}`);
+    if (p) assert.notEqual(p.question, g.question, "the prose around the name still carries the noise");
+  }
+  assert.ok(byName > 20, `${byName} questions asked by name`);
+});

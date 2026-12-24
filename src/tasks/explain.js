@@ -3,7 +3,8 @@
 // The facts come from /health (status, uptime) exactly as in the `health` task; what is graded is
 // whether the explanation gets those facts right and reads as plain language. The judge is handed
 // the ground truth, so it grades agreement with facts, not its own guess. Runs need a judge
-// (`--judge provider:model` or BENCH_JUDGE); without one every trial is an error row that says so.
+// (`--judge provider:model` or BENCH_JUDGE); without one the run skips the task with a warning (a
+// trial run directly still errors and says so).
 
 import { labelModel } from "../providers/index.js";
 import { BASE } from "./util.js";

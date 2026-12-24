@@ -13,7 +13,7 @@
 
 import { labelModel } from "../providers/index.js";
 import { dice } from "./gen.js";
-import { runInSandbox, codeIn, describeSandbox } from "../sandbox.js";
+import { runInSandbox, sandboxHealthy, codeIn, describeSandbox } from "../sandbox.js";
 
 const WORDS = ["apple", "brick", "cloud", "delta", "ember", "frost", "grape", "hazel", "ivory", "jelly", "kiosk", "lemon", "mango", "north", "olive", "pearl", "quilt", "river", "stone", "tulip", "umber", "vivid", "wheat", "xenon", "yacht", "zebra"];
 const cap = (w) => w[0].toUpperCase() + w.slice(1);
@@ -91,6 +91,11 @@ export const KINDS = [
     ref: (p) => `function mergeRanges(ranges) { const rs = ranges.map((r) => [r[0], r[1]]).sort((a, b) => a[0] - b[0] || a[1] - b[1]); const out = []; for (const r of rs) { const last = out[out.length - 1]; if (last && r[0] ${p.touching ? "<=" : "<"} last[1]) { if (r[1] > last[1]) last[1] = r[1]; } else out.push(r); } return out; }`,
     gen: (p, d) => [Array.from({ length: d.int(2, 5) }, () => { const a = d.int(0, 20); return [a, a + d.int(0, 6)]; })],
     edges: () => [[[]], [[[1, 3], [3, 5]]], [[[1, 4], [2, 3]]], [[[5, 6], [1, 2]]], [[[1, 4], [3, 5]]]],
+    // When touching ranges stay apart, a range of one point ([5, 5]) that lies in or on another
+    // range has no stated fate: "overlap by more than a single point" keeps it apart, a reading
+    // that absorbs what another range covers merges it, and the reference does one inside a
+    // range and the other on its boundary (by the order its sort happens to give them).
+    unstated: ([ranges], p) => p?.touching === false && Array.isArray(ranges) && ranges.some((r, i) => r[0] === r[1] && ranges.some((q, j) => j !== i && q[0] <= r[0] && r[1] <= q[1])),
   },
   // ---- level 3: several rules with a fail case ----
   {
@@ -146,15 +151,15 @@ export const LEVELS = [1, 2, 3];
 const roundTrip = (v) => JSON.parse(JSON.stringify(v === undefined ? null : v));
 
 // The hidden tests a model is asked to pass. A kind may name cases as `unstated` (a predicate over a
-// test's arguments): their expected value follows a reading its rules never spell out, so they are
-// not held against an answer — unless the prompt showed that very case as an example, which states
-// it. One function for the generator and the scorer, so a row saved before a case was named is
-// graded like a new one.
-export function askedOf(hidden, { name, visible = [] } = {}) {
+// test's arguments and the instance's parameters): their expected value follows a reading its
+// rules never spell out, so they are not held against an answer — unless the prompt showed that
+// very case as an example, which states it. One function for the generator and the scorer, so a
+// row saved before a case was named is graded like a new one (its ctx keeps the parameters).
+export function askedOf(hidden, { name, visible = [], params = null } = {}) {
   const kind = KINDS.find((k) => k.name === name);
   if (typeof kind?.unstated !== "function") return hidden;
   const shown = new Set((visible ?? []).map((t) => JSON.stringify(t.args)));
-  return hidden.filter((t) => !kind.unstated(t.args) || shown.has(JSON.stringify(t.args)));
+  return hidden.filter((t) => !kind.unstated(t.args, params) || shown.has(JSON.stringify(t.args)));
 }
 
 // The instance for a seed and level: the kind, its parameters, the spec, the examples (visible
@@ -170,7 +175,7 @@ export function generate(seed, level) {
   const mk = (args) => ({ args: roundTrip(args), expected: roundTrip(fn(...structuredClone(args))) });
   const edges = kind.edges(params);
   const visible = [mk(kind.gen(params, d)), mk(kind.gen(params, d)), mk(edges[d.int(0, edges.length - 1)])];
-  const hidden = askedOf([...Array.from({ length: 8 }, () => mk(kind.gen(params, d))), ...edges.map(mk)], { name: kind.name, visible });
+  const hidden = askedOf([...Array.from({ length: 8 }, () => mk(kind.gen(params, d))), ...edges.map(mk)], { name: kind.name, visible, params });
   const rules = kind.rules(params);
   const spec = `Write a JavaScript function \`${kind.signature}\`, where ${kind.args}, that ${rules.map((r, i) => `(${i + 1}) ${r}`).join("; ")}.`;
   const examples = visible.map((t) => `${kind.name}(${t.args.map((a) => JSON.stringify(a)).join(", ")}) → ${JSON.stringify(t.expected)}`);
@@ -196,6 +201,21 @@ export function codeOf(out, name) {
   return codeIn(raw, name) ?? raw;
 }
 
+// The sandbox on a job, with the one failure that is not the answer's kept apart. A sandbox that
+// cannot run a known-good function (a child that will not start under this Node, or in this
+// environment) says "access denied" or "no result" about every answer alike, so that is thrown:
+// the trial becomes an error row a fill runs again and a re-score leaves the saved verdict alone,
+// instead of a wrong answer charged to the model. The message never says "timed out" — the
+// runner would file the row as a request that ran out of time.
+async function sandboxed(job) {
+  const r = await runInSandbox(job);
+  if (r.error && r.error !== "no code") {
+    const health = await sandboxHealthy();
+    if (!health.ok) throw new Error(`sandbox unavailable: a known-good function did not pass (${String(health.reason).replace(/timed out after/i, "no result within")})`);
+  }
+  return r;
+}
+
 // The harness axis: the sandbox on the visible tests (the examples), reported back to the model.
 export const runTestsTool = (ctx = {}) => ({
   name: "run_tests",
@@ -203,7 +223,7 @@ export const runTestsTool = (ctx = {}) => ({
   parameters: { type: "object", properties: { code: { type: "string", description: `The complete JavaScript source defining ${ctx.name ?? "the function"}.` } }, required: ["code"] },
   impl: async ({ code }) => {
     const src = codeIn(code, ctx.name) ?? String(code ?? "");
-    const r = await runInSandbox({ code: src, name: ctx.name, tests: ctx.visible ?? [] });
+    const r = await sandboxed({ code: src, name: ctx.name, tests: ctx.visible ?? [] });
     return { passed: r.passed, total: r.total, failures: r.failures, error: r.error, summary: describeSandbox(r, { tests: "example test" }) };
   },
 });
@@ -214,8 +234,8 @@ export const runTestsTool = (ctx = {}) => ({
 async function grade(code, ground, ctx) {
   if (!ground?.hidden) return { correct: false, reason: "no hidden tests recorded" };
   if (!code) return { correct: false, reason: "no code in the answer" };
-  const tests = askedOf(ground.hidden, { name: ground.name, visible: ctx?.visible });
-  const r = await runInSandbox({ code, name: ground.name, tests });
+  const tests = askedOf(ground.hidden, { name: ground.name, visible: ctx?.visible, params: ctx?.params });
+  const r = await sandboxed({ code, name: ground.name, tests });
   return { correct: r.ok, reason: describeSandbox(r, { tests: "hidden test" }) };
 }
 

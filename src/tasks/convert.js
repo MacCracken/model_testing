@@ -15,7 +15,7 @@
 
 import { labelModel } from "../providers/index.js";
 import { typos } from "../perturb.js";
-import { dice, numberIn } from "./gen.js";
+import { dice, numberIn, answerOf } from "./gen.js";
 import { calcTool } from "../calc.js";
 
 // ---- units: a base per dimension, exact factors, the names the problems and the tool use ------
@@ -320,7 +320,6 @@ const schema = {
   },
   required: ["answer"],
 };
-const answerOf = (out) => Number(out && typeof out === "object" ? (out.answer ?? out.result ?? out.value) : out);
 
 // Right when it is the stated rounding of the exact value, or the exact value to more places than
 // asked (a nearest-n-places rule only: "round up" and "round down" want the whole number).

@@ -41,8 +41,10 @@ export function validateSchema(value, schema, path = "$") {
     }
   }
 
-  if (schema.type === "object" || (!schema.type && isPlainObject(value))) {
-    if (!isPlainObject(value)) return { valid: errors.length === 0, errors };
+  // The object and array keywords apply to a value of that kind whenever the type allows it — a
+  // union included (`["integer", "array"]`, or an answer an abstain variant made nullable), which
+  // an exact comparison with the type's name let through unchecked.
+  if (isPlainObject(value) && (!schema.type || allows(schema.type, "object"))) {
     for (const key of schema.required ?? []) {
       if (value[key] === undefined) errors.push(`${path}.${key}: required field missing`);
     }
@@ -60,7 +62,7 @@ export function validateSchema(value, schema, path = "$") {
     }
   }
 
-  if (schema.type === "array" && Array.isArray(value)) {
+  if (Array.isArray(value) && allows(schema.type, "array")) {
     if (typeof schema.minItems === "number" && value.length < schema.minItems) {
       errors.push(`${path}: expected at least ${schema.minItems} items, got ${value.length}`);
     }
@@ -83,6 +85,11 @@ export function validateSchema(value, schema, path = "$") {
   }
 
   return { valid: errors.length === 0, errors };
+}
+
+// Does a schema's `type` — a name or a list of names — admit this kind of value?
+function allows(type, name) {
+  return Array.isArray(type) ? type.includes(name) : type === name;
 }
 
 function matchesType(value, type) {

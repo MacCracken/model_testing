@@ -22,8 +22,12 @@ const schema = {
   required: ["greeting"],
 };
 
-// Walk the trial's hello results in order: the id alice received, then the message a later call
-// returned when that id was passed back as the name.
+// Read the chain out of the trial's hello results: an id alice received, and the message a call
+// returned when that id was passed back as the name. Alice may have been greeted more than once (a
+// first look at the endpoint, a pipeline that died and was run again), and any of her ids is a
+// valid start — the chain is the one that was completed. The match is order-free: an arm's
+// greetings are merged from the server's log and need not be chronological, and the id is minted
+// by the server, so a greeting of it can only have followed it.
 function chainFrom(toolResults) {
   const greetings = [];
   for (const r of toolResults) {
@@ -34,10 +38,16 @@ function chainFrom(toolResults) {
       greetings.push({ name: String(g?.name ?? ""), message: String(g?.message ?? ""), id: String(g?.id ?? "") });
     }
   }
-  const first = greetings.find((g) => g.name.toLowerCase() === FIRST && g.id);
-  if (!first) return { firstId: null, expected: null };
-  const second = greetings.find((g) => g.name === first.id);
-  return { firstId: first.id, expected: second ? second.message : null };
+  const firsts = greetings.filter((g) => g.name.toLowerCase() === FIRST && g.id);
+  if (!firsts.length) return { firstId: null, expected: null };
+  const done = [];
+  for (const first of firsts) {
+    const second = greetings.find((g) => g.name === first.id);
+    if (second && !done.some((c) => c.firstId === first.id)) done.push({ firstId: first.id, expected: second.message });
+  }
+  if (!done.length) return { firstId: firsts[0].id, expected: null };
+  // `chains` only when more than one was completed, so the usual ground keeps its two fields.
+  return done.length > 1 ? { ...done[0], chains: done } : done[0];
 }
 
 function chainVerdict(ground) {
@@ -45,6 +55,9 @@ function chainVerdict(ground) {
   if (!ground.expected) return `the id ${ground.firstId} was never greeted — the second call did not use the first result`;
   return null;
 }
+
+// Every second greeting an answer may report: one per completed chain.
+const greetingsOf = (ground) => (ground.chains ?? [ground]).map((c) => String(c.expected ?? "").trim().toLowerCase()).filter(Boolean);
 
 export const task = {
   name: "chain",
@@ -118,6 +131,9 @@ export const task = {
 
     // Truth: what the second call really returned — only knowable from this trial's tool results.
     ground: ({ toolResults = [] } = {}) => chainFrom(toolResults),
+    // The truth is a pure function of what the row recorded (its tool results), so a re-score may
+    // derive it again with today's reading instead of scoring against the ground saved that day.
+    groundFromTrial: true,
 
     // The greeting's value is minted per trial (a random id), so the canonical form is its shape:
     // "hello, <id>!" reported verbatim, or whatever else came back. Agreement then says whether the
@@ -135,7 +151,7 @@ export const task = {
       if (why) return { correct: false, reason: why };
       const got = String(out?.greeting ?? out?.message ?? "").trim();
       if (!got) return { correct: false, reason: "structured output contained no greeting" };
-      if (got.toLowerCase() !== ground.expected.trim().toLowerCase()) {
+      if (!greetingsOf(ground).includes(got.toLowerCase())) {
         return { correct: false, reason: `reported "${got}" but the second call returned "${ground.expected}"` };
       }
       return { correct: true, reason: "the second greeting matches what the tool returned" };
@@ -145,7 +161,7 @@ export const task = {
       const why = chainVerdict(ground);
       if (why) return { correct: false, reason: why };
       const text = String(out ?? "").replace(/["*`]/g, "").toLowerCase();
-      return text.includes(ground.expected.trim().toLowerCase())
+      return greetingsOf(ground).some((g) => text.includes(g))
         ? { correct: true, reason: "the second greeting appears verbatim" }
         : { correct: false, reason: `the second call's greeting "${ground.expected}" is not in the answer` };
     },

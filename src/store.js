@@ -7,11 +7,16 @@
 // or broken index never blocks a run from being saved.
 
 import { DatabaseSync } from "node:sqlite";
-import { statSync, readdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { statSync, readdirSync, readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
-import { runsDir, resultsRoot, loadRun, onRunSaved } from "./results.js";
-import { summarize, errorKindOf } from "./runner.js";
-import { tasks as registeredTasks } from "./tasks/registry.js";
+import { uptime } from "node:os";
+import { spawnSync } from "node:child_process";
+import { runsDir, resultsRoot, loadRun, saveRun, writeFileAtomic, onRunSaved } from "./results.js";
+import { summarize, errorKindOf, trialKey } from "./runner.js";
+import { tasks as registeredTasks, getTask, capabilityMap, levelMap } from "./tasks/registry.js";
+import { failureKindOf, failureOptsFrom, failureMetaOf } from "./failures.js";
+import { foldFills } from "./trends.js";
+import { answering, withFills } from "./holes.js";
 
 // Rows written before the runner recorded `seeded` get the registry's word, so their agreement is
 // read per instance like everyone else's — unless the row's own context says its scenario was
@@ -20,6 +25,21 @@ import { tasks as registeredTasks } from "./tasks/registry.js";
 const SEEDED = Object.fromEntries(registeredTasks.map((t) => [t.name, t.seeded === true]));
 const mintedFromSeed = (r) => r.ctx?.seed === undefined || r.ctx?.seed === null || Number(r.ctx.seed) === Number(r.seed);
 export const withSeeded = (rows) => rows.map((r) => (r.seeded === undefined ? { ...r, seeded: (SEEDED[r.task] ?? false) && mintedFromSeed(r) } : r));
+// What the registry knows of each task's modes (which carry tools, which cannot reach the truth),
+// for classifying the failures of rows saved before they were stamped.
+const FAILURE_META = failureMetaOf(registeredTasks);
+// Why a failed row failed (failures.js), as a reader over one run's rows: the row's own stamp, or —
+// for a row saved before the stamp — read now with what the registry knows of its task and mode
+// (a level the run minted included). The index and a compaction read through this one function,
+// so the kind a compaction stamps is the kind the index held.
+function failureReader(rows) {
+  const minted = [...new Set((rows ?? []).map((r) => r.task))].filter((n) => n && !(n in FAILURE_META)).map((n) => { try { return getTask(n); } catch { return null; } }).filter(Boolean);
+  const opts = failureOptsFrom(minted.length ? { ...FAILURE_META, ...failureMetaOf(minted) } : FAILURE_META);
+  return (r) => (r.correct ? null : failureKindOf(r, { ...opts(r), ...(r.error && !r.errorKind ? { errorKind: errorKindOf(r.error) } : {}) }));
+}
+// The registry's tags for the tasks some rows name — a minted level like a registered one — for a
+// summary made here to carry the scorecard and the curves a live run's does.
+const tagsOf = (rows) => { const names = [...new Set((rows ?? []).map((r) => r.task))]; return { capabilitiesOf: capabilityMap(names), levelsOf: levelMap(names) }; };
 
 const SCHEMA = `
 create table if not exists runs (
@@ -63,18 +83,30 @@ export function openStore() {
 }
 
 // Columns added after an index was first built. `create table if not exists` leaves an existing
-// table alone, so each new column is added here when missing; the next `index --full` fills it.
+// table alone, so each new column is added here when missing — and it would stay NULL for every run
+// already indexed, since an index pass skips a file whose mtime it knows. So adding one forgets the
+// mtimes: the next `indexRuns()` reads every file again (under a second for a few hundred runs).
 const LATER_COLUMNS = {
   runs: { parallel: "integer", instance_seed: "integer", lineage: "text", suite: "text", parent_run: "text", parent_kind: "text", gate_verdict: "text" },
-  trials: { canon: "text", skill: "text", base_client: "text", agents: "text", delegations: "integer", stress: "text", seed: "integer", constraints: "text", adherence_pct: "real", family: "text", checkpoint: "text", step: "integer", parent: "text", format: "text", depth: "real", source: "text", cost_usd: "real", effort: "text", error_kind: "text" },
-  cells: { agreement_pct: "real", distinct_answers: "integer", flaky: "integer", cost_usd: "real" },
+  trials: { canon: "text", skill: "text", base_client: "text", agents: "text", delegations: "integer", stress: "text", seed: "integer", constraints: "text", adherence_pct: "real", family: "text", checkpoint: "text", step: "integer", parent: "text", format: "text", depth: "real", source: "text", cost_usd: "real", effort: "text", error_kind: "text", failure_kind: "text", failure_detail: "text", ctx_seed: "integer" },
+  cells: { agreement_pct: "real", distinct_answers: "integer", flaky: "integer", cost_usd: "real", scored: "integer" },
 };
+// Bump when what `indexRun` derives from a file changes without a new column (how `seeded` or an
+// error's kind is read, what a cell holds). An index written under another number is re-read the
+// same way; `pragma user_version` keeps it.
+// 3: `ctx_seed` on trials and `scored` on cells; the cells' rates are over scored trials.
+const INDEX_VERSION = 4;
 function migrate(d) {
+  let stale = d.prepare("pragma user_version").get().user_version !== INDEX_VERSION;
   for (const [table, cols] of Object.entries(LATER_COLUMNS)) {
     const have = new Set(d.prepare(`pragma table_info(${table})`).all().map((c) => c.name));
     for (const [name, type] of Object.entries(cols)) {
-      if (!have.has(name)) d.exec(`alter table ${table} add column ${name} ${type}`);
+      if (!have.has(name)) { d.exec(`alter table ${table} add column ${name} ${type}`); stale = true; }
     }
+  }
+  if (stale) {
+    d.exec("update runs set file_mtime = null");
+    d.exec(`pragma user_version = ${INDEX_VERSION}`);
   }
 }
 
@@ -109,8 +141,9 @@ export function indexRun(run, { mtime = null } = {}) {
     if (run.status !== "running") {
       const ins = d.prepare(`insert into trials
         (run_id, idx, task, mode, client, model, harness, trial_index, correct, reason, error, tool_calls, tool_use_ok, tool_use_reason,
-         schema_valid, judge_score, judge_reason, latency_ms, ttft_ms, ttfa_ms, prompt_tokens, completion_tokens, total_tokens, rounds, finish_reason, started_at, canon, skill, base_client, agents, delegations, stress, seed, constraints, adherence_pct, family, checkpoint, step, parent, format, depth, source, cost_usd, effort, error_kind)
-        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+         schema_valid, judge_score, judge_reason, latency_ms, ttft_ms, ttfa_ms, prompt_tokens, completion_tokens, total_tokens, rounds, finish_reason, started_at, canon, skill, base_client, agents, delegations, stress, seed, constraints, adherence_pct, family, checkpoint, step, parent, format, depth, source, cost_usd, effort, error_kind, failure_kind, failure_detail, ctx_seed)
+        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      const failureOfRow = failureReader(run.rows);
       const lineageOfRow = (r) => run.config?.lineage?.[r.client] ?? run.config?.lineage?.[String(r.client).replace(/@(skill|agents|stress|constraints|format|effort|confidence|abstain|perturb)(:[a-z]+)?$/, "")] ?? null;
       (run.rows ?? []).forEach((r, i) => ins.run(
         run.id, i, r.task ?? null, r.mode ?? null, r.client ?? null, r.model ?? null, r.harness ?? null,
@@ -125,15 +158,25 @@ export function indexRun(run, { mtime = null } = {}) {
         r.format?.how ?? null, num(r.ctx?.depth), r.source ?? null, num(r.cost?.usd), r.effort?.how ?? null,
         // Whose failure an error row records; a row from before the kind was recorded is read from its message.
         r.error ? r.errorKind ?? errorKindOf(r.error) : null,
+        failureOfRow(r)?.kind ?? null, failureOfRow(r)?.detail ?? null,
+        // The seed the trial's scenario was minted from, where its context kept one: the trial's own
+        // for every scenario family today, a random one for restock before 2026-09-16 — two such
+        // rows on one trial seed are two inventories, never repeats of one, and neither is the
+        // instance that seed names now.
+        num(r.ctx?.seed),
       ));
+      // A cell as `summarize` reads it: `runs` is every trial, `scored` the ones with an answer; the
+      // rates and latencies are over the scored ones (null where there was none, or nothing a rate
+      // could be of), so an outage is not a 0 % in a `--sql` over this table either.
       const cell = d.prepare(`insert into cells
-        (run_id, task, client, mode, runs, correct, correct_pct, tool_use_pct, tool_args_ok_pct, schema_valid_pct, error_pct,
+        (run_id, task, client, mode, runs, scored, correct, correct_pct, tool_use_pct, tool_args_ok_pct, schema_valid_pct, error_pct,
          avg_latency_ms, latency_p50_ms, latency_p95_ms, ttft_p50_ms, total_tokens, agreement_pct, distinct_answers, flaky, cost_usd)
-        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
       for (const c of summarize(withSeeded(run.rows ?? [])).cells) {
-        cell.run(run.id, c.task, c.client, c.mode, c.runs, c.correct, c.correctPct, c.toolUsePct,
-          c.toolArgsJudged ? c.toolArgsOkPct : null, c.schemaValidPct, c.errorPct, c.avgLatencyMs,
-          c.latencyP50Ms, c.latencyP95Ms, c.ttftP50Ms ?? null, c.totalTokens,
+        const any = c.scored > 0;
+        cell.run(run.id, c.task, c.client, c.mode, c.runs, c.scored, c.correct, any ? c.correctPct : null, any ? c.toolUsePct : null,
+          c.toolArgsJudged ? c.toolArgsOkPct : null, c.schemaJudged ? c.schemaValidPct : null, c.errorPct, any ? c.avgLatencyMs : null,
+          any ? c.latencyP50Ms : null, any ? c.latencyP95Ms : null, c.ttftP50Ms ?? null, c.totalTokens,
           c.agreementPct ?? null, c.distinctAnswers ?? null, flag(c.flaky ?? null), num(c.costUsd));
       }
     }
@@ -197,9 +240,9 @@ function headerOf(row) {
   };
 }
 
-// Run headers, newest first, filtered. `q` matches the id, a task name or a client name.
-export function queryRuns({ q = null, task = null, client = null, mode = null, since = null, seed = null, parent = null, limit = 100 } = {}) {
-  const d = openStore();
+// The filters a listing takes, as a where clause and its parameters. `q` matches the id, a task
+// name or a client name.
+function runFilter({ q = null, task = null, client = null, mode = null, since = null, seed = null, parent = null } = {}) {
   const where = [];
   const params = [];
   if (q) { where.push("(id like ? or tasks like ? or clients like ?)"); params.push(`%${q}%`, `%${q}%`, `%${q}%`); }
@@ -209,16 +252,117 @@ export function queryRuns({ q = null, task = null, client = null, mode = null, s
   if (since) { where.push("created_at >= ?"); params.push(since); }
   if (seed !== null && seed !== undefined && seed !== "") { where.push("instance_seed = ?"); params.push(Number(seed)); }
   if (parent) { where.push("parent_run = ?"); params.push(String(parent)); }
-  const sql = `select * from runs ${where.length ? "where " + where.join(" and ") : ""} order by created_at desc limit ?`;
-  return d.prepare(sql).all(...params, Math.max(1, Math.min(1000, Number(limit) || 100))).map(headerOf);
+  return { clause: where.length ? "where " + where.join(" and ") : "", params };
 }
 
-// One (task, client, mode) cell across runs, oldest first — a trend line.
-export function trend({ task, client, mode = "harness" }) {
+// Run headers, newest first, filtered.
+export function queryRuns({ limit = 100, ...filters } = {}) {
+  const { clause, params } = runFilter(filters);
+  return openStore().prepare(`select * from runs ${clause} order by created_at desc limit ?`).all(...params, Math.max(1, Math.min(1000, Number(limit) || 100))).map(headerOf);
+}
+
+// How many runs the same filters match — a listing's total, which `queryRuns` (capped at 1000
+// headers) cannot give once more than that many match.
+export function countRuns(filters = {}) {
+  const { clause, params } = runFilter(filters);
+  return openStore().prepare(`select count(*) as n from runs ${clause}`).get(...params).n;
+}
+
+// What the index knows of every run's place in a fill chain — the `runs` argument of `foldFills`.
+export function runMeta() {
+  return new Map(openStore().prepare("select id, parent_run, parent_kind, created_at from runs").all().map((r) => [r.id, { ...r }]));
+}
+
+// Scored trial rows with every fill folded into the run it fills: { runId, createdAt, task, mode,
+// client, index, correct, seed, ctxSeed, canon, source, params } (`params` the run's model
+// parameters; `ctxSeed` the seed the trial's scenario was minted from, null where none was kept).
+// Every view that reads rows by run (the trend series, the regression flags, the lineage stats,
+// variance over time) takes its rows from here, so none of them can read a fill as a later run.
+// `since` and `upTo` are read against the measurement's date — its root run's — which is why they
+// apply after folding: a run before the cutoff must not come back as a run of only its fill's
+// rows. `baseOnly` leaves the treatment variants out.
+export function measurementRows({ client = null, clients = null, since = null, upTo = null, baseOnly = false } = {}) {
+  const names = client ? [client] : clients;
+  if (names && !names.length) return [];
+  const where = ["t.error is null"];
+  if (baseOnly) where.push("t.base_client is null");
+  if (names) where.push(`t.client in (${names.map(() => "?").join(",")})`);
+  const parsed = new Map(); // a run's parameters are one string shared by all its rows
+  const paramsOf = (text) => { if (!parsed.has(text)) { let v = {}; try { v = JSON.parse(text ?? "{}") ?? {}; } catch { /* keep {} */ } parsed.set(text, v); } return parsed.get(text); };
+  const rows = openStore().prepare(`select t.run_id as runId, r.created_at as createdAt, t.task, t.mode, t.client, t.trial_index as "index", t.correct, t.seed, t.ctx_seed as ctxSeed, t.canon, t.source, r.model_params as params
+    from trials t join runs r on r.id = t.run_id where ${where.join(" and ")} order by r.created_at asc, t.run_id asc, t.idx asc`).all(...(names ?? [])).map((r) => ({ ...r, correct: !!r.correct, params: paramsOf(r.params) }));
+  return oncePerTrial(foldFills(rows, runMeta())).filter((r) => (!since || String(r.createdAt) >= String(since)) && (!upTo || String(r.createdAt) <= String(upTo)));
+}
+
+// A measurement's rows, one per trial (`answering` in holes.js — the reading `mergedRows` gives a
+// run file and its fills, here over indexed rows whose `runId` is already the root's).
+const oncePerTrial = (rows) => answering(rows, (r) => `${r.runId}|${trialKey(r)}`);
+
+// The fills of a run, oldest first — the fills of its fills included, since a fill that lost trials
+// again is filled in turn. Headers, as `queryRuns` gives them.
+export function fillsOf(id) {
   const d = openStore();
-  return d.prepare(`select r.id as run_id, r.created_at, c.correct, c.runs, c.correct_pct, c.avg_latency_ms, c.total_tokens, c.tool_args_ok_pct, c.schema_valid_pct
-    from cells c join runs r on r.id = c.run_id
-    where c.task = ? and c.client = ? and c.mode = ? order by r.created_at asc`).all(task, client, mode);
+  const byParent = d.prepare("select * from runs where parent_run = ? and parent_kind = 'fill'");
+  const seen = new Set([String(id)]);
+  const out = [];
+  for (let frontier = [String(id)]; frontier.length;) {
+    const next = [];
+    for (const parent of frontier) {
+      for (const row of byParent.all(parent)) {
+        if (seen.has(row.id)) continue;
+        seen.add(row.id);
+        out.push(headerOf(row));
+        next.push(row.id);
+      }
+    }
+    frontier = next;
+  }
+  return out.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || a.id.localeCompare(b.id));
+}
+
+// A saved run read with its fills as one measurement (`withFills` in holes.js: each hole replaced
+// by the scored row a fill has for it), or null when there is no such run. The index names the
+// fills; when it cannot be read the run comes back alone, with `filledFrom` empty.
+export function runWithFills(id) {
+  const run = loadRun(id);
+  if (!run) return null;
+  let fills = [];
+  try { indexRuns(); fills = fillsOf(id).map((h) => loadRun(h.id)).filter(Boolean); } catch { /* no index: the run as it is */ }
+  return withFills(run, fills);
+}
+
+// The trials of some cells as the measurements they belong to: fills folded into the run they
+// fill, and each trial read once — a hole a fill closed is a scored trial, not an error row beside
+// one. Error rows come back too; the views below count them apart from the rate, as every other
+// pooled view does.
+function measuredTrials(where, params) {
+  const rows = openStore().prepare(`select t.run_id as runId, r.created_at as createdAt, t.task, t.mode, t.client, t.trial_index as "index", t.correct, t.error,
+      t.latency_ms as latencyMs, t.total_tokens as totalTokens, t.tool_use_ok as toolUseOk, t.schema_valid as schemaValid
+    from trials t join runs r on r.id = t.run_id where ${where.join(" and ")} order by r.created_at asc, t.run_id asc, t.idx asc`).all(...params).map((r) => ({ ...r }));
+  return oncePerTrial(foldFills(rows, runMeta()));
+}
+
+// One (task, client, mode) cell across runs, oldest first — a trend line. `runs` is the scored
+// trials and `errors` the trials still without a scored row; a run and its fills are one entry.
+export function trend({ task, client, mode = "harness" }) {
+  const byRun = new Map();
+  for (const r of measuredTrials(["t.task = ?", "t.client = ?", "t.mode = ?"], [task, client, mode])) (byRun.get(r.runId) ?? byRun.set(r.runId, []).get(r.runId)).push(r);
+  const pct = (n, of) => (of ? (100 * n) / of : null);
+  return [...byRun.entries()].map(([run_id, rows]) => {
+    const scored = rows.filter((r) => !r.error);
+    const correct = scored.filter((r) => r.correct).length;
+    const judged = scored.filter((r) => r.toolUseOk !== null);
+    // Over the rows that had a schema to be valid against — null for a free-form cell, as the cells
+    // table and the CSV have it (`schemaJudged` in the runner), never a 0 % no row could have beaten.
+    const withSchema = scored.filter((r) => r.schemaValid !== null && r.schemaValid !== undefined);
+    return {
+      run_id, created_at: rows[0].createdAt, correct, runs: scored.length, errors: rows.length - scored.length, correct_pct: pct(correct, scored.length),
+      avg_latency_ms: scored.length ? Math.round(scored.reduce((a, r) => a + (r.latencyMs ?? 0), 0) / scored.length) : null,
+      total_tokens: rows.reduce((a, r) => a + (r.totalTokens ?? 0), 0),
+      tool_args_ok_pct: pct(judged.filter((r) => r.toolUseOk === 1).length, judged.length),
+      schema_valid_pct: pct(withSchema.filter((r) => r.schemaValid === 1).length, withSchema.length),
+    };
+  }).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)) || a.run_id.localeCompare(b.run_id));
 }
 
 // The same cell pooled across every run, plus its per-run history.
@@ -226,7 +370,8 @@ export function cellHistory({ task, client, mode = "harness" }) {
   const runs = trend({ task, client, mode });
   const correct = runs.reduce((a, r) => a + r.correct, 0);
   const trials = runs.reduce((a, r) => a + r.runs, 0);
-  return { task, client, mode, runs: runs.length, correct, trials, correctPct: trials ? (correct / trials) * 100 : null, first: runs[0]?.created_at ?? null, last: runs.at(-1)?.created_at ?? null, history: runs };
+  const errors = runs.reduce((a, r) => a + r.errors, 0);
+  return { task, client, mode, runs: runs.length, correct, trials, errors, correctPct: trials ? (correct / trials) * 100 : null, first: runs[0]?.created_at ?? null, last: runs.at(-1)?.created_at ?? null, history: runs };
 }
 
 // Success by the depth of a single planted line (the needle family's single-needle rows), pooled
@@ -241,11 +386,23 @@ export function depthSweep({ client = null, mode = null } = {}) {
     from trials where ${where.join(" and ")} group by client, mode, depth order by client, mode, depth`).all(...params);
 }
 
-// Cells with the lowest pooled correctness — where to look first.
+// Cells with the lowest pooled correctness — where to look first. `minTrials` is of scored trials,
+// so a cell that only ever lost its trials to an outage is not listed as the model's worst.
 export function worstCells({ mode = "harness", minTrials = 4, limit = 10 } = {}) {
-  const d = openStore();
-  return d.prepare(`select task, client, mode, sum(correct) as correct, sum(runs) as trials, 100.0 * sum(correct) / sum(runs) as correct_pct, count(*) as run_count
-    from cells where mode = ? group by task, client, mode having trials >= ? order by correct_pct asc, trials desc limit ?`).all(mode, minTrials, limit);
+  const cells = new Map();
+  for (const r of measuredTrials(["t.mode = ?"], [mode])) {
+    const key = `${r.task}|${r.client}`;
+    if (!cells.has(key)) cells.set(key, { task: r.task, client: r.client, mode, correct: 0, trials: 0, errors: 0, runs: new Set() });
+    const c = cells.get(key);
+    c.runs.add(r.runId);
+    if (r.error) c.errors += 1;
+    else { c.trials += 1; if (r.correct) c.correct += 1; }
+  }
+  return [...cells.values()]
+    .filter((c) => c.trials >= Math.max(1, minTrials))
+    .map(({ runs, ...c }) => ({ ...c, correct_pct: (100 * c.correct) / c.trials, run_count: runs.size }))
+    .sort((a, b) => a.correct_pct - b.correct_pct || b.trials - a.trials || a.task.localeCompare(b.task) || a.client.localeCompare(b.client))
+    .slice(0, Math.max(1, Number(limit) || 10));
 }
 
 // Read-only escape hatch for anything the canned reports do not cover.
@@ -261,7 +418,9 @@ export const instanceKey = ({ task, mode, client, seed, modelParams }) => `${tas
 export function scoredInstances({ clients = null } = {}) {
   const q = (v) => String(v).replace(/'/g, "''");
   const where = clients?.length ? ` and t.client in (${clients.map((c) => `'${q(c)}'`).join(",")})` : "";
-  return new Set(rawQuery(`select t.task, t.mode, t.client, t.seed, r.model_params as modelParams from trials t join runs r on r.id = t.run_id where t.error is null and t.seed is not null${where}`).map(instanceKey));
+  // A row whose scenario was minted from another seed than the trial's (restock before it took the
+  // seed) ran some other inventory: it cannot close a hole on the instance that seed names today.
+  return new Set(rawQuery(`select t.task, t.mode, t.client, t.seed, r.model_params as modelParams from trials t join runs r on r.id = t.run_id where t.error is null and t.seed is not null and (t.ctx_seed is null or t.ctx_seed = t.seed)${where}`).map(instanceKey));
 }
 
 // ---- retention -------------------------------------------------------------------------------
@@ -269,6 +428,11 @@ export function scoredInstances({ clients = null } = {}) {
 // Compaction keeps every run file and every scalar (so the index and the tables stay complete) but
 // strips the bulky text from old trials: prompts, the final message, tool-result contents. A dry run
 // reports what it would do; `apply` rewrites the files and re-indexes them.
+// Why a failed row failed is one of those scalars, and for a row saved before failures were
+// stamped it is read from the very text that goes (an answer that is gone reads as one that never
+// came: delivery/empty). So each failed row without a stamp is given one first — the reading the
+// index holds — and keeps it: the kinds are the same before and after, in the index and in
+// every view that reads the file.
 const BULKY = ["system", "prompt", "answerText", "transcript"];
 
 export function compactRuns({ olderThanDays, apply = false, now = Date.now() } = {}) {
@@ -284,8 +448,10 @@ export function compactRuns({ olderThanDays, apply = false, now = Date.now() } =
     if (!(run.createdAt && run.createdAt < cutoff)) continue;
     const file = join(dir, f);
     const before = statSync(file).size;
+    const failureOfRow = failureReader(run.rows);
     const stripped = { ...run, compacted: new Date(now).toISOString(), rows: run.rows.map((r) => {
       const row = { ...r };
+      if (!r.correct) { const why = failureOfRow(r); if (why) row.failure = { kind: why.kind, detail: why.detail ?? null }; }
       for (const k of BULKY) if (k in row) row[k] = null;
       row.toolResults = (r.toolResults ?? []).map((t) => ({ ...t, content: null }));
       if (Array.isArray(r.turns)) row.turns = r.turns.map((t) => ({ ...t, text: null }));
@@ -296,11 +462,99 @@ export function compactRuns({ olderThanDays, apply = false, now = Date.now() } =
     const after = Buffer.byteLength(body);
     report.push({ id, createdAt: run.createdAt, bytesBefore: before, bytesAfter: after, applied: apply });
     if (apply) {
-      writeFileSync(file, body);
+      writeFileAtomic(file, body);
       try { indexRun(stripped, { mtime: statSync(file).mtimeMs / 1000 }); } catch { /* the next index pass catches up */ }
     }
   }
   return { cutoff, apply, files: report, savedBytes: report.reduce((a, r) => a + (r.bytesBefore - r.bytesAfter), 0) };
+}
+
+// A run file still marked "running" that nothing is running: the server that owned it stopped
+// between two trials (Ctrl-C, a crash, a reboot) and its `finally` never wrote the last status.
+// Left alone the run stays "running" for good — its scored rows are never indexed, and rescore,
+// compact and `cli holes` all pass it by. Settling gives it what happened to it, in the words the
+// web server uses when it meets such a file itself (`settled` in web/server.js — the two must
+// agree, a run is settled by whichever reads it first): status "interrupted", a finish time from
+// the file's last save, a summary of the rows it holds, and a warning that names the fill.
+// Three guards keep a live run from being settled under its owner: `isLive(id)` (a server names
+// the runs it holds); the process the run names as its holder (`owner`) still being there —
+// gone, the run is settled however recently it was written (`holderGone`); and, for a file that
+// names no owner (written before runs did), `olderThanMs` — a live run is saved after every trial,
+// so only a file untouched for longer than a trial can take is stale (pass twice the request
+// timeout). → [{ id, completed, total }]
+export const STALE_AFTER_MS = 10 * 60_000;
+export const INTERRUPTED_NOTE = "the server stopped while this run was in flight";
+// Signal 0 asks whether a process exists; EPERM says it does, as someone else's.
+const processAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (err) { return err?.code === "EPERM"; } };
+
+// The process that holds a run while its file says "running": its pid and when it started. The pid
+// alone names whatever process has that number now — after a reboot, or once the numbers have come
+// round, some daemon's — and a run "held" by it would say running for good: never indexed, and
+// refused a delete as another server's.
+const PROCESS_STARTED_AT = new Date(Date.now() - Math.round(process.uptime() * 1000)).toISOString();
+export const ownerRecord = () => ({ pid: process.pid, startedAt: PROCESS_STARTED_AT });
+// When the process that has `pid` now started (ms), or null where that cannot be asked (no `ps`).
+// `etime` is the one column every ps prints alike: [[days-]hours:]minutes:seconds since it started.
+function processStartedAt(pid, now = Date.now()) {
+  try {
+    const out = spawnSync("ps", ["-o", "etime=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 });
+    const m = out.status === 0 ? /^\s*(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)\s*$/.exec(out.stdout ?? "") : null;
+    return m ? now - (((Number(m[1] ?? 0) * 24 + Number(m[2] ?? 0)) * 60 + Number(m[3])) * 60 + Number(m[4])) * 1000 : null;
+  } catch { return null; }
+}
+// Two readings of one process's start agree to the second; a minute also forgives a clock set right.
+const SAME_START_MS = 60_000;
+
+// Is whoever held this "running" file gone? The one rule, for `settleStaleRuns` here and for the
+// web server's `settled` (the two must agree: a run is settled by whichever meets it first).
+//   - no owner named: gone once nothing has written the file for `olderThanMs`;
+//   - this process's own pid, on a run it does not hold (the caller looked): an earlier life's;
+//   - nothing answers at the pid: gone;
+//   - something does. It is the holder only if it is the same process still. It is not when the
+//     holder started — or, for a record that does not say when, last wrote the file — before this
+//     machine booted (`bootedAt`); nor when the process at that pid now started (`startOf`) at
+//     another time than the holder did — or, for a record that does not say when, after the run
+//     was created: its holder was there to create it. Where none of it can be told (no `ps`), the
+//     run is left to its holder.
+export function holderGone(run, { mtimeMs, now = Date.now(), olderThanMs = STALE_AFTER_MS, alive = processAlive, bootedAt = now - uptime() * 1000, startOf = processStartedAt } = {}) {
+  const pid = run?.owner?.pid;
+  if (!Number.isInteger(pid)) return now - mtimeMs >= olderThanMs;
+  if (pid === process.pid || !alive(pid)) return true;
+  const born = Date.parse(run.owner.startedAt ?? "");
+  const said = Number.isFinite(born);
+  if ((said ? born : mtimeMs) < bootedAt - SAME_START_MS) return true;
+  const started = startOf(pid, now);
+  if (started === null || started === undefined) return false;
+  return said ? Math.abs(started - born) > SAME_START_MS : started > Date.parse(run.createdAt ?? "") + SAME_START_MS; // NaN (no date kept) compares false
+}
+
+export function settleStaleRuns({ olderThanMs = STALE_AFTER_MS, now = Date.now(), isLive = () => false, alive = processAlive, bootedAt = undefined, startOf = undefined } = {}) {
+  const dir = runsDir();
+  let ids;
+  try { indexRuns(); ids = openStore().prepare("select id from runs where status = 'running'").all().map((r) => r.id); }
+  catch { ids = readdirSync(dir).filter((x) => x.endsWith(".json")).map((f) => f.replace(/\.json$/, "")); }
+  const settled = [];
+  for (const id of ids) {
+    if (isLive(id)) continue;
+    let mtimeMs;
+    try { mtimeMs = statSync(join(dir, `${id}.json`)).mtimeMs; } catch { continue; }
+    const run = loadRun(id);
+    if (!run || run.status !== "running") continue;
+    if (!holderGone(run, { mtimeMs, now, olderThanMs, alive, bootedAt, startOf })) continue;
+    const rows = run.rows ?? [];
+    const scored = rows.filter((r) => !r.error).length;
+    const total = run.progress?.total ?? run.planned?.length ?? null;
+    saveRun({
+      ...run,
+      status: "interrupted",
+      finishedAt: new Date(mtimeMs).toISOString(),
+      progress: { ...(run.progress ?? {}), completed: rows.length, total: total ?? rows.length },
+      warnings: [...(run.warnings ?? []), `${INTERRUPTED_NOTE} — ${scored}${total ? ` of ${total}` : ""} trial${(total ?? scored) === 1 ? " was" : "s were"} scored; run the rest with: node src/cli.js replay ${id} --holes`],
+      summary: summarize(withSeeded(rows), tagsOf(rows)),
+    });
+    settled.push({ id, completed: rows.length, total });
+  }
+  return settled;
 }
 
 // Keep the index current as runs are saved. The header goes in on every save; trials and cells

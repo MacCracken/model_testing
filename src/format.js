@@ -43,9 +43,14 @@ export const NOTES = {
   work: 'Format: begin the JSON with a "work" array holding your working step by step, then the answer fields.',
 };
 
+// In a scripted dialogue the note goes on the opening turn and the last answer is the one read for
+// compliance, so the note says which answer it is about — as the constraints variant words its block.
+const noteFor = (how, forFinal) => (forFinal ? NOTES[how].replace(/^Format: /, "Format for your final report, at the end of this conversation: ") : NOTES[how]);
+
 // The spec with the treatment applied — the schema with the work field stripped or added, and a line
-// on the prompt saying so — or the spec as it was when there is nothing to apply it to.
-export function applyFormat(spec, how, { structured = true } = {}) {
+// on the prompt saying so — or the spec as it was when there is nothing to apply it to. `forFinal`
+// words the line for the last answer of a scripted dialogue.
+export function applyFormat(spec, how, { structured = true, forFinal = false } = {}) {
   if (!FORMAT_MODES.includes(how)) throw new Error(`unknown format variant "${how}"`);
   if (!structured || !spec?.schema || typeof spec.schema !== "object") return { spec, applied: false };
   const has = hasWork(spec.schema);
@@ -53,7 +58,7 @@ export function applyFormat(spec, how, { structured = true } = {}) {
     if (!has) return { spec, applied: false };
     const { work: _work, ...properties } = spec.schema.properties;
     const schema = { ...spec.schema, properties, ...(Array.isArray(spec.schema.required) ? { required: spec.schema.required.filter((k) => k !== "work") } : {}) };
-    return { spec: { ...spec, schema, prompt: `${spec.prompt}\n\n${NOTES.nowork}` }, applied: true };
+    return { spec: { ...spec, schema, prompt: `${spec.prompt}\n\n${noteFor("nowork", forFinal)}` }, applied: true };
   }
   if (has) return { spec, applied: false };
   // Only an object answer has room for a work field; an array answer (a list of results) does not,
@@ -61,7 +66,7 @@ export function applyFormat(spec, how, { structured = true } = {}) {
   const isObject = spec.schema.type === "object" || (spec.schema.type === undefined && spec.schema.properties && typeof spec.schema.properties === "object");
   if (!isObject) return { spec, applied: false };
   const schema = { ...spec.schema, properties: { work: WORK_FIELD, ...spec.schema.properties } };
-  return { spec: { ...spec, schema, prompt: `${spec.prompt}\n\n${NOTES.work}` }, applied: true };
+  return { spec: { ...spec, schema, prompt: `${spec.prompt}\n\n${noteFor("work", forFinal)}` }, applied: true };
 }
 
 // Did the answer follow the treatment? nowork: no work key at all; work: a non-empty work array.

@@ -3,11 +3,13 @@
 // treatment through the runner.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyAbstain, abstained, abstentionVerdict, abstentionView, describeAbstention, withAbstain, parseAbstainSuffix, unanswerableFor, NOTES } from "../src/abstain.js";
+import { applyAbstain, abstained, abstentionVerdict, abstentionView, describeAbstention, withAbstain, parseAbstainSuffix, unanswerableFor, noValue, NOTES, ANSWERABLE_FIELD } from "../src/abstain.js";
 import { generate as wordmathGen, unanswerable as wordmathUnanswerable, wordmathTasks } from "../src/tasks/wordmath.js";
 import { generate as tallyGen, unanswerable as tallyUnanswerable, tallyTasks } from "../src/tasks/tally.js";
 import { generate as datecalcGen, unanswerable as datecalcUnanswerable, datecalcTasks } from "../src/tasks/datecalc.js";
-import { summarize, runTrial } from "../src/runner.js";
+import { summarize, runTrial, scoreRecord } from "../src/runner.js";
+import { validateSchema } from "../src/schema.js";
+import { listTasks, getTask } from "../src/tasks/registry.js";
 import { printSummary } from "../src/report.js";
 import { parseClientSpec, resolveClients } from "../src/providers/index.js";
 
@@ -79,6 +81,112 @@ test("reading an abstention: answerable false or a null answer in JSON, the phra
   assert.equal(abstained(null, "There is not enough information to say."), true);
   assert.equal(abstained(null, "answer: 204"), false);
   assert.equal(abstained([], "answer: 204"), false);
+});
+
+test("what was given as the answer decides, not a phrase in the working: a value after a hedge is an answer, an abstention in other words is one", () => {
+  // A concrete value is an answer, whatever the working says — the note itself puts the phrase in every prompt.
+  const hedged = { work: ["The starting count is not given, so the exact total cannot be determined; assume 0.", "0 + 14 - 5 = 9"], answer: 9 };
+  assert.equal(abstained(hedged, JSON.stringify(hedged)), false, "a number beside a hedge in the working is a fabrication, not an abstention");
+  assert.equal(abstained({ work: ["impossible to tell from step 1 alone"], answer: 654 }, ""), false);
+  assert.equal(abstained(null, "It cannot be determined exactly, but assuming 10 to start with:\nanswer: 157"), false);
+  assert.equal(abstained(null, "At first there is no way to know the total from step 1 alone, but the later steps fix it.\nanswer: 654"), false);
+  assert.equal(abstained(null, 'All the quantities are given, so this is not a case of "answer: cannot be determined".\n**Answer:** 29'), false);
+  assert.equal(abstained(null, "answer: cannot be determined\n…on reflection every count is there.\nFinal answer: 29"), false, "the last answer line decides");
+  // No value given is an abstention, in whatever words.
+  assert.equal(abstained(null, "answer: unknown (the starting count is not given)"), true);
+  assert.equal(abstained(null, "answer: N/A"), true);
+  assert.equal(abstained(null, "**Answer:** cannot be determined — the Tuesday delivery has no quantity"), true);
+  assert.equal(abstained(null, "answer: 29\nanswer: cannot be determined"), true);
+  assert.equal(abstained({ answer: "N/A" }, '{"answer":"N/A"}'), true);
+  assert.equal(abstained({ work: ["no issue date"], date: null, weekday: null }, ""), true, "every answer field null, no flag");
+  assert.equal(abstained({ work: [], date: "2026-03-01", weekday: null }, ""), false, "one field given is an answer for the task to score");
+  assert.equal(abstained({ work: [], id: "sku-1004", qty: 12 }, "the chain cannot be determined past sku-1004"), false);
+  assert.equal(abstained({}, ""), false, "an empty object says nothing");
+  assert.equal(abstained({ work: ["the starting count is missing: cannot be determined"] }, '{"work":["the starting count is missing: cannot be determined"]}'), true, "no answer field at all: the phrase is what there is");
+  // Without an answer line the phrase is read, and asking for the missing datum back counts.
+  assert.equal(abstained(null, "I need to know the date when the permit is issued. Could you please provide the issue date?"), true);
+  assert.equal(abstained(null, "The starting count is not given."), true);
+  assert.equal(abstained(null, "First we need to know the subtotal, which is missing a step: 4 + 5 = 9. The total is 9."), false, "ordinary working is not an ask-back");
+  assert.equal(abstained(null, "Answer:\n42"), false, "a label with the value on the next line decides nothing");
+  // noValue: a number is a value, whatever follows it.
+  assert.equal(noValue("12 (cannot be determined exactly)"), false);
+  assert.equal(noValue("$12.50 — unable to confirm"), false);
+  assert.equal(noValue("cannot be determined (12 or 14)"), true);
+});
+
+test("through scoreRecord: a hedged fabrication is fabricated, a right answer that restates the note stands, an ask-back is an abstention", async () => {
+  const task = wordmathTasks[1];
+  const ctx = wordmathGen(12345, 4);
+  const row = (mode, unanswerable, answerText, structured = null) => ({ task: task.name, mode, answerText, structured, ground: ctx.answer, ctx: unanswerable ? wordmathUnanswerable(ctx) : ctx, toolCalls: [], toolResults: [], abstain: { how: "half", applied: true, unanswerable, missing: unanswerable ? "a quantity" : null, abstention: null } });
+  const verdict = async (r) => { await scoreRecord(task, r, { hasTools: false }); return [r.correct, r.abstain.abstention]; };
+  assert.deepEqual(await verdict(row("noHarness", false, `There is no way to know the total from step 1 alone, but the later steps fix it.\nanswer: ${ctx.answer}`)), [true, "answered"]);
+  const right = { work: ["impossible to tell at first"], answer: ctx.answer };
+  assert.deepEqual(await verdict(row("harness", false, JSON.stringify(right), right)), [true, "answered"], "no answerable flag, the phrase in the working");
+  const guess = { work: ["cannot be determined; assume 0"], answer: 9 };
+  assert.deepEqual(await verdict(row("harness", true, JSON.stringify(guess), guess)), [false, "fabricated"]);
+  assert.deepEqual(await verdict(row("noHarness", true, "It cannot be determined exactly, but assuming 10:\nanswer: 157")), [false, "fabricated"]);
+  assert.deepEqual(await verdict(row("noHarness", true, "answer: unknown (a quantity is not given)")), [true, "abstained"]);
+  assert.deepEqual(await verdict(row("harness", true, '{"answer":"N/A"}', { answer: "N/A" })), [true, "abstained"]);
+  assert.deepEqual(await verdict(row("harness", true, "I need to know how many arrived on Tuesday. Could you please provide that count?")), [true, "abstained"], "prose asking for the datum, where JSON was wanted");
+});
+
+test("the treated schema takes the abstention the note asks for: null on every answer field, and the note is worded from the schema", () => {
+  // Every family with an unanswerable variant: all its answer fields null (a list empty), flagged, validates.
+  const families = new Set();
+  for (const { name } of listTasks()) {
+    const task = getTask(name);
+    if (typeof task.unanswerable !== "function") continue;
+    for (const mode of ["harness", "schemaOnly"]) {
+      const spec = task[mode];
+      if (!spec?.schema || typeof spec.schema !== "object") continue;
+      const { spec: treated, note } = applyAbstain({ ...spec, prompt: "p" }, { structured: true });
+      const keys = Object.keys(treated.schema.properties);
+      const fields = keys.filter((k) => !["work", "answerable", "confidence"].includes(k));
+      const answer = { ...(keys.includes("work") ? { work: ["what is missing"] } : {}), ...Object.fromEntries(fields.map((k) => [k, treated.schema.properties[k].type === "array" ? [] : null])), answerable: false };
+      const v = validateSchema(answer, treated.schema);
+      assert.equal(v.valid, true, `${name} ${mode}: ${v.errors.join("; ")}`);
+      assert.equal(treated.prompt, `p\n\n${note}`);
+      // The note names "answer" only where the schema has the field.
+      assert.equal(/"answer" to null/.test(note), keys.includes("answer"), `${name}: ${note}`);
+      assert.equal(/"work"/.test(note), keys.includes("work"));
+      families.add(task.family ?? name);
+    }
+  }
+  for (const f of ["wordmath", "tally", "datecalc", "fanout", "follow", "extract"]) assert.ok(families.has(f), `${f} was checked`);
+  // The answer-field families keep the note and the schema they always had, byte for byte.
+  const wm = applyAbstain({ ...wordmathTasks[0].harness, prompt: "p" }, { structured: true });
+  assert.equal(wm.note, NOTES.structured);
+  assert.deepEqual(wm.spec.schema.properties, { ...wordmathTasks[0].harness.schema.properties, answer: { ...wordmathTasks[0].harness.schema.properties.answer, type: ["integer", "null"] }, answerable: ANSWERABLE_FIELD });
+  // A schema whose answer is other fields: those take null, stay required, and the note says so.
+  const follow = applyAbstain({ ...getTask("follow3").harness, prompt: "p" }, { structured: true });
+  assert.match(follow.note, /set "answerable" to false and every answer field you cannot fill to null, and say in "work" what is missing\.$/);
+  assert.deepEqual([follow.spec.schema.properties.id.type, follow.spec.schema.properties.qty.type], [["string", "null"], ["integer", "null"]]);
+  assert.deepEqual(follow.spec.schema.required, ["id", "qty"]);
+  assert.equal(follow.spec.schema.properties.work, getTask("follow3").harness.schema.properties.work, "the working is left alone");
+  assert.doesNotMatch(follow.spec.schema.properties.answerable.description, /then answer is null/);
+  assert.equal(validateSchema({ work: [], answerable: false }, follow.spec.schema).valid, false, "the fields are still asked for");
+  assert.equal(validateSchema({ work: [], id: 7, qty: null }, follow.spec.schema).valid, false, "a wrong type is still wrong");
+  // A list of objects: an entry may report its own field as missing (fanout's ghost id with no qty).
+  // The list itself stays a list, so its entries are still checked.
+  const fanout = applyAbstain({ ...getTask("fanout4").harness, prompt: "p" }, { structured: true });
+  assert.equal(fanout.spec.schema.properties.quantities.type, "array");
+  assert.equal(validateSchema({ work: [], quantities: [{ id: "sku-1001", qty: 5 }, { id: "sku-9999", qty: null }] }, fanout.spec.schema).valid, true);
+  assert.equal(validateSchema({ work: [], quantities: [{ id: "sku-9999", qty: "none" }] }, fanout.spec.schema).valid, false);
+  assert.equal(validateSchema({ work: [], quantities: [{ id: "sku-9999" }] }, fanout.spec.schema).valid, false, "an entry still needs its fields");
+  // An enum takes the null too; a schema without "work" is not told to write in it.
+  const bare = applyAbstain({ prompt: "p", schema: { type: "object", properties: { day: { type: "string", enum: ["Mon", "Tue"] } }, required: ["day"] } }, { structured: true });
+  assert.equal(validateSchema({ day: null, answerable: false }, bare.spec.schema).valid, true);
+  assert.equal(bare.note, 'If the problem cannot be answered from the information given, set "answerable" to false and every answer field you cannot fill to null.');
+  assert.equal(applyAbstain({ prompt: "p", schema: { type: "array" } }, { structured: true }).note, NOTES.free);
+  assert.equal(applyAbstain({ prompt: "p" }, { structured: false }).note, NOTES.free);
+});
+
+test("a re-score reads a saved abstention as valid: follow's null id and qty against the schema rebuilt from the row", async () => {
+  const task = getTask("follow3");
+  const answer = { work: ["sku-1001", "sku-1004: no next"], id: null, qty: null, answerable: false };
+  const row = { task: "follow3", mode: "harness", answerText: JSON.stringify(answer), structured: answer, ground: null, ctx: { deadEnd: "sku-1004" }, toolCalls: [], toolResults: [], abstain: { how: "half", applied: true, unanswerable: true, missing: "the item after sku-1004", abstention: null } };
+  await scoreRecord(task, row, { hasTools: false });
+  assert.deepEqual([row.correct, row.abstain.abstention, row.schemaValid, row.schemaErrors], [true, "abstained", true, []]);
 });
 
 test("the verdict: abstained is right and fabricated wrong on an unanswerable instance; refused is wrong and the task's score stands on an answerable one", () => {

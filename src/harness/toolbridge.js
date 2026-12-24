@@ -72,9 +72,12 @@ export function bridgedToolName(name) {
   return null;
 }
 
-// What the arm is told about the tools it was given, on top of the task's goal.
+// What the arm is told about the tools it was given, on top of the task's goal. An on-demand skill
+// is one of them: the synthetic client is told to read it in its system prompt, which an arm never
+// sees, so the same one line rides here.
 export function sharedToolsNote(tools) {
   const names = (tools ?? []).map((t) => t.name);
   if (!names.length) return "";
-  return `Tools are provided for this job (MCP server "${SERVER_NAME}": ${names.join(", ")}). Use them — do not reach the webserver any other way.`;
+  const skill = names.includes("load_skill") ? " The load_skill tool holds a playbook for this job. Read it before you act." : "";
+  return `Tools are provided for this job (MCP server "${SERVER_NAME}": ${names.join(", ")}). Use them — do not reach the webserver any other way.${skill}`;
 }

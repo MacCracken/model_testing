@@ -53,6 +53,25 @@ test("typos: deterministic, at least one change, ~a quarter of the eligible word
   assert.match(describePerturbation("typos"), /typing errors/);
 });
 
+test("typos never misspells a scenario id: its hex letters are part of the id, and the same seed gives the same typos whatever the id", () => {
+  // The server mints scn-<8 hex>: the hex may open with a run of letters, or be letters throughout.
+  const ask = (id) => `Scenario ${id}. Report the current qty of each of these 4 items: sku-1001, sku-1003, sku-1004, sku-1002.`;
+  for (const id of ["scn-fbead912", "scn-bacf995a", "scn-abcdef12", "scn-1fbead92", "scn-fbeadcab"]) {
+    for (let seed = 1; seed <= 2000; seed++) {
+      const out = typos(ask(id), seed);
+      assert.ok(out.includes(` ${id}. `), `seed ${seed}: ${out}`);
+      assert.notEqual(out, ask(id), "the prose still gets its typos");
+      // A scenario is minted per trial: the id must not decide which words are hit.
+      assert.equal(out, typos(ask("scn-00000000"), seed).replace("scn-00000000", id), `seed ${seed}: the id changed the typos`);
+    }
+  }
+  // Renderings that held no such run are what they were, byte for byte.
+  assert.equal(typos(ask("scn-12ab34cd"), 11), "Scenario scn-12ab34cd. Report the current qty of ezch of these 4 items: sku-1001, sku-1003, sku-1004, sku-1002.");
+  const head = "Oakline Office Supply                   INVOICE\nLeeds, UK\n\nInvoice No.: INV-2026-71664           Invoice date: 2026-04-16\nPO number: PO-52905                   Due date: 2026-04-30\nBill to: Larkspur Bakery              Account no.: C-8143";
+  assert.equal(typos(head, 3), "Oakline Offiice Suppply                   INVOICE\nLeeds, UK\n\nInvoice No.: INV-2026-71664           Invoice dtae: 2026-04-16\nPO number: PO-52905                   Due date: 2026-04-30\nBill to: Larkslur Bakery              Acciunt no.: C-8143");
+  assert.equal(typos("A two-faced value-added estimate, re-checked and well-known.", 5), "A two-fced value-added estimate, re-chhecked and well-known.", "a hyphenated word is still a word");
+});
+
 test("the generated families: the prose gets typos, the numbers, dates, entities and the truth do not", () => {
   for (let seed = 1; seed <= 20; seed++) {
     const w = wordmathGen(seed, 4), wt = wordmathPerturb(w, "typos", seed);

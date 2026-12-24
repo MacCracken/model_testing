@@ -43,6 +43,9 @@ test("parallel runs up to N trials at once and still delivers every row and even
   assert.ok(rows.every((r) => r.correct));
   assert.equal(events[0].type, "start");
   assert.equal(events[0].parallel, 3);
+  // The plan is announced in the order trials start (breadth first), whatever order they finish in.
+  assert.deepEqual(events[0].planned, [1, 2, 3, 4, 5, 6].flatMap((i) => [`probe|noHarness|m|${i}`, `probe|harness|m|${i}`]));
+  assert.deepEqual(events.filter((e) => e.type === "trial-start").map((e) => `${e.task}|${e.mode}|${e.client}|${e.index}`), events[0].planned);
   assert.equal(events.filter((e) => e.type === "trial-start").length, 12);
   const completed = events.filter((e) => e.type === "trial").map((e) => e.completed);
   assert.deepEqual(completed, [...Array(12).keys()].map((i) => i + 1), "completed counts are monotonic");

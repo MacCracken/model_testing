@@ -7,7 +7,7 @@
 
 import { labelModel } from "../providers/index.js";
 import { typos } from "../perturb.js";
-import { dice, numberIn } from "./gen.js";
+import { dice, numberIn, answerOf } from "./gen.js";
 import { calcTool } from "../calc.js";
 
 const SCENES = [
@@ -134,8 +134,6 @@ const schema = {
   },
   required: ["answer"],
 };
-
-const answerOf = (out) => Number(out && typeof out === "object" ? (out.answer ?? out.result ?? out.value) : out);
 
 function makeWordmath(steps) {
   const problem = (ctx) => `${ctx.story} ${ctx.question}`;

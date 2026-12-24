@@ -2,7 +2,7 @@
 // the calibration view, the paired delta, and the suffix through the client spec.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyConfidence, readConfidence, toProbability, calibration, calibrationView, describeCalibration, withConfidence, parseConfidenceSuffix, NOTES } from "../src/confidence.js";
+import { applyConfidence, readConfidence, stripConfidence, toProbability, calibration, calibrationView, describeCalibration, withConfidence, parseConfidenceSuffix, NOTES } from "../src/confidence.js";
 import { summarize, runTrial } from "../src/runner.js";
 import { printSummary } from "../src/report.js";
 import { parseClientSpec, resolveClients } from "../src/providers/index.js";
@@ -40,6 +40,67 @@ test("reading the number: a probability, a percentage, a 0–100 scale, the last
   assert.equal(readConfidence([{ confidence: 0.5 }], "confidence: 0.4"), 0.4, "an array answer has no field; the text is read");
   assert.equal(toProbability("0.25"), 0.25);
   assert.equal(toProbability(null), null);
+});
+
+test("reading the number as models write it: a decorated label, the note's own brackets, a fraction, a decimal comma — and never a number nobody stated", () => {
+  // Renderings that used to drop the row from the calibration.
+  assert.equal(readConfidence(null, "answer: 12\n**Confidence**: 0.85"), 0.85, "the label in bold, the colon outside");
+  assert.equal(readConfidence(null, "confidence: <0.85>"), 0.85, "the note's angle brackets echoed");
+  assert.equal(readConfidence(null, "confidence: ~0.9"), 0.9);
+  assert.equal(readConfidence(null, "Confidence level: 0.9"), 0.9);
+  assert.equal(readConfidence(null, "Confidence score = 90%"), 0.9);
+  assert.equal(readConfidence(null, "confidence：0.9"), 0.9, "a full-width colon");
+  assert.equal(readConfidence(null, '{"answer": 4, "confidence": 0.8'), 0.8, "JSON that was cut off and did not parse");
+  // Renderings that used to become a wrong number — worse than none: 0.09 on a right answer is 0.83 of Brier.
+  assert.equal(readConfidence(null, "confidence: 9/10"), 0.9);
+  assert.equal(readConfidence(null, "confidence: 0,9"), 0.9);
+  assert.equal(readConfidence(null, "confidence: 1.0e-1"), 0.1);
+  assert.equal(readConfidence({ confidence: "9/10" }, ""), 0.9);
+  assert.equal(readConfidence({ confidence: "0,85" }, ""), 0.85);
+  assert.equal(readConfidence({ confidence: "" }, ""), null, "an empty string is not 0");
+  assert.equal(readConfidence({ confidence: "  " }, ""), null);
+  assert.equal(readConfidence({ confidence: [] }, ""), null);
+  assert.equal(readConfidence({ confidence: [0.9] }, ""), null, "a list is not a number");
+  assert.equal(readConfidence({ confidence: true }, ""), null);
+  assert.equal(toProbability("9/0"), null);
+  assert.equal(toProbability("12/10"), null, "a fraction above 1 is nothing");
+  // What was read before is read the same.
+  assert.equal(readConfidence({ confidence: 9 }, ""), 0.09, "a bare 2–100 is a percentage, as documented");
+  assert.equal(readConfidence(null, "confidence: 0.9, answer: 4"), 0.9, "a comma after the number is punctuation");
+  assert.equal(readConfidence(null, "Confidence is high."), null);
+});
+
+test("the confidence line is the bench's request, not the answer: stripConfidence drops it when it ends the reply, and only then", () => {
+  assert.equal(stripConfidence("The total is 42.\nconfidence: 0.9"), "The total is 42.");
+  assert.equal(stripConfidence("answer: 42\n\n**Confidence:** 0.9\n"), "answer: 42");
+  assert.equal(stripConfidence("THE ANSWER IS FORTY.\r\n- Confidence level: 85%."), "THE ANSWER IS FORTY.");
+  // Every rendering the reader takes as the number is dropped as the line.
+  for (const line of ["**Confidence**: 0.85", "confidence: <0.85>", "confidence: ~0.9", "confidence：0.9", "confidence: 9/10", "confidence: 0,9", "Confidence = 85 %"]) {
+    assert.equal(stripConfidence(`answer: 7\n${line}`), "answer: 7", line);
+    assert.notEqual(readConfidence(null, line), null, line);
+  }
+  // Text that is the answer's own stays.
+  for (const text of ["Confidence is high; answer: 42", "confidence: 0.9\nanswer: 42", "answer: 42, confidence: 0.9", "answer: 42\nconfidence: 0.9 because 6 * 7 = 42", "answer: 42"]) assert.equal(stripConfidence(text), text, text);
+  assert.equal(stripConfidence("confidence: 0.9"), "");
+  assert.equal(stripConfidence(null), null);
+});
+
+test("in a scripted dialogue the request is worded for the final report, and the number is read from the last answer", async () => {
+  assert.equal(applyConfidence({ prompt: "p" }, { structured: false, forFinal: true }).spec.prompt, 'p\n\nEnd your final report, at the end of this conversation, with a line of the form "confidence: <number from 0 to 1>" — your probability that the report is correct (0.5 is a coin flip; 1 means certain).');
+  const obj = { prompt: "p", schema: { type: "object", properties: { answer: { type: "integer" } } } };
+  assert.match(applyConfidence(obj, { structured: true, forFinal: true }).spec.prompt, /^p\n\nIn your final report, at the end of this conversation, state your confidence that it is correct as a probability from 0 to 1 in a "confidence" field after the answer/);
+  assert.deepEqual(applyConfidence(obj, { structured: true, forFinal: true }).spec.schema, applyConfidence(obj, { structured: true }).spec.schema);
+  assert.equal(applyConfidence({ prompt: "p" }, { structured: false, forFinal: false }).spec.prompt, `p\n\n${NOTES.free}`, "a single-turn prompt is what it always was");
+  const seen = [];
+  const talker = { name: "fake:m", model: "m", async runWithTools() { throw new Error("no"); },
+    async chat(messages, tools, opts) { seen.push(messages.map((m) => m.content)); return { text: opts.turn === 2 ? "changed: sku-1001\nconfidence: 0.8" : "Noted.", usage: null }; } };
+  const task = { name: "probe", noHarness: { prompt: "restock what is low", turns: () => ["confirm and report"] }, eval: { ground: () => 1, scoreHarness: () => ({ correct: true, reason: "" }), scoreNoHarness: (t) => ({ correct: /changed: sku-1001/.test(t), reason: "" }) } };
+  const r = await runTrial({ task, mode: "noHarness", client: withConfidence(talker), index: 1 });
+  assert.equal(r.error, null, r.error);
+  assert.match(seen[0][0], /^restock what is low\n\nEnd your final report, at the end of this conversation, with a line of the form "confidence:/);
+  assert.match(seen[1][0], /End your final report/, "the request is still in the conversation on the last turn");
+  assert.deepEqual(r.confidence, { how: "asked", applied: true, value: 0.8 });
+  assert.equal(r.correct, true);
 });
 
 const row = (p, correct, over = {}) => ({ task: "t", mode: "harness", client: "c", model: "m", index: 1, correct, latencyMs: 1, confidence: p === null ? { how: "asked", applied: true, value: null } : { how: "asked", applied: true, value: p }, ...over });

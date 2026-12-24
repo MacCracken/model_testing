@@ -105,7 +105,8 @@ test("the row records the needle context without the log; scoring, the tool-mode
       assert.equal(f.correct, true, `${live.kind}: ${f.reason}`);
       assert.equal(live.kind, ["single", "multi", "agg"][index - 1], "the kind rotates with the index");
       assert.ok(live.text.length > 15_000 && sent.includes(live.text), "the model received the whole log");
-      assert.equal(posted.at(-1).body, live.text, "the same log went to the webserver");
+      assert.equal(posted.length, index - 1, "a trial that reads the log inline posts nothing");
+      assert.equal(f.ctx.log, null);
       assert.equal(f.ctx.text, undefined, "the record has no log text");
       assert.ok(!JSON.stringify(f.ctx).includes(live.text.slice(0, 120)), "nor a copy of it under another key");
       assert.deepEqual(Object.keys(f.ctx).sort(), ["answer", "approxTokens", "depth", "hops", "key", "kind", "lines", "log", "question", "seed", "tokens"]);
@@ -120,6 +121,7 @@ test("the row records the needle context without the log; scoring, the tool-mode
       assert.equal(h.correct, true, `${live.kind}: ${h.reason}`);
       assert.equal(h.toolUseOk, true, h.toolUseReason);
       assert.equal(toolCtx.text, live.text, "the same instance in every mode");
+      assert.equal(posted.at(-1).body, live.text, "the same log went to the webserver");
       assert.equal(h.ctx.log, toolCtx.log);
       assert.equal(h.ctx.text, undefined);
 
@@ -169,7 +171,7 @@ test("the run record caps every string in a trial context like the prompt, while
   assert.equal(bare.correct, true);
 });
 
-test("the hop question plants a line that retries an earlier request; the answer is the earlier request's latency", () => {
+test("the hop question plants a line that retries another request; the answer is that request's latency", () => {
   assert.deepEqual(KINDS, ["single", "multi", "agg", "hop"]);
   for (let seed = 1; seed <= 12; seed++) {
     const g = generate(seed, 8000, { kind: 3 });
@@ -183,12 +185,21 @@ test("the hop question plants a line that retries an earlier request; the answer
     assert.equal(aLine.length, 1); assert.equal(xLine.length, 1);
     assert.match(aLine[0], new RegExp(`msg="retry of req ${x}"`), "the first line names the second");
     assert.match(xLine[0], new RegExp(`latency=${g.answer}ms`), "the answer is the second line's latency");
-    assert.match(g.question, new RegExp(`Request ${a} was a retry`));
+    assert.match(g.question, new RegExp(`Request ${a} was a retry of another request \\(named in its msg\\)`));
+    assert.doesNotMatch(g.question, /earlier/, "the retried request may sit below the retry, so the question does not say where it is");
     assert.doesNotMatch(g.question, new RegExp(x), "the second key is not in the question");
     assert.equal(g.depth, null);
     assert.equal(g.hops.length, 2);
     assert.equal(generate(seed, 8000).kind, ["single", "multi", "agg"][seed % 3], "the plain rotation is unchanged");
   }
+  // The two lines are drawn independently: the retried request is above the retry in some logs
+  // and below it in others (which is why the question says "another").
+  const order = new Set();
+  for (let seed = 1; seed <= 40; seed++) { const g = generate(seed, 8000, { kind: 3 }); order.add(Math.sign(g.hops[1] - g.hops[0])); }
+  assert.ok(order.has(1) && order.has(-1), "both orders occur");
+  // The log and the answer for a seed are what they were before the question was reworded.
+  const g4 = generate(4, 8000, { kind: 3 });
+  assert.deepEqual([g4.key, g4.answer, g4.hops, g4.text.split("\n")[0]], [["7cf99c", "360e30"], 525, [0.93, 0.54], '2026-12-10T05:04:05Z host-30 svc=reports level=INFO req=1f9bc5 latency=478ms bytes=37193 msg="job scheduled"']);
   assert.equal(remint({ seed: 4, tokens: 8000, kind: "hop" }).text, generate(4, 8000, { kind: 3 }).text);
   assert.deepEqual(needlehopTasks.map((t) => [t.name, t.family, t.level, t.capabilities.includes("multi-hop")]), [["needlehop8k", "needlehop", 8000, true], ["needlehop32k", "needlehop", 32000, true], ["needlehop100k", "needlehop", 100000, true]]);
   const t = needlehopTasks[0];
@@ -218,4 +229,87 @@ test("a needlehop trial through the runner in harness mode: the second key comes
     assert.equal(r.ctx.text, undefined, "the record keeps no log text");
     assert.equal(remint(r.ctx).answer, r.ground.answer);
   });
+});
+
+test("the free-form reader takes the last answer line and the number right after it, not the first 'answer' word or a trailing remark", () => {
+  const t = needleTasks[0];
+  const single = { kind: "single", answer: 412, depth: 0.5 };
+  const right = (text, ground = single) => { const r = t.eval.scoreNoHarness(text, ground); assert.equal(r.correct, true, `${JSON.stringify(text)}: ${r.reason}`); };
+  // An earlier "answer" word is prose, not the answer line (saved gpt-4o-mini rows end
+  // "Therefore, the answer is:\n\nanswer: 4" and were told "no number in the answer").
+  right("To answer this question I searched the log for the request id.\n\nanswer: 412");
+  right("The answer is on line 96 of the log.\n\nanswer: 412");
+  right("Therefore, the answer is:\n\nanswer: 412");
+  // A remark behind the number does not replace it, and a request id is not a number.
+  right("answer: 412 ms (request 7f3a2c)");
+  right("answer: 3 (of 190 lines)", { kind: "agg", answer: 3 });
+  right("answer: request 7f3a2c took 412ms");
+  right("answer: 1,412", { kind: "single", answer: 1412 });
+  // Markdown around the key or the value, an equals sign, the value on the next line.
+  for (const text of ["**Answer**: 412", "**answer:** 412", "answer = 412ms", "Answer: **412**", "`answer`: 412", "answer:\n412", "Final answer: 412."]) right(text);
+  // No answer line at all: the last number in the reply, as before.
+  right("The latency is 412");
+  right("The answer is 412.");
+  assert.match(t.eval.scoreNoHarness("answer: unknown", single).reason, /no number in the answer/);
+  assert.match(t.eval.scoreNoHarness("line 96 has it\nanswer: 96", single).reason, /answered 96, expected 412/);
+
+  const multi = { kind: "multi", answer: ["host-16", "host-31", "host-8"] };
+  right("To answer, I looked for CRITICAL lines; host-2 only logged a WARN.\n\nanswer: host-16, host-8, host-31", multi);
+  right("answer:\n- host-16\n- host-8\n- host-31", multi);
+  right("The CRITICAL events are on host-8, host-16 and host-31.", multi);
+  assert.match(t.eval.scoreNoHarness("host-8 and host-16 and host-31 look bad.\nanswer: host-16, host-8", multi).reason, /missing host-31/, "the answer line is what counts when there is one");
+
+  // The canonical form goes through the same reader.
+  const canon = (text) => t.eval.canon(text, { structured: false });
+  assert.equal(canon("The answer is on line 96 of the log.\n\nanswer: 412"), "412");
+  assert.equal(canon("answer: 412 ms (request 7f3a2c)"), canon("answer: 412"));
+  assert.equal(canon("To answer, host-2 was quiet.\n\nanswer: host-16, host-8, host-31"), "host-16,host-31,host-8");
+  assert.equal(canon("answer: 42"), "42");
+});
+
+test("only a trial that can read the log on the server posts it there", async () => {
+  const task = needleTasks[0];
+  await withLogServer(async (posted) => {
+    const plain = { name: "c", model: "m" }, arm = { name: "arm", model: "m", structuredOnly: true };
+    for (const [mode, client, posts] of [["noHarness", plain, false], ["schemaOnly", plain, false], ["toolOnly", plain, true], ["harness", plain, true], ["schemaOnly", arm, true], ["harness", arm, true]]) {
+      const before = posted.length;
+      const ctx = await task.setup({ seed: 11, index: 1, mode, client });
+      assert.equal(posted.length - before, posts ? 1 : 0, `${mode}${client.structuredOnly ? " (arm)" : ""}`);
+      assert.equal(ctx.log, posts ? `log-${posted.length}` : null);
+      assert.ok(ctx.text.length > 15_000, "the instance is whole either way");
+      if (posts) assert.match(task.goal(ctx), new RegExp(`id ${ctx.log},`), "an arm's goal names a log that is on the server");
+    }
+    // Called without a mode (an older caller), it posts: never a prompt naming a log that is not there.
+    assert.equal((await task.setup({ seed: 11 })).log, `log-${posted.length}`);
+  });
+});
+
+test("a log the webserver dropped mid-trial makes an error row a fill runs again, not a scored miss", async () => {
+  const task = needleTasks[0];
+  const real = globalThis.fetch;
+  // The log store takes the post and then no longer has the log: every search is a 404.
+  globalThis.fetch = async (url, init) => (init?.method === "POST"
+    ? { ok: true, json: async () => ({ id: "log-evicted1" }) }
+    : { ok: false, status: 404, text: async () => JSON.stringify({ error: "unknown log", id: String(url).match(/log-\w+/)?.[0] }) });
+  try {
+    const searcher = (logOf) => ({ name: "c", model: "m", async runWithTools(_p, tools, _s, { ctx }) {
+      const args = { log: logOf(ctx), pattern: `req=${ctx.key[0]}` };
+      let content;
+      try { content = JSON.stringify(await tools[0].impl(args)); } catch (err) { content = `tool error: ${err.message}`; }
+      return { text: "{}", structured: { work: ["guessed"], answer: 1 }, toolCalls: [{ id: "c1", name: "grep_log", arguments: args }], toolResults: [{ id: "c1", name: "grep_log", ok: false, arguments: args, content }], rounds: 1, finishReason: "stop", usage: null };
+    } });
+    const lost = await runTrial({ task, mode: "harness", client: searcher((ctx) => ctx.log), index: 1, seed: 11 });
+    assert.match(lost.error, /log log-evicted1 was no longer on the webserver/);
+    assert.equal(lost.errorKind, "bench", "a kind `replay --holes` runs again");
+    assert.equal(lost.ground, null);
+    assert.match(lost.toolResults[0].content, /404: unknown log/);
+    // A log id the model made up is its own mistake: the row is scored.
+    const madeUp = await runTrial({ task, mode: "harness", client: searcher(() => "log-00000000"), index: 1, seed: 11 });
+    assert.equal(madeUp.error, null);
+    assert.equal(madeUp.correct, false);
+    assert.match(madeUp.reason, /answered 1, expected/);
+    // An arm's own fetch reports the server's JSON reply; the same verdict.
+    assert.throws(() => task.eval.ground({ ctx: { log: "log-evicted1", kind: "single", answer: 5, depth: 0.5 }, toolResults: [{ name: "Bash", content: '{"error":"unknown log","id":"log-evicted1"}' }] }), /no longer on the webserver/);
+    assert.deepEqual(task.eval.ground({ ctx: { log: null, kind: "single", answer: 5, depth: 0.5 }, toolResults: [] }), { kind: "single", answer: 5, depth: 0.5 });
+  } finally { globalThis.fetch = real; }
 });

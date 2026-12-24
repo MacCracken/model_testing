@@ -6,10 +6,13 @@
 // exactly those again, on the same seeds, as a run parented to the first (`parent.kind: "fill"`) —
 // pooled views read the scored rows of both and never count a trial twice, since a hole is by
 // definition not a scored row. A refused request (a 400: the route does not take the parameter) is
-// not a hole: asking again gets the same refusal. Pure functions; Node-free.
+// not a hole: asking again gets the same refusal. `mergedRows` / `withFills` read a run and its
+// fills as the one measurement they are. A gauge run (`config.gauge`) has no holes: it is a walk,
+// not a matrix, and `gaugeCommandOf` gives the line that walks it again. Pure functions; Node-free.
 
 import { trialKey, errorKindOf } from "./runner.js";
 import { seedFor } from "./tasks/gen.js";
+import { gaugeCommand } from "./gauge.js";
 
 // Error kinds worth running again. "request" is deterministic, so it is left out.
 export const FILLABLE = ["transport", "timeout", "cancelled", "bench"];
@@ -19,7 +22,11 @@ const kindOf = (row) => (row?.error ? row.errorKind ?? errorKindOf(row.error) ??
 // The holes of one run. `cells` is `planMatrix(...).cells` for the run's configuration (the caller
 // has the task and client objects; a saved run only has their names), `count` its trials per cell.
 // A run that was itself a fill (`config.only`) was only ever asked for those trials.
+// A gauge run has none: its `config.tasks` are the levels the staircase happened to visit and its
+// `count` the most visits any of them got, so the rectangle the two span was never asked for — and
+// a timeout the walk counted as a miss is part of its reading, not a trial to run again.
 export function holesOf(run, { cells, count = run?.config?.count ?? 1, kinds = FILLABLE } = {}) {
+  if (run?.config?.gauge) return [];
   const asked = Array.isArray(run?.config?.only) ? new Set(run.config.only) : null;
   const best = new Map(); // key → the row that answers for it (a scored one wins over an error row)
   for (const row of run?.rows ?? []) {
@@ -40,6 +47,66 @@ export function holesOf(run, { cells, count = run?.config?.count ?? 1, kinds = F
     }
   }
   return holes;
+}
+
+// The command that walks a gauge run again: the same client, families, mode, instances and trial
+// budget (and reversals, where the walk was given its own), under the same model knobs — what a
+// gauge has in place of a fill or a replay, since each of its trials was chosen by the one before.
+// On the same instance seed the new walk meets the same instances at every level the two share.
+// `families` narrows it (the ones a cut walk left). The page prints the same line under a gauge run.
+// The line itself is gauge.js's (`gaugeCommand`), so the cli, the server's refusal and the page
+// print one spelling of it; an empty `families` falls back to every family of the run.
+export const gaugeCommandOf = (run, { families = null } = {}) =>
+  gaugeCommand(run, families?.length ? { families } : {}) ?? "node src/cli.js gauge <client>";
+
+// Why a gauge run is neither filled nor replayed, with the line to run in their place.
+export const gaugeRefusal = (run) => `${run.id} is a gauge run: a walk, not a matrix — each trial was chosen by the one before, so it has no holes to fill and no fixed list of trials to replay. Walk it again on the same instances with: ${gaugeCommandOf(run)}`;
+
+// A row that records a stop, not an attempt: the trial was in flight when a time box, a Ctrl-C or a
+// cancel cut it. It says nothing of the trial — not that the endpoint was down, not that it is up.
+const cancelledRow = (r) => !!r?.error && (r.reason === "cancelled" || r.errorKind === "cancelled");
+
+// One row per trial, out of rows that may answer for the same trial more than once — a retry inside
+// one file, a hole and the row a fill has for it. A scored row stands (the first: a fill runs holes
+// only, so a second scored row would be another measurement, not this one's); between error rows
+// the latest attempt does — but a cancelled row is no attempt, so it never takes the place of a row
+// that records a real error: a fill stopped by hand would otherwise turn its parent's transport
+// row into one the errors gate does not count, and a failing gate into a passing one. Rows go in
+// oldest first and each trial keeps the place of its first row. `keyOf` names the trial; a row
+// with no index cannot be told apart and is never merged.
+export function answering(rows, keyOf = trialKey) {
+  const at = new Map(); // key → position in `out`
+  const out = [];
+  for (const row of rows ?? []) {
+    const key = row?.index === undefined || row?.index === null ? null : keyOf(row);
+    const i = key === null ? undefined : at.get(key);
+    if (i === undefined) { if (key !== null) at.set(key, out.length); out.push(row); }
+    else if (out[i].error && !(cancelledRow(row) && !cancelledRow(out[i]))) out[i] = row;
+  }
+  return out;
+}
+
+const byAge = (a, b) => String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? "")) || String(a.id ?? "").localeCompare(String(b.id ?? ""));
+
+// A run read together with its fills: the run's rows, each hole replaced by the scored row a fill
+// has for the same trial, and the trials that never started appended as a fill ran them. A hole a
+// fill lost again stays an error row (the later one; the run's own where the fill was only stopped
+// on it — see `answering`). `fills` are the fills' run objects — fills of fills included — in any
+// order; they are read oldest first.
+export function mergedRows(run, fills = []) {
+  return answering([...(run?.rows ?? []), ...[...(fills ?? [])].sort(byAge).flatMap((f) => f?.rows ?? [])]);
+}
+
+// The run as one measurement: `rows` merged as above, `filledFrom` the fills read (oldest first)
+// and `filled` how many trials now have a scored row from one of them. The summary is dropped when
+// a fill was read — it described the run's own rows; summarize the merged ones. This is a reading:
+// saving the merged rows onto the run would make every pooled view count the fills' rows twice.
+export function withFills(run, fills = []) {
+  const list = [...(fills ?? [])].filter((f) => f && Array.isArray(f.rows)).sort(byAge);
+  if (!list.length) return { ...run, filledFrom: [], filled: 0 };
+  const rows = mergedRows(run, list);
+  const own = new Set(run.rows ?? []);
+  return { ...run, rows, summary: null, filledFrom: list.map((f) => f.id), filled: rows.filter((r) => !r.error && !own.has(r)).length };
 }
 
 // The holes nothing has closed since. `scored` is the index's set of scored instances (`keyOf`

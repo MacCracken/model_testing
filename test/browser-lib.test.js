@@ -1,6 +1,9 @@
 // The browser imports /lib/runner.js and summarizes runs with it. Every module in runner.js's import
 // graph must therefore be served under /lib/ and be free of Node-only imports — this test failed
 // (by design) the day runner.js gained an import the server did not serve and the UI went blank.
+// This walks runner.js's graph only, from the sources. The page imports other modules of its own
+// (/lib/gauge.js went unserved and unseen here): test/web-server.test.js follows every /lib/ import
+// of src/web/public/*.js over HTTP, with what each imports in turn.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";

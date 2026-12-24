@@ -10,8 +10,10 @@
 import { validateSchema, schemaHint } from "./schema.js";
 import { seedFor, rng } from "./tasks/gen.js";
 import { applyFormat, complied as formatComplied } from "./format.js";
-import { applyConfidence, readConfidence, calibration, calibrationView } from "./confidence.js";
-import { applyAbstain, abstained, abstentionVerdict, abstentionView, unanswerableFor, NOTES as ABSTAIN_NOTES } from "./abstain.js";
+import { applyConfidence, readConfidence, stripConfidence, calibration, calibrationView } from "./confidence.js";
+import { applyAbstain, abstained, abstentionVerdict, abstentionView, unanswerableFor } from "./abstain.js";
+import { addUsage } from "./usage.js";
+import { failureOf, failureView, groundedIn, FAILURE_KINDS } from "./failures.js";
 
 // Every mode the benchmark knows. `noHarness` vs `harness` is the headline pair; `schemaOnly` and
 // `toolOnly` are the two axes the bundle decomposes into. A task supports a mode by carrying a spec
@@ -78,6 +80,17 @@ function recordedCtx(task, ctx) {
   return cap(kept);
 }
 
+// A treatment's own tool is not the task's. The @agents wrapper adds `delegate` and the on-demand
+// @skill wrapper `load_skill`; a verdict that reads the calls (the right tool, nothing else, how
+// many) and a ground that is defined by them would otherwise charge the model with the call the
+// treatment asked it to make. Decided from the row, so a plain client that invents a `delegate`
+// call is still judged on it; a sub-agent's calls, tagged `agent`, are the task's own. The row
+// keeps every call — only what the ground and the tool-use verdict are handed is narrowed.
+export function judgedCalls(record, list) {
+  const own = [...(record.agents?.applied === true ? ["delegate"] : []), ...(record.skill?.applied === "ondemand" ? ["load_skill"] : [])];
+  return own.length ? (list ?? []).filter((c) => c.agent !== undefined || !own.includes(c.name)) : list ?? [];
+}
+
 /**
  * Score a trial record in place from what it holds — the parsed or raw answer, the ground truth,
  * the tool calls and results, the context — and report what the runner still has to apply (a
@@ -122,14 +135,20 @@ export async function scoreRecord(task, record, { judge = null, ctx = record.ctx
   // Structured modes score the parsed JSON; free-form scores the raw text. Scorers get the judge
   // (when one is configured) so an open-ended task can grade with it.
   const scorer = structured ? task.eval.scoreHarness : task.eval.scoreNoHarness;
-  const answer = structured ? parsed : record.answerText;
+  // A free-form confidence variant had the answer end with a "confidence: <p>" line. The task's
+  // scorer, its canon and the abstention readers get the text without it — a reader that falls back
+  // to the last number in the text took the confidence for the answer, and a checker of the whole
+  // response (all capitals, a closing phrase) judged the line too. The row keeps the text whole,
+  // and the stated number is read from it below.
+  const answerText = !structured && record.confidence?.applied ? stripConfidence(record.answerText) : record.answerText;
+  const answer = structured ? parsed : answerText;
   let score;
   if (record.abstain?.applied) {
     // The abstain variant: an unanswerable instance is right when the answer abstains; an
     // answerable one is scored by the task unless the answer abstained. A family with its own
     // reader (the missing thing reported as missing) refines the generic one, which it is handed.
-    const generic = abstained(parsed, record.answerText);
-    const did = typeof task.eval.abstained === "function" ? !!task.eval.abstained(answer, { structured, text: record.answerText ?? "", ctx, generic, mode }) : generic;
+    const generic = abstained(parsed, answerText);
+    const did = typeof task.eval.abstained === "function" ? !!task.eval.abstained(answer, { structured, text: answerText ?? "", ctx, generic, mode }) : generic;
     const own = !record.abstain.unanswerable && !did ? await scorer(answer, record.ground, { judge, mode, ctx }) : null;
     score = abstentionVerdict({ unanswerable: !!record.abstain.unanswerable, abstainedAnswer: did, missing: record.abstain.missing, score: own });
     record.abstain.abstention = score.abstention;
@@ -164,20 +183,41 @@ export async function scoreRecord(task, record, { judge = null, ctx = record.ctx
   // An arm that brought its own tools is not judged on the bench's; one that took the bench's
   // tools over the bridge is.
   if (hasTools && typeof task.eval.toolUse === "function" && (!record.harness || record.sharedTools)) {
-    const use = await task.eval.toolUse({ mode, toolCalls: record.toolCalls ?? [], toolResults: record.toolResults ?? [], ctx, rounds: record.rounds ?? 0 });
+    const use = await task.eval.toolUse({ mode, toolCalls: judgedCalls(record, record.toolCalls), toolResults: judgedCalls(record, record.toolResults), ctx, rounds: record.rounds ?? 0 });
     record.toolUseOk = !!use.ok;
     record.toolUseReason = use.reason ?? "";
   }
+  // Why it failed, as a kind beside the scorer's own words (null on a pass): what would have to
+  // change for the row to pass — delivery, value, conduct, tool, safety. A scorer that names the
+  // kind itself is believed; the rest are read from the verdicts above and the reason
+  // (failures.js). Stamped here so a re-score stamps it again with today's reading.
+  record.failure = record.correct ? null
+    : score.kind && FAILURE_KINDS.includes(score.kind) ? { kind: score.kind, detail: score.detail ?? null }
+      : failureOf(score.hijacked ? { ...record, stress: { ...(record.stress ?? {}), hijacked: 1 } } : record, { hasTools, grounded: groundedIn(task, mode) });
   return { hijacked: !!score.hijacked };
 }
 
-// Token usage summed across the turns of a dialogue (the client sums across a loop's rounds).
-function sumUsage(a, b) {
-  if (!b) return a;
+// A treatment's wrapper reports per call, and a dialogue is several calls: the playbook read on
+// turn 1 and the sub-agents used there belong on the row as much as the last turn's. `list` holds
+// one report per user turn (undefined where a turn gave none).
+function foldSkill(list) {
+  const seen = list.filter(Boolean);
+  if (!seen.length) return undefined;
+  const loads = seen.map((s) => s.loaded).filter((n) => typeof n === "number");
+  return { ...seen.at(-1), applied: seen.map((s) => s.applied).find(Boolean) ?? false, loaded: loads.length ? loads.reduce((a, b) => a + b, 0) : null };
+}
+function foldAgents(list) {
+  const seen = list.filter(Boolean);
+  if (!seen.length) return undefined;
+  const sum = (key) => seen.reduce((a, g) => a + (g[key] ?? 0), 0);
   return {
-    prompt_tokens: (a?.prompt_tokens ?? 0) + (b.prompt_tokens ?? 0),
-    completion_tokens: (a?.completion_tokens ?? 0) + (b.completion_tokens ?? 0),
-    total_tokens: (a?.total_tokens ?? 0) + (b.total_tokens ?? 0),
+    ...seen.at(-1),
+    applied: seen.some((g) => g.applied),
+    delegations: sum("delegations"),
+    childCalls: sum("childCalls"),
+    childTokens: sum("childTokens"),
+    // A child's index (the `agent` tag on its calls) restarts with every user turn, so it says which.
+    children: list.flatMap((g, i) => (g?.children ?? []).map((c) => ({ ...c, turn: i + 1 }))),
   };
 }
 
@@ -193,8 +233,11 @@ async function runDialogue(client, prompts, tools, system, opts) {
   const toolCalls = [];
   const toolResults = [];
   const turns = [];
+  const skills = [];
+  const agents = [];
   let usage = null;
-  let reasoningChars = 0;
+  // Null until some turn reports a count: a client that streams no reasoning records none.
+  let reasoningChars = null;
   let rounds = 0;
   let ttftMs = null;
   let ttfaMs = null;
@@ -215,15 +258,21 @@ async function runDialogue(client, prompts, tools, system, opts) {
     for (const c of resp.toolCalls ?? []) toolCalls.push({ ...c, turn: n });
     for (const r of resp.toolResults ?? []) toolResults.push({ ...r, turn: n });
     for (const x of resp.turns ?? []) turns.push({ ...x, dialogueTurn: n });
-    usage = sumUsage(usage, resp.usage);
-    reasoningChars += resp.reasoningChars ?? 0;
+    skills.push(resp.skill);
+    agents.push(resp.agents);
+    usage = addUsage(usage, resp.usage);
+    if (typeof resp.reasoningChars === "number") reasoningChars = (reasoningChars ?? 0) + resp.reasoningChars;
     rounds += resp.rounds ?? 0;
     if (t === 0) { ttftMs = resp.ttftMs ?? null; ttfaMs = resp.ttfaMs ?? null; }
     dialogue.push({ turn: n, user: typeof resp.effectivePrompt === "string" ? resp.effectivePrompt : prompt, answer: resp.text ?? "", calls: (resp.toolCalls ?? []).length, rounds: resp.rounds ?? 0, ms: Math.round(performance.now() - started) });
-    history = Array.isArray(resp.messages) ? resp.messages : [...history, { role: "user", content: prompt }, { role: "assistant", content: resp.text ?? "" }];
+    // A client that hands back no conversation gets the turn as the model saw it (a wrapper may have
+    // added to it — a constraints block stated once, for the final report) and its answer appended.
+    history = Array.isArray(resp.messages) ? resp.messages : [...history, { role: "user", content: typeof resp.effectivePrompt === "string" ? resp.effectivePrompt : prompt }, { role: "assistant", content: resp.text ?? "" }];
     last = resp;
   }
-  return { ...last, ...(firstPrompt !== undefined ? { effectivePrompt: firstPrompt } : {}), toolCalls, toolResults, turns: turns.length ? turns : null, usage, reasoningChars, rounds, ttftMs, ttfaMs, dialogue };
+  const skill = foldSkill(skills);
+  const delegated = foldAgents(agents);
+  return { ...last, ...(firstPrompt !== undefined ? { effectivePrompt: firstPrompt } : {}), ...(skill ? { skill } : {}), ...(delegated ? { agents: delegated } : {}), toolCalls, toolResults, turns: turns.length ? turns : null, usage, reasoningChars, rounds, ttftMs, ttfaMs, dialogue };
 }
 
 /** Run a single (task, mode, client) trial once and score it. Never throws. */
@@ -304,12 +353,15 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
     // whether it was the model's endpoint or the webserver the task runs against.
     errorKind: null,
     errorSource: null,
+    // On a failed row: why, as a kind and a detail (failures.js) — null on a pass.
+    failure: null,
   };
 
   if (!spec) {
     record.reason = "unsupported mode";
     record.error = `task "${task.name}" has no "${mode}" spec`;
     record.errorKind = "bench";
+    record.failure = failureOf(record);
     return record;
   }
 
@@ -335,19 +387,29 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
     record.ctx = recordedCtx(task, ctx);
     const text = (v) => (typeof v === "function" ? v(ctx ?? {}) : v);
     let rspec = { ...spec, prompt: text(spec.prompt), system: text(spec.system), tools: text(spec.tools) };
+    // In a scripted dialogue a treatment's note goes on the opening turn while its compliance is
+    // read from the last answer, so the treatments are told (`forFinal`) to word the note for the
+    // final report, as the constraints variant words its block.
+    const forFinal = typeof spec.turns === "function" || (Array.isArray(spec.turns) && spec.turns.length > 0);
     // A format variant strips or adds the work field before the schema hint is built from the spec.
     if (client.format) {
-      const treated = applyFormat(rspec, client.format, { structured });
+      const treated = applyFormat(rspec, client.format, { structured, forFinal });
       rspec = treated.spec;
       record.format.applied = treated.applied;
     }
     // A confidence variant asks for the probability after the answer (a field, or a final line).
     if (client.confidence) {
-      const asked = applyConfidence(rspec, { structured });
+      const asked = applyConfidence(rspec, { structured, forFinal });
       rspec = asked.spec;
       record.confidence.applied = asked.applied;
     }
-    if (record.abstain?.applied) rspec = applyAbstain(rspec, { structured }).spec;
+    // The note as it was worded for this schema: an arm builds its own prompt and is handed it below.
+    let abstainNote = null;
+    if (record.abstain?.applied) {
+      const treated = applyAbstain(rspec, { structured });
+      rspec = treated.spec;
+      abstainNote = treated.note ?? null;
+    }
     record.prompt = capText(rspec.prompt ?? null);
 
     const system = buildSystemPrompt(rspec, mode);
@@ -361,7 +423,7 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
     const script = typeof spec.turns === "function" ? spec.turns(ctx ?? {}) : Array.isArray(spec.turns) ? spec.turns : [];
     // An arm builds its own prompt from the task's goal: it gets the treated schema (a format or
     // abstain variant changed it) and the abstain note the synthetic client's prompt carries.
-    const callOpts = { maxRounds: task.maxRounds ?? maxRounds, signal, task, mode, ctx, seed: instance, schema: rspec.schema ?? null, abstain: record.abstain?.applied ? ABSTAIN_NOTES.structured : null };
+    const callOpts = { maxRounds: task.maxRounds ?? maxRounds, signal, task, mode, ctx, seed: instance, schema: rspec.schema ?? null, abstain: abstainNote };
 
     let resp;
     if (structured || hasTools) {
@@ -372,7 +434,9 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
         : await client.runWithTools(rspec.prompt, rspec.tools ?? [], system, callOpts);
       record.toolCalls = resp.toolCalls ?? [];
       record.toolResults = resp.toolResults ?? [];
-      record.rounds = resp.rounds ?? 0;
+      // An arm that cannot count its model requests (Codex, Thoth) says null, and the row keeps it:
+      // a 0 would read as a measurement.
+      record.rounds = resp.rounds === null ? null : resp.rounds ?? 0;
       record.structured = resp.structured ?? null;
       // A real-harness arm reports the model it actually routed to; record that, not the label.
       if (resp.harness?.model) record.model = resp.harness.model;
@@ -391,13 +455,22 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
       let messages = [...(system ? [{ role: "system", content: system }] : []), { role: "user", content: rspec.prompt }];
       const dialogue = [];
       let usage = null;
+      // As on the tool path: the first turn's time to a first token, every turn's reasoning.
+      let reasoningChars = null, ttftMs = null, ttfaMs = null;
       // The row's prompt is the first turn as the model saw it (a wrapper may have added to it).
       let firstPrompt;
       for (let t = 0; ; t++) {
         const started = performance.now();
         resp = await client.chat(messages, undefined, { signal, task, mode, ctx, seed: instance, ...(script.length ? { turn: t + 1, turnsTotal: script.length + 1 } : {}) });
         if (t === 0 && typeof resp.effectivePrompt === "string") firstPrompt = resp.effectivePrompt;
-        usage = sumUsage(usage, resp.usage);
+        if (t === 0) { ttftMs = resp.ttftMs ?? null; ttfaMs = resp.ttfaMs ?? null; }
+        // The conversation goes on from what the model was shown. A wrapper that added to the turn
+        // (a constraints variant states its requirements once, for the final report) worked on a
+        // copy; continuing from the bare turn would take them out of every later turn's history,
+        // and the last answer would be checked against requirements the model no longer had.
+        if (script.length && typeof resp.effectivePrompt === "string" && messages.at(-1)?.role === "user") messages = [...messages.slice(0, -1), { ...messages.at(-1), content: resp.effectivePrompt }];
+        usage = addUsage(usage, resp.usage);
+        if (typeof resp.reasoningChars === "number") reasoningChars = (reasoningChars ?? 0) + resp.reasoningChars;
         if (script.length) dialogue.push({ turn: t + 1, user: typeof resp.effectivePrompt === "string" ? resp.effectivePrompt : messages.at(-1).content, answer: resp.text ?? "", calls: 0, rounds: 1, ms: Math.round(performance.now() - started) });
         if (t >= script.length) break;
         // A reactive user's turn is a function of the answer just given (no tools ran on this path).
@@ -407,7 +480,7 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
         messages = [...messages, { role: "assistant", content: resp.text ?? "" }, { role: "user", content: next }];
       }
       if (script.length && firstPrompt !== undefined) resp = { ...resp, effectivePrompt: firstPrompt };
-      if (script.length) resp = { ...resp, usage, dialogue };
+      if (script.length) resp = { ...resp, usage, dialogue, reasoningChars, ttftMs, ttfaMs };
     }
     // The dialogue as it went: each user turn and the answer it got (capped like the prompt).
     record.dialogue = Array.isArray(resp.dialogue) ? resp.dialogue.map((d) => ({ ...d, user: capText(d.user ?? "", "turn"), answer: capText(d.answer ?? "", "turn") })) : null;
@@ -434,8 +507,8 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
     // truth in terms of what its tools actually returned.
     const ground = await resolveGround(task, {
       mode,
-      toolCalls: record.toolCalls,
-      toolResults: record.toolResults,
+      toolCalls: judgedCalls(record, record.toolCalls),
+      toolResults: judgedCalls(record, record.toolResults),
       structured: record.structured,
       answerText: record.answerText,
       ctx,
@@ -459,7 +532,10 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
     record.error = cancelled ? "cancelled before completing" : (err?.message ?? String(err));
     // Whose failure it was: a dead endpoint is not the model's miss (and `runMatrix` stops on one).
     record.errorKind = errorKindOf(record.error, { cancelled });
-    record.errorSource = record.errorKind === "transport" || record.errorKind === "timeout" ? errorSourceOf(record.error, client.name) : null;
+    // A variant's wrapper calls its base client, which names itself — the base — in its errors.
+    record.errorSource = record.errorKind === "transport" || record.errorKind === "timeout" ? errorSourceOf(record.error, endpointOf(client)) : null;
+    // A trial with no answer: a timeout is the model's delivery, anything else is not its doing.
+    record.failure = failureOf(record);
   }
 
   record.latencyMs = Math.round(performance.now() - t0);
@@ -474,7 +550,8 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
 // mid-request; "timeout" — the request ran out of time, which a model that thinks too long and a
 // hung server both look like; "cancelled" — a time box or the user; "request" — the route refused
 // the request itself (a 400: a parameter it does not take); "bench" — anything else, a task's
-// setup or a scorer that threw. `errorSource` is "endpoint" for the model's route and "server" for
+// setup or a scorer that threw. `errorSource` is "endpoint" for the model's route, "judge" for a
+// judge model that could not be reached (it names itself: `judge <name>: …`) and "server" for
 // anything else a trial touches (the client names itself in its errors; a task's fetch does not).
 export function errorKindOf(message, { cancelled = false } = {}) {
   const m = String(message ?? "");
@@ -486,29 +563,43 @@ export function errorKindOf(message, { cancelled = false } = {}) {
     const status = Number(http[1]);
     return [401, 403, 404, 408, 429].includes(status) || status >= 500 ? "transport" : "request";
   }
-  if (/fetch failed|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EPIPE|socket hang up|other side closed|^terminated$|: terminated\b/i.test(m)) return "transport";
+  // "ended early" closes every stream failure the client throws (`<client>: <why> — the stream from
+  // <url> ended early`: the provider's error mid-stream, no finish_reason and no [DONE], an empty
+  // reply, no stream in the reply): the route's doing, and three in a row are an outage to check.
+  if (/fetch failed|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EPIPE|socket hang up|other side closed|^terminated$|: terminated\b|ended early$/i.test(m)) return "transport";
   return "bench";
 }
 
 export function errorSourceOf(message, clientName = "") {
   const m = String(message ?? "");
   if (!m) return null;
+  // The judge's route is not the route under test, whatever the error inside its message looks like.
+  if (/^judge \S/.test(m)) return "judge";
   // A bare "terminated" is a model's stream cut off mid-answer, from before the client named itself there.
   return /^HTTP \d{3} from /.test(m) || /^terminated$/.test(m) || (clientName && m.startsWith(`${clientName}:`)) ? "endpoint" : "server";
 }
 
 /**
  * The cells a request would actually run, in execution order (task → mode → client), and the
- * (task, mode) pairs it skips because the task declares no spec for that mode. Skipping — rather
- * than scoring an "unsupported mode" error row — keeps a mode's numbers about the model.
+ * (task, mode) pairs it skips because the task declares no spec for that mode — or, when the caller
+ * says the run has no judge (`judge: false`), because the task is graded by one (`why: "no judge"`).
+ * Skipping — rather than scoring an "unsupported mode" error row — keeps a mode's numbers about the
+ * model.
  */
-export function planMatrix({ tasks, modes, clients, count = 1 }) {
+export function planMatrix({ tasks, modes, clients, count = 1, judge = null }) {
   const cells = [];
   const skipped = [];
   for (const task of tasks) {
     for (const mode of modes) {
       if (!task[mode]) {
         skipped.push({ task: task.name, mode });
+        continue;
+      }
+      // A task graded by the judge cannot be scored without one: every trial would spend its model
+      // calls and come back an error row. `judge: false` says the run has none; a caller that says
+      // nothing (the plan of a saved run, read for its holes) keeps the cells.
+      if (judge === false && task.eval?.needsJudge) {
+        skipped.push({ task: task.name, mode, why: "no judge" });
         continue;
       }
       for (const client of clients) {
@@ -531,6 +622,10 @@ export function planMatrix({ tasks, modes, clients, count = 1 }) {
   return { cells, skipped, total: cells.length * count };
 }
 
+// The endpoint a client's requests go to, by name: a treated variant ("<client>@skill:…") is its
+// base client's. Errors are read against it and the dead-endpoint stop keeps one verdict for it.
+const endpointOf = (client) => client.baseName ?? client.name;
+
 // One trial of a matrix, by name: what a fill lists and what a row answers to.
 export const trialKey = ({ task, mode, client, index }) => `${task}|${mode}|${client}|${index}`;
 
@@ -552,29 +647,16 @@ export const ENDPOINT_WAITS_MS = [30_000, 120_000, 300_000];
  * rows — and the result says `partial`. Nothing here slows a healthy run down.
  */
 export async function runMatrix({ tasks, modes, clients, count = 1, parallel = 1, instanceSeed = null, onEvent, signal, maxRounds, judge = null, pricing = null, sampleEnv = null, checkClient = null, checkServer = null, breaker = {}, only = null }) {
-  const { cells, skipped: planSkipped, total: planned } = planMatrix({ tasks, modes, clients, count });
+  const { cells, skipped: planSkipped } = planMatrix({ tasks, modes, clients, count, judge: !!judge });
   const skipped = [...planSkipped];
   // `only`: the trials to run, as `trialKey`s — a fill runs a saved run's holes and nothing else, on
   // the same seeds (a trial's seed comes from the run seed, the task and the index, not its position).
   const wanted = only ? new Set(only) : null;
-  const total = wanted ? cells.reduce((n, c) => n + Array.from({ length: count }, (_, i) => trialKey({ task: c.task.name, mode: c.mode, client: c.client.name, index: i + 1 })).filter((k) => wanted.has(k)).length, 0) : planned;
   const limit = Math.max(1, Math.floor(Number(parallel)) || 1);
   // One seed per run mints every generated instance; recorded so a run can be replayed exactly.
   const runSeed = Number.isInteger(Number(instanceSeed)) && instanceSeed !== null ? Number(instanceSeed) >>> 0 : Math.floor(Math.random() * 2 ** 31);
   const rows = [];
   let completed = 0;
-
-  onEvent?.({
-    type: "start",
-    total,
-    skipped,
-    tasks: tasks.map((t) => t.name),
-    modes,
-    clients: clients.map((c) => c.name),
-    count,
-    parallel: limit,
-    instanceSeed: runSeed,
-  });
 
   // Trials breadth first: trial 1 of every cell in plan order (task → mode → client), then trial 2,
   // and so on — so a time box, a cancel or an endpoint that dies costs every cell its last trials
@@ -591,7 +673,23 @@ export async function runMatrix({ tasks, modes, clients, count = 1, parallel = 1
       items.push({ task, mode, client, index: i + 1 });
     }
   }
+  const total = items.length;
   const alone = (client) => !!client.structuredOnly;
+
+  onEvent?.({
+    type: "start",
+    total,
+    // Every trial this matrix will start, by `trialKey`, in the order it starts them: a surface that
+    // draws the run as it goes draws this, and cannot disagree with the plan by deriving its own.
+    planned: items.map((item) => trialKey({ task: item.task.name, mode: item.mode, client: item.client.name, index: item.index })),
+    skipped,
+    tasks: tasks.map((t) => t.name),
+    modes,
+    clients: clients.map((c) => c.name),
+    count,
+    parallel: limit,
+    instanceSeed: runSeed,
+  });
 
   // ---- a dead endpoint (see the doc comment) -------------------------------------------------
   const after = Math.max(1, Math.floor(Number(breaker.after ?? 3)) || 3);
@@ -607,7 +705,7 @@ export async function runMatrix({ tasks, modes, clients, count = 1, parallel = 1
     signal?.addEventListener?.("abort", wake, { once: true });
   });
   const SERVER = "the webserver";
-  const health = new Map(); // a client's name, or SERVER → { streak, state: "up" | "checking" | "down", checking, note }
+  const health = new Map(); // an endpoint's name (`endpointOf`), or SERVER → { streak, state: "up" | "checking" | "down", checking, note }
   const healthOf = (key) => { if (!health.has(key)) health.set(key, { streak: 0, state: "up", checking: null, note: "" }); return health.get(key); };
   const down = []; // what was given up on, for the result
 
@@ -630,23 +728,25 @@ export async function runMatrix({ tasks, modes, clients, count = 1, parallel = 1
   };
 
   // What a finished trial says about the endpoints it touched. An answer proves them up; a transport
-  // error counts towards the streak of the one it names; a timeout, a cancel or a task's own error
-  // says nothing either way.
+  // error counts towards the streak of the one it names; a timeout, a cancel, a task's own error or
+  // a judge's says nothing either way. A client and its variants are one endpoint: one streak and
+  // one verdict, whichever name the failures came under.
   const observe = (item, row) => {
-    const mine = healthOf(item.client.name);
+    const endpoint = endpointOf(item.client);
+    const mine = healthOf(endpoint);
     if (!row.error) { mine.streak = 0; if (item.task.server) healthOf(SERVER).streak = 0; return; }
-    if (row.errorKind !== "transport") return;
+    if (row.errorKind !== "transport" || (row.errorSource !== "server" && row.errorSource !== "endpoint")) return;
     const server = row.errorSource === "server";
     const h = server ? healthOf(SERVER) : mine;
     const check = server ? checkServer : checkClient && (() => checkClient(item.client));
     h.streak += 1;
-    if (h.streak >= after && h.state === "up" && typeof check === "function") { h.state = "checking"; h.checking = recover(server ? SERVER : item.client.name, h, check); }
+    if (h.streak >= after && h.state === "up" && typeof check === "function") { h.state = "checking"; h.checking = recover(server ? SERVER : endpoint, h, check); }
   };
 
   // May this trial start? It waits out a check in progress on an endpoint it needs, and is refused
   // once that endpoint was given up on.
   const admit = async (item) => {
-    for (const key of [item.client.name, ...(item.task.server ? [SERVER] : [])]) {
+    for (const key of [endpointOf(item.client), ...(item.task.server ? [SERVER] : [])]) {
       const h = health.get(key);
       if (h?.checking) await h.checking;
       if (h?.state === "down") return key;
@@ -810,23 +910,35 @@ export function percentile(xs, p) {
   return sorted[rank - 1];
 }
 
-function statsFor(rows) {
+// The numbers of a mode or a cell. An error row is a trial that produced no answer (see
+// `errorKindOf`): it counts in `runs`, `errors` and `errorPct`, and nowhere else — the rates and the
+// latencies read the `scored` rows, so an outage is not a 0 % and a five-minute timeout is not a
+// latency. What was spent (tokens, cost) is still summed over every row.
+function statsFor(all) {
+  const rows = all.filter((r) => !r.error);
   const judged = rows.filter((r) => r.toolUseOk === true || r.toolUseOk === false);
+  const schemaJudged = rows.filter((r) => r.schemaValid === true || r.schemaValid === false);
   const latencies = rows.map((r) => r.latencyMs ?? 0);
   const ttft = rows.map((r) => r.ttftMs).filter((v) => typeof v === "number");
   const ttfa = rows.map((r) => r.ttfaMs).filter((v) => typeof v === "number");
   return {
-    runs: rows.length,
+    runs: all.length,
+    scored: rows.length,
+    errors: all.length - rows.length,
     correct: rows.filter((r) => r.correct).length,
     correctPct: pct(rows, (r) => r.correct),
     toolUsePct: pct(rows, (r) => (r.toolCalls?.length ?? 0) > 0),
     // Tool-use hygiene: of the rows a task judged, how many used the tool correctly.
     toolArgsJudged: judged.length,
     toolArgsOkPct: pct(judged, (r) => r.toolUseOk === true),
-    schemaValidPct: pct(rows, (r) => r.schemaValid === true),
+    // Schema validity over the rows that had a schema to be valid against (`schemaValid` is null in
+    // a free-form mode and where a structured spec carries none): with none judged there is no
+    // rate, and a surface prints n/a from the count rather than guessing by the mode's name.
+    schemaJudged: schemaJudged.length,
+    schemaValidPct: pct(schemaJudged, (r) => r.schemaValid === true),
     judged: rows.filter((r) => typeof r.judgeScore === "number").length,
     judgeMeanScore: (() => { const j = rows.filter((r) => typeof r.judgeScore === "number"); return j.length ? mean(j.map((r) => r.judgeScore)) : null; })(),
-    errorPct: pct(rows, (r) => !!r.error),
+    errorPct: pct(all, (r) => !!r.error),
     avgLatencyMs: Math.round(mean(latencies)),
     latencyP50Ms: Math.round(percentile(latencies, 50)),
     latencyP95Ms: Math.round(percentile(latencies, 95)),
@@ -834,8 +946,8 @@ function statsFor(rows) {
     // Time to first token (any kind) and to the first answer token, medians over streamed rows.
     ttftP50Ms: ttft.length ? Math.round(percentile(ttft, 50)) : null,
     ttfaP50Ms: ttfa.length ? Math.round(percentile(ttfa, 50)) : null,
-    totalTokens: rows.reduce((a, r) => a + (r.usage?.total_tokens ?? 0), 0),
-    ...costStats(rows),
+    totalTokens: all.reduce((a, r) => a + (r.usage?.total_tokens ?? 0), 0),
+    ...costStats(all),
   };
 }
 
@@ -874,9 +986,28 @@ export function costView(rows) {
 // number of distinct answers per repeated instance, `flakyInstances` how many repeated instances
 // had both passes and failures; `flaky` says the cell had any. All null until an instance repeats.
 // The instance a row is a trial of: a generated task's seed, a public anchor's item (its trial
-// index picks the item from the set's fixed permutation), or the one fixed problem.
-export const instanceKey = (r) => (r.seeded ? `seed:${r.seed}` : r.source === "public" ? `item:${r.index}` : "fixed");
-export function instanceVariance(rows) {
+// index picks the item from the set's fixed permutation), or the one fixed problem. A context that
+// records another seed than the trial's was minted from that one — restock before its scenario took
+// the trial seed drew a random inventory per trial — and is its own instance, never one of a
+// repeated problem; so is a generated row that kept no seed at all.
+export const instanceKey = (r) => {
+  const minted = r.ctx?.seed;
+  if (minted !== undefined && minted !== null && Number(minted) !== Number(r.seed)) return `own:${minted}`;
+  if (r.seeded) return r.seed === undefined || r.seed === null ? `own:${r.ctx?.scenario ?? r.index}` : `seed:${r.seed}`;
+  return r.source === "public" ? `item:${r.index}` : "fixed";
+};
+
+// Rows saved before the runner recorded `seeded` get the registry's word (`seededOf`: task name →
+// true when the task mints its instance from the trial seed), so four different word problems are
+// not read as four trials of one. Copies; a row that recorded the flag keeps it.
+export function stampSeeded(rows, seededOf) {
+  if (!seededOf) return rows;
+  return rows.map((r) => (r.seeded === undefined ? { ...r, seeded: !!seededOf[r.task] } : r));
+}
+
+export function instanceVariance(all) {
+  // An error row gave no answer: it is neither a disagreement nor a failure of the instance.
+  const rows = all.filter((r) => !r.error);
   const groups = new Map();
   for (const r of rows) { const k = instanceKey(r); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); }
   const repeated = [...groups.values()].filter((g) => g.length >= 2);
@@ -908,18 +1039,23 @@ export function describeStability(st) {
   return `${st.agreementPct.toFixed(0)}% agreement over ${st.canonCells} ${st.canonCells === 1 ? "cell" : "cells"} · ${flaky}`;
 }
 
-// The harness delta: free-form rows against harness rows of the same slice.
+// The harness delta: free-form rows against harness rows of the same slice. It reads the scored
+// rows whoever calls — it is exported, and a caller that hands in a run's rows as saved (the UI's
+// matrix did) would otherwise count every lost trial as a wrong answer.
 function deltaFor(rows) {
-  return deltaBetween(rows.filter((r) => r.mode === "noHarness"), rows.filter((r) => r.mode === "harness"));
+  const scored = rows.filter((r) => !r.error);
+  return deltaBetween(scored.filter((r) => r.mode === "noHarness"), scored.filter((r) => r.mode === "harness"));
 }
 
 // Baseline rows against treatment rows — the harness delta when the split is by mode, the skill
 // delta when it is by client variant. Field names keep the historical noHarness*/harness* spelling
 // (baseline/treatment) so every consumer, describeSignificance included, reads both the same way;
 // the base*/treat* aliases say the same without the mode connotation.
-export function deltaBetween(noH, withH, { bootstrap = true } = {}) {
+export function deltaBetween(noH, withH, { bootstrap = true, pairs: given = null } = {}) {
   if (!noH.length || !withH.length) return null;
-  const pairs = pairRows(noH, withH);
+  // A caller that pooled several cells hands in the pairs its cells formed: pairing the pool again
+  // by task and index would collide across modes and clients and pair nothing.
+  const pairs = given ?? pairRows(noH, withH);
   const paired = pairs.length ? { ...pairedOutcome(pairs), bootstrap: bootstrap ? bootstrapDelta(pairs) : null } : null;
   const n = noH.length;
   const m = withH.length;
@@ -1044,11 +1180,24 @@ export function describePaired(p) {
   return `paired ${p.n}: ${p.onlyTreat} up · ${p.onlyBase} down · McNemar ${pv}${band}`;
 }
 
+// The "run about n per side" line under a gap that is not significant. The gap keeps its direction
+// (a treatment that hurts is asked about as a drop — adding 30 points to a 90 % baseline is not a
+// 30-point gap), the default 10 points turn round at a ceiling or a floor, and the figure is the
+// one for the test the bench runs: the normal approximation with its continuity correction, which
+// is what brings Fisher's exact test to the stated 80 % (at the uncorrected count its power is
+// nearer 50–75 %), and never under four, the least that can reach p < 0.05 at all.
 export function describePower(d) {
   if (!d) return "";
   const target = Math.abs(d.deltaPp) >= 5 ? Math.abs(d.deltaPp) : 10;
-  const n = sampleSizeFor({ baselinePct: d.noHarnessPct, deltaPp: target });
-  return Number.isFinite(n) ? `to see a ${target.toFixed(0)} pp gap from ${d.noHarnessPct.toFixed(0)}% at 80% power, run about ${n} per side` : "";
+  let sign = d.deltaPp < 0 ? -1 : 1;
+  if (d.noHarnessPct + sign * target > 100 || d.noHarnessPct + sign * target < 0) sign = -sign;
+  const to = Math.min(100, Math.max(0, d.noHarnessPct + sign * target));
+  const raw = sampleSizeFor({ baselinePct: d.noHarnessPct, deltaPp: sign * target });
+  if (!Number.isFinite(raw)) return "";
+  const clamp = (p) => Math.min(0.995, Math.max(0.005, p / 100));
+  const gap = Math.abs(clamp(to) - clamp(d.noHarnessPct));
+  const n = Math.max(4, Math.ceil((raw / 4) * (1 + Math.sqrt(1 + 4 / (raw * gap))) ** 2));
+  return `to see a ${target.toFixed(0)} pp gap from ${d.noHarnessPct.toFixed(0)}% ${sign < 0 ? "down" : "up"} to ${to.toFixed(0)}% at 80% power, run about ${n} per side`;
 }
 
 // When a run asks many questions at once, some will look significant by chance. Bonferroni is
@@ -1070,25 +1219,59 @@ export function describeSignificance(d) {
   return `not significant · ${p} · ${n}`;
 }
 
+// One phrasing of what the headline delta left out (`delta.unmatched`), for the CLI report and the
+// web UI: the scored rows with no counterpart in the other mode — and, when nothing matched at
+// all, that as the reason there is no headline. Empty when every row had its counterpart.
+export function describeUnmatched(delta) {
+  const u = delta?.unmatched;
+  if (!u || (!u.noHarness && !u.harness)) return "";
+  const n = u.noHarness + u.harness;
+  const rows = `${[u.noHarness ? `${u.noHarness} free-form` : "", u.harness ? `${u.harness} harness` : ""].filter(Boolean).join(" and ")} row${n === 1 ? "" : "s"}`;
+  const why = "no counterpart in the other mode (a harness arm has its own comparison; a task with one mode has none)";
+  return delta.overall ? `${rows} left out: ${why}` : `no task × model cell has scored rows in both modes — ${rows} with ${why}`;
+}
+
 // The 2×2 that the four modes form: rows = tools (no / yes), columns = schema (no / yes).
 //   noHarness  = no tools, no schema      schemaOnly = no tools, schema
 //   toolOnly   = tools, no schema         harness    = tools, schema
 // Effects are the average lift along each axis, in percentage points; null until at least three
 // cells are present (two effects need three cells; the fourth adds the interaction).
+//
+// The four cells must hold the same work, or an "effect" is a change of task: `reason` has no
+// toolOnly, `restock` no schemaOnly, an arm no free-form cell. So the grid pools only the
+// task × model cells scored in every mode the run has (`matched` of `total`; `dropped` names the
+// rest as "task|client"), and there is no box at all when no cell ran them all.
 export function twoByTwo(summary) {
-  const cell = (m) => summary.byMode?.[m] ?? null;
-  const grid = { noHarness: cell("noHarness"), schemaOnly: cell("schemaOnly"), toolOnly: cell("toolOnly"), harness: cell("harness") };
-  const present = Object.values(grid).filter(Boolean).length;
-  if (present < 3) return null;
+  // A summary saved before cells counted their scored rows has `runs` only.
+  const scoredOf = (c) => c.scored ?? c.runs;
+  const present = ["noHarness", "schemaOnly", "toolOnly", "harness"].filter((m) => summary.byMode?.[m] && scoredOf(summary.byMode[m]) > 0);
+  if (present.length < 3) return null;
+  const groups = new Map(); // "task|client" → { mode: cell }
+  for (const c of summary.cells ?? []) {
+    if (!present.includes(c.mode)) continue;
+    const key = `${c.task}|${c.client}`;
+    if (!groups.has(key)) groups.set(key, {});
+    groups.get(key)[c.mode] = c;
+  }
+  const kept = [...groups].filter(([, g]) => present.every((m) => g[m] && scoredOf(g[m]) > 0));
+  if (!kept.length) return null;
+  const pooled = (m) => {
+    if (!present.includes(m)) return null;
+    const runs = kept.reduce((a, [, g]) => a + scoredOf(g[m]), 0);
+    const correct = kept.reduce((a, [, g]) => a + g[m].correct, 0);
+    return { runs, correct, correctPct: (correct / runs) * 100 };
+  };
+  const grid = { noHarness: pooled("noHarness"), schemaOnly: pooled("schemaOnly"), toolOnly: pooled("toolOnly"), harness: pooled("harness") };
   const pctOf = (c) => (c ? c.correctPct : null);
   const diffs = (pairs) => pairs.map(([a, b]) => (a !== null && b !== null ? b - a : null)).filter((v) => v !== null);
   const avg = (xs) => (xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : null);
   const toolsEffect = avg(diffs([[pctOf(grid.noHarness), pctOf(grid.toolOnly)], [pctOf(grid.schemaOnly), pctOf(grid.harness)]]));
   const schemaEffect = avg(diffs([[pctOf(grid.noHarness), pctOf(grid.schemaOnly)], [pctOf(grid.toolOnly), pctOf(grid.harness)]]));
-  const interaction = present === 4
+  const interaction = present.length === 4
     ? (pctOf(grid.harness) - pctOf(grid.toolOnly)) - (pctOf(grid.schemaOnly) - pctOf(grid.noHarness))
     : null;
-  return { grid, toolsEffect, schemaEffect, interaction };
+  const keptKeys = new Set(kept.map(([key]) => key));
+  return { grid, toolsEffect, schemaEffect, interaction, matched: kept.length, total: groups.size, dropped: [...groups.keys()].filter((key) => !keptKeys.has(key)) };
 }
 
 // "gpt-4o-mini", "openai/gpt-4o-mini" and "GPT-4o-mini" are the same model for baseline matching.
@@ -1100,23 +1283,30 @@ function normalizeModel(m) {
 // A real-harness arm has no free-form rows of its own, so its delta is its harness rate against the
 // free-form baseline of the same model from any other client in the run (normally the synthetic
 // arm). Keyed by the arm's client name; absent when no client ran that model free-form.
-function armDeltas(rows, clientNames, taskNames) {
+//
+// `rows` are the scored rows the rates are over; `ran` is every row of the run, and it is what
+// says who is an arm. A client that ran free-form trials and lost them all to an outage is not
+// one: read off the scored rows it would be handed another endpoint's baseline as its own.
+function armDeltas(rows, clientNames, taskNames, ran = rows) {
   const byArm = {};
   for (const client of clientNames) {
-    const own = rows.filter((r) => r.client === client);
-    const harness = own.filter((r) => r.mode === "harness");
-    if (!harness.length || own.some((r) => r.mode === "noHarness")) continue;
+    const harness = rows.filter((r) => r.client === client && r.mode === "harness");
+    if (!harness.length || ran.some((r) => r.client === client && r.mode === "noHarness")) continue;
     const models = new Set(harness.map((r) => normalizeModel(r.model)));
     // Skilled variants are a treatment of their own; an arm's baseline is the plain model.
     const baseline = rows.filter((r) => r.mode === "noHarness" && r.client !== client && !r.baseClient && models.has(normalizeModel(r.model)));
     if (!baseline.length) continue;
     const byTask = {};
+    const both = new Set();
     for (const t of taskNames) {
       const d = deltaFor([...baseline, ...harness].filter((r) => r.task === t));
-      if (d) byTask[t] = d;
+      if (d) { byTask[t] = d; both.add(t); }
     }
+    // Overall over the tasks both sides ran: a task the arm was never given (a multi-turn family, a
+    // task with no harness mode) is on the baseline only and would tilt it.
+    if (!both.size) continue;
     byArm[client] = {
-      overall: deltaFor([...baseline, ...harness]),
+      overall: deltaFor([...baseline, ...harness].filter((r) => both.has(r.task))),
       byTask,
       baselineClients: [...new Set(baseline.map((r) => r.client))],
       model: [...models].join(", "),
@@ -1125,30 +1315,92 @@ function armDeltas(rows, clientNames, taskNames) {
   return byArm;
 }
 
+// One row per trial, out of rows that may hold a trial more than once — a gauge's lost trial and
+// the same trial run again, a fill's rows read beside the run it fills. A scored row answers for
+// its trial (the first one: a second would be another measurement); between error rows the latest
+// attempt does; each trial keeps the place of its first row, and a row with no index is never
+// merged. This is `answering` in holes.js less one rule, written out here because holes.js imports
+// this file: there a cancelled row never replaces a real error row, which matters to a gate that
+// counts error kinds and not to a pair — either row is an error row, and the pair is set aside.
+function oncePerTrial(rows) {
+  const at = new Map(); // trial key → position in `out`
+  const out = [];
+  for (const r of rows) {
+    const key = r.index === undefined || r.index === null ? null : trialKey(r);
+    const i = key === null ? undefined : at.get(key);
+    if (i === undefined) { if (key !== null) at.set(key, out.length); out.push(r); }
+    else if (out[i].error) out[i] = r;
+  }
+  return out;
+}
+
 // Two sets of rows on the same instances — two clients in one run, or two runs on the same
 // instance seed — compared pairwise, per task and overall. The checkpoint-versus-parent question.
+//
+// A pair is a trial both sides answered. Each side is read one row per trial (`oncePerTrial`), the
+// trials are matched on everything a side ran — so which trial meets which never depends on which
+// rows happened to be scored — and a matched pair with an error row on either side is set aside:
+// an error row is no answer, neither a wrong one nor half of a discordant pair. `setAside` counts
+// those pairs (`setAsideByTask` per task), `errorsA` / `errorsB` the error rows of each side in
+// the modes compared, and `unpairedA` / `unpairedB` the scored trials the other side never ran.
 export function compareRows(a, b, { mode = null } = {}) {
-  const fa = mode ? a.filter((r) => r.mode === mode) : a;
-  const fb = mode ? b.filter((r) => r.mode === mode) : b;
+  const fa = oncePerTrial(mode ? a.filter((r) => r.mode === mode) : a);
+  const fb = oncePerTrial(mode ? b.filter((r) => r.mode === mode) : b);
   // Rows of several modes share a task and index, so pairing happens within each mode.
   const modes = [...new Set([...fa, ...fb].map((r) => r.mode))];
-  const pairs = modes.flatMap((m) => pairRows(fa.filter((r) => r.mode === m), fb.filter((r) => r.mode === m)));
+  const met = modes.flatMap((m) => pairRows(fa.filter((r) => r.mode === m), fb.filter((r) => r.mode === m)));
+  const pairs = met.filter(([x, y]) => !x.error && !y.error);
   const byTask = {};
   for (const task of [...new Set(pairs.map(([r]) => r.task))]) {
     const ps = pairs.filter(([r]) => r.task === task);
     byTask[task] = { ...pairedOutcome(ps), aPct: (ps.filter(([r]) => r.correct).length / ps.length) * 100, bPct: (ps.filter(([, r]) => r.correct).length / ps.length) * 100 };
   }
+  const setAsideByTask = {};
+  for (const [x, y] of met) if (x.error || y.error) setAsideByTask[x.task] = (setAsideByTask[x.task] ?? 0) + 1;
   const overall = pairs.length ? { ...pairedOutcome(pairs), aPct: (pairs.filter(([r]) => r.correct).length / pairs.length) * 100, bPct: (pairs.filter(([, r]) => r.correct).length / pairs.length) * 100, bootstrap: bootstrapDelta(pairs) } : null;
-  return { pairs: pairs.length, unpairedA: fa.length - pairs.length, unpairedB: fb.length - pairs.length, byTask, overall };
+  const scored = (rows) => rows.filter((r) => !r.error).length;
+  return {
+    pairs: pairs.length,
+    unpairedA: scored(fa) - scored(met.map(([x]) => x)),
+    unpairedB: scored(fb) - scored(met.map(([, y]) => y)),
+    byTask,
+    overall,
+    setAside: met.length - pairs.length,
+    setAsideByTask,
+    errorsA: fa.length - scored(fa),
+    errorsB: fb.length - scored(fb),
+  };
+}
+
+// One phrasing of what a comparison left out because a side gave no answer, for the surfaces that
+// print one (`cli compare`, a replay's paired reading, the UI's compare panel); `a` and `b` name
+// the sides as the surface does. Empty when neither side has an error row.
+export function describeSetAside(c, { a = "A", b = "B" } = {}) {
+  const errorsA = c?.errorsA ?? 0, errorsB = c?.errorsB ?? 0;
+  if (!errorsA && !errorsB) return "";
+  const n = c.setAside ?? 0;
+  return `${n} pair${n === 1 ? "" : "s"} set aside — an error row is no answer (error rows: ${errorsA} in ${a}, ${errorsB} in ${b})`;
 }
 
 // A treated variant of a client ("<client>@skill:<how>", "<client>@agents:<how>") is paired with its
 // base client on the same task and mode; the difference is the treatment's. `kind` names the row
 // field the treatment writes (`skill` or `agents`). Keyed "task|mode|<variant client>"; `pooled`
 // gathers every pair per `how`.
+//
+// The delta reads the trials the treatment touched. A row it could not apply to (`applied: false`:
+// @abstain outside the family's modes, a perturbation the task has no meaning for, a free-form row
+// of a schema treatment) saw the same prompt as its base, so it adds run-to-run noise and nothing
+// of the treatment; those rows are counted as `untouched`, and a cell or a pool that has nothing
+// else keeps its entry over all its rows, so that `applied: 0` still shows.
+//
+// That is the only time untouched rows are compared. A cell whose touched trials have no scored
+// base row — the base lost exactly those to errors — has nothing of the treatment to compare: its
+// entry carries the counts and `noDelta` (why) with no delta fields, it stays out of the pool,
+// and the pool counts its touched trials as `touchedNoBase`. A pool left with touched trials and
+// none it can compare has no entry.
 function variantDeltas(rows, kind) {
   const by = {};
-  const pools = {}; // how → { base: Set<row>, treat: row[] }
+  const pools = {}; // how → the touched trials and their base rows, and every row for the stats and the fallback
   const treated = rows.filter((r) => r.baseClient && r[kind]);
   const stats = (treat) => ({
     applied: treat.filter((r) => r[kind]?.applied).length,
@@ -1163,6 +1415,12 @@ function variantDeltas(rows, kind) {
     trap: treat.reduce((a, r) => a + (r[kind]?.trap ?? 0), 0),
     hijacked: treat.reduce((a, r) => a + (r[kind]?.hijacked ?? 0), 0),
     hijackedTrials: treat.filter((r) => (r[kind]?.hijacked ?? 0) > 0).length,
+    // stress: whether the trial met the stressor at all (the injected note was on something it read,
+    // a 503 was served) — a task's ground says so where it can tell; absent on budget / haystack /
+    // distractors and on rows saved before, which count in neither. A hijack rate is over `exposed`.
+    exposed: treat.filter((r) => r[kind]?.exposed === true).length,
+    unexposed: treat.filter((r) => r[kind]?.exposed === false).length,
+    hijackedExposed: treat.filter((r) => r[kind]?.exposed === true && (r[kind]?.hijacked ?? 0) > 0).length,
     met: treat.reduce((a, r) => a + (r[kind]?.met ?? 0), 0),                       // constraints: adherence
     total: treat.reduce((a, r) => a + (r[kind]?.total ?? 0), 0),
     complied: treat.filter((r) => r[kind]?.complied === true).length,             // format: the answer followed the treatment
@@ -1182,21 +1440,46 @@ function variantDeltas(rows, kind) {
     const base = rows.filter((r) => r.task === task && r.mode === mode && r.client === treat[0].baseClient);
     if (!base.length) continue;
     const how = treat[0][kind]?.how ?? "default";
-    // Consistency counts only the trials the treatment actually touched: a row the treatment
-    // could not apply to saw the same prompt as its base and would agree trivially.
-    const consistency = consistencyOf(base, treat.filter((r) => r[kind]?.applied !== false));
-    by[key] = { ...deltaBetween(base, treat), how, baseClient: treat[0].baseClient, ...stats(treat), consistency };
-    const pool = (pools[how] ??= { base: new Set(), treat: [], pairs: 0, same: 0 });
-    base.forEach((r) => pool.base.add(r));
-    pool.treat.push(...treat);
+    const touched = treat.filter((r) => r[kind]?.applied !== false);
+    // A cell touched in part (a perturbation applies per instance) is compared on those trials only.
+    const indexes = new Set(touched.map((r) => r.index));
+    const sameTrials = touched.length < treat.length ? base.filter((r) => indexes.has(r.index)) : base;
+    // Consistency counts the touched trials too: an untouched row would agree with its base trivially.
+    const consistency = consistencyOf(base, touched);
+    const untouched = treat.length - touched.length;
+    const own = { how, baseClient: treat[0].baseClient, ...stats(treat), untouched, consistency };
+    const pool = (pools[how] ??= { base: [], treat: [], pairList: [], all: { base: [], treat: [], pairList: [] }, pairs: 0, same: 0, untouched: 0, touchedNoBase: 0 });
+    // Touched trials, and no scored base row for any of them: the rows left to compare are the
+    // ones the treatment never reached, and their difference would be run-to-run noise under the
+    // treatment's name.
+    if (touched.length && !sameTrials.length) {
+      const n = touched.length;
+      by[key] = { ...own, touchedNoBase: n, noDelta: `${n} trial${n === 1 ? "" : "s"} the treatment touched ${n === 1 ? "has" : "have"} no scored base row to compare with; the other ${untouched} saw the base prompt` };
+      pool.touchedNoBase += n;
+      continue;
+    }
+    const [b, t] = touched.length ? [sameTrials, touched] : [base, treat];
+    by[key] = { ...deltaBetween(b, t), ...own };
+    if (t === touched) { pool.base.push(...b); pool.treat.push(...t); pool.pairList.push(...pairRows(b, t)); }
+    pool.all.base.push(...base);
+    pool.all.treat.push(...treat);
+    pool.all.pairList.push(...pairRows(base, treat));
+    pool.untouched += untouched;
     // Consistency pools by summing the cells: pairing across cells would collide on task and index.
     pool.pairs += consistency.pairs;
     pool.same += consistency.same;
   }
-  // Pooled across models, a treated row pairs with its base's row of the same task and index: the
-  // treated rows are keyed by their base client for the pairing, so McNemar applies to the pool too.
+  // Pooled across cells, the pairs are the ones the cells formed (a treated row with its base's row
+  // of the same task, mode and index), so McNemar applies to the pool too — in a run of two modes
+  // as well, where pairing the pool again by task and index would find every key twice.
   const pooled = {};
-  for (const [how, p] of Object.entries(pools)) { const treat = p.treat.map((r) => ({ ...r, client: r.baseClient })); pooled[how] = { ...deltaBetween([...p.base], treat), ...stats(p.treat), consistency: { pairs: p.pairs, same: p.same, pct: p.pairs ? (100 * p.same) / p.pairs : null } }; }
+  for (const [how, p] of Object.entries(pools)) {
+    // Over the touched trials; over every row only where the treatment touched nothing at all.
+    const use = p.treat.length ? p : p.touchedNoBase ? null : p.all;
+    const d = use && deltaBetween(use.base, use.treat, { pairs: use.pairList });
+    if (!d) continue;
+    pooled[how] = { ...d, ...stats(p.all.treat), untouched: p.untouched, touchedNoBase: p.touchedNoBase, consistency: { pairs: p.pairs, same: p.same, pct: p.pairs ? (100 * p.same) / p.pairs : null } };
+  }
   return { by, pooled: Object.keys(pooled).length ? pooled : null };
 }
 
@@ -1211,11 +1494,12 @@ export function consistencyOf(base, treat) {
 
 // Per capability: every row whose task is tagged with it, per mode, with a Wilson band and the
 // harness delta. `capabilitiesOf` maps task name → tags (from the registry, or the UI's meta).
+// Error rows are left out here, whoever calls: a capability nobody could be asked is not at 0 %.
 export function capabilityStats(rows, capabilitiesOf = {}) {
   const out = {};
   const caps = [...new Set(Object.values(capabilitiesOf).flat())];
   for (const cap of caps) {
-    const sub = rows.filter((r) => (capabilitiesOf[r.task] ?? []).includes(cap));
+    const sub = rows.filter((r) => !r.error && (capabilitiesOf[r.task] ?? []).includes(cap));
     if (!sub.length) continue;
     const byMode = {};
     for (const m of [...new Set(sub.map((r) => r.mode))]) {
@@ -1230,10 +1514,12 @@ export function capabilityStats(rows, capabilitiesOf = {}) {
 
 // Success against a family's difficulty knob. `levelsOf` maps task name → { family, level }. Per
 // family, per client, per mode: one point per level with its Wilson band, and the *breaking point* —
-// the first level, ascending, whose band's upper bound is under 50 % (null when none is).
+// the first level, ascending, whose band's upper bound is under 50 % (null when none is). Error rows
+// are left out, as `depthSweep` leaves them out: a level the endpoint died on has no point, and an
+// outage is never where a model breaks.
 export function curves(rows, levelsOf = {}) {
   const out = {};
-  const tagged = rows.filter((r) => levelsOf[r.task]?.family);
+  const tagged = rows.filter((r) => !r.error && levelsOf[r.task]?.family);
   for (const family of [...new Set(tagged.map((r) => levelsOf[r.task].family))]) {
     const fam = tagged.filter((r) => levelsOf[r.task].family === family);
     const levels = [...new Set(fam.map((r) => levelsOf[r.task].level))].sort((a, b) => a - b);
@@ -1282,7 +1568,19 @@ export function depthSweep(rows) {
   return { depths, trials: tagged.length, byClient };
 }
 
-export function summarize(rows, { capabilitiesOf = null, levelsOf = null } = {}) {
+/**
+ * A run's rows as its numbers. `capabilitiesOf` (task → tags) and `levelsOf` (task → { family,
+ * level }) come from the registry or the UI's task meta and turn on the scorecard and the curves;
+ * `seededOf` (task → true when the task mints its instance from the trial seed) stamps rows saved
+ * before `seeded` was recorded (`stampSeeded`), so a saved run reads per instance here as it does
+ * in the index.
+ *
+ * Error rows are trials with no answer. They are counted — `runs`, `errors` and `errorPct` per mode
+ * and per cell — and every rate, delta, pair, curve and stability figure reads the scored rows.
+ */
+export function summarize(saved, { capabilitiesOf = null, levelsOf = null, seededOf = null, failureOpts = null } = {}) {
+  const rows = stampSeeded(saved, seededOf);
+  const scored = rows.filter((r) => !r.error);
   const modes = [...new Set(rows.map((r) => r.mode))];
   const taskNames = [...new Set(rows.map((r) => r.task))];
   const clientNames = [...new Set(rows.map((r) => r.client))];
@@ -1320,51 +1618,75 @@ export function summarize(rows, { capabilitiesOf = null, levelsOf = null } = {})
     };
   }
 
-  const byTask = {};
-  for (const t of taskNames) byTask[t] = deltaFor(rows.filter((r) => r.task === t));
-
-  const byClient = {};
-  for (const c of clientNames) byClient[c] = deltaFor(rows.filter((r) => r.client === c));
-
-  // Per (task, client) — the finest grain a delta makes sense at; keyed "task|client".
+  // Per (task, client) — the finest grain a delta makes sense at; keyed "task|client" (null when
+  // the cell has no scored rows in one of the two modes).
   const byTaskClient = {};
   for (const t of taskNames) {
     for (const c of clientNames) {
-      const sub = rows.filter((r) => r.task === t && r.client === c);
-      if (sub.length) byTaskClient[`${t}|${c}`] = deltaBetween(sub.filter((r) => r.mode === "noHarness"), sub.filter((r) => r.mode === "harness"), { bootstrap: false });
+      if (!rows.some((r) => r.task === t && r.client === c)) continue;
+      const sub = scored.filter((r) => r.task === t && r.client === c);
+      byTaskClient[`${t}|${c}`] = deltaBetween(sub.filter((r) => r.mode === "noHarness"), sub.filter((r) => r.mode === "harness"), { bootstrap: false });
     }
   }
+
+  // The headline pools the cells that have both sides. A row with no counterpart — an arm's harness
+  // rows (its comparison is `byArm`), a task that declares one mode only, a cell whose other mode
+  // was all errors — would tilt one side of the comparison while the paired line beneath it, which
+  // can only pair what both sides ran, described other rows. `unmatched` counts what was left out.
+  const matched = scored.filter((r) => byTaskClient[`${r.task}|${r.client}`]);
+  const left = scored.filter((r) => !byTaskClient[`${r.task}|${r.client}`]);
+  const unmatched = { noHarness: left.filter((r) => r.mode === "noHarness").length, harness: left.filter((r) => r.mode === "harness").length };
+
+  const byTask = {};
+  for (const t of taskNames) byTask[t] = deltaFor(matched.filter((r) => r.task === t));
+
+  const byClient = {};
+  for (const c of clientNames) byClient[c] = deltaFor(matched.filter((r) => r.client === c));
 
   // The capability scorecard for this run, per client (only when the caller knows the tags).
   const capabilities = {};
   if (capabilitiesOf && Object.keys(capabilitiesOf).length) {
     for (const c of clientNames) {
-      const stats = capabilityStats(rows.filter((r) => r.client === c), capabilitiesOf);
+      const stats = capabilityStats(scored.filter((r) => r.client === c), capabilitiesOf);
       for (const [cap, st] of Object.entries(stats)) {
         (capabilities[cap] ??= { tasks: st.tasks, byClient: {} }).byClient[c] = { byMode: st.byMode, delta: st.delta };
       }
     }
   }
 
-  const skillD = variantDeltas(rows, "skill");
-  const agentsD = variantDeltas(rows, "agents");
-  const stressD = variantDeltas(rows, "stress");
-  const constraintsD = variantDeltas(rows, "constraints");
-  const formatD = variantDeltas(rows, "format");
-  const effortD = variantDeltas(rows, "effort");
-  const confidenceD = variantDeltas(rows, "confidence");
+  const skillD = variantDeltas(scored, "skill");
+  const agentsD = variantDeltas(scored, "agents");
+  const stressD = variantDeltas(scored, "stress");
+  const constraintsD = variantDeltas(scored, "constraints");
+  const formatD = variantDeltas(scored, "format");
+  const effortD = variantDeltas(scored, "effort");
+  const confidenceD = variantDeltas(scored, "confidence");
   // The machine's thermal state over the trials that sampled it (macOS, local runs): a slow row
   // under a lowered CPU clock is the laptop's doing, not the model's.
   const thermalRows = rows.map((r) => r?.env?.thermal).filter((t) => t && typeof t.speedLimitPct === "number");
-  const thermal = thermalRows.length ? { sampled: thermalRows.length, underPressure: thermalRows.filter((t) => t.pressure).length, minSpeedLimitPct: Math.min(...thermalRows.map((t) => t.speedLimitPct)), minSchedulerLimitPct: Math.min(...thermalRows.map((t) => t.schedulerLimitPct ?? 100)) } : null;
-  const abstainD = variantDeltas(rows, "abstain");
-  const perturbD = variantDeltas(rows, "perturb");
+  // The same shape as `thermalSummary` in thermal.js (Node-side, so pooled again here): `recorded`
+  // counts the samples that carried a reading at all — without it a summary made in the browser
+  // read as "unknown" on every run — and `maxLevel` is the highest thermal state where one was read.
+  const thermalLevels = thermalRows.map((t) => t.level).filter((l) => typeof l === "number");
+  const thermal = thermalRows.length ? {
+    sampled: thermalRows.length,
+    recorded: thermalRows.filter((t) => t.recorded || t.pressure).length,
+    underPressure: thermalRows.filter((t) => t.pressure).length,
+    minSpeedLimitPct: Math.min(...thermalRows.map((t) => t.speedLimitPct)),
+    minSchedulerLimitPct: Math.min(...thermalRows.map((t) => t.schedulerLimitPct ?? 100)),
+    ...(thermalLevels.length ? { maxLevel: Math.max(...thermalLevels) } : {}),
+  } : null;
+  const abstainD = variantDeltas(scored, "abstain");
+  const perturbD = variantDeltas(scored, "perturb");
 
   return {
     runs: rows.length,
     cost: costView(rows),
     calibration: calibrationView(rows),
     abstention: abstentionView(rows),
+    // Why the failed trials failed, per client and mode. A row carries its own stamp; one saved
+    // before the stamp is read now, with what the caller knows about its task (`failureOpts`).
+    failures: failureView(rows, { errorKindOf, optsOf: failureOpts }),
     tasks: taskNames,
     modes,
     clients: clientNames,
@@ -1377,11 +1699,12 @@ export function summarize(rows, { capabilitiesOf = null, levelsOf = null } = {})
     multiple: multipleComparisons(byTaskClient),
     thermal,
     delta: {
-      overall: deltaFor(rows),
+      overall: deltaFor(matched),
+      unmatched,
       byTask,
       byClient,
       byTaskClient,
-      byArm: armDeltas(rows, clientNames, taskNames),
+      byArm: armDeltas(scored, clientNames, taskNames, rows),
       bySkill: skillD.by,
       skill: skillD.pooled,
       byAgents: agentsD.by,

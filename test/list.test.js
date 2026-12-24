@@ -20,9 +20,12 @@ function fakeServer(models) {
   });
 }
 
+// The child gets a bare environment, not the developer's shell: `list` asks every hosted route that
+// lists its models for them when it has a key (Gemini, Mistral, xAI), and with the shell's keys
+// inherited every run of the suite made that request.
 function run(env) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [join(root, "src/cli.js"), "list"], { env: { ...process.env, ...env }, cwd: root });
+    const child = spawn(process.execPath, [join(root, "src/cli.js"), "list"], { env: { PATH: process.env.PATH, HOME: process.env.HOME, BENCH_ENV_FILE: "", ...env }, cwd: root });
     let out = "";
     child.stdout.on("data", (d) => { out += d; });
     child.stderr.on("data", (d) => { out += d; });

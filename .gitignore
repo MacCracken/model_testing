@@ -8,6 +8,8 @@ results/
 anchors/
 .env
 .env.*
+# the template every doc says to copy: tracked, unlike the files made from it
+!.env.example
 
 # editor
 .vscode/

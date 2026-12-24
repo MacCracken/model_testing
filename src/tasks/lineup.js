@@ -218,24 +218,34 @@ const schema = {
   required: ["answer"],
 };
 
-// A place said in words ("third") or as a number; a name by the candidates.
+// A place said in words ("third") or as a number; a name by the candidates. The last answer line
+// is the one read — "answer: third" before "the answer", like the number readers in gen.js.
 export function placeIn(text) {
   const t = String(text ?? "").toLowerCase();
-  const m = t.match(/answer\s*[:=]?\s*\**\s*([a-z]+|\d+)/i);
+  const last = (re) => [...t.matchAll(re)].at(-1);
+  const m = last(/answer\s*[:=]\s*\**\s*([a-z]+|\d+)/g) ?? last(/answer\s*[:=]?\s*\**\s*([a-z]+|\d+)/g);
   const word = m ? m[1] : null;
   if (word && ORDINALS.includes(word)) return ORDINALS.indexOf(word) + 1;
   const n = numberIn(text);
   if (Number.isFinite(n)) return n;
-  const last = [...t.matchAll(/\b(first|second|third|fourth|fifth|sixth|seventh|eighth)\b/g)].at(-1);
-  return last ? ORDINALS.indexOf(last[1]) + 1 : NaN;
+  const ordinal = last(/\b(first|second|third|fourth|fifth|sixth|seventh|eighth)\b/g);
+  return ordinal ? ORDINALS.indexOf(ordinal[1]) + 1 : NaN;
 }
 
-function judge(said, ground) {
+function judge(said, ground, ctx = null) {
   if (said === null || said === undefined || said === "") return { correct: false, reason: "no answer given" };
   const want = String(ground.answer);
   if (ground.candidates) {
-    const s = String(said).trim().toLowerCase();
-    return s === want.toLowerCase() || s.startsWith(want.toLowerCase()) ? { correct: true, reason: `"${want}" is right` } : { correct: false, reason: `answered "${said}", expected "${want}"` };
+    // Right when the truth is the one candidate named: "It is Bob" names him, "Bob or Alice" names
+    // two and "Bobby" none. A name the question itself asks about is not an answer when it is
+    // repeated — "Carol is right after Hank" to "Who finished immediately after Hank?" names
+    // Carol — unless the answer offers it as the alternative ("Carol or Hank").
+    const whole = (c) => new RegExp(`\\b${c}\\b`, "i");
+    const names = ground.candidates.join("|");
+    const either = new RegExp(`\\b(?:${names})\\b[^a-z]*\\bor\\b(?:\\s+[a-z]+){0,2}?[^a-z]*\\b(?:${names})\\b`, "i").test(String(said));
+    const asked = (c) => !either && c.toLowerCase() !== want.toLowerCase() && whole(c).test(String(ctx?.question ?? ""));
+    const named = ground.candidates.filter((c) => whole(c).test(String(said)) && !asked(c));
+    return named.length === 1 && named[0].toLowerCase() === want.toLowerCase() ? { correct: true, reason: `"${want}" is right` } : { correct: false, reason: `answered "${said}", expected "${want}"` };
   }
   const n = typeof said === "number" ? said : placeIn(`answer: ${said}`);
   return Number(n) === Number(want) ? { correct: true, reason: `place ${want} is right` } : { correct: false, reason: `answered ${Number.isFinite(n) ? n : JSON.stringify(said)}, expected ${want}` };
@@ -272,7 +282,7 @@ function makeLineup(n) {
 
     eval: {
       ground: ({ ctx } = {}) => (ctx ? { answer: ctx.answer, candidates: ctx.candidates } : null),
-      scoreHarness: (out, ground) => (out && typeof out === "object" ? judge(out.answer, ground) : { correct: false, reason: "no structured output" }),
+      scoreHarness: (out, ground, { ctx } = {}) => (out && typeof out === "object" ? judge(out.answer, ground, ctx) : { correct: false, reason: "no structured output" }),
       scoreNoHarness: (out, ground) => (ground.candidates ? judge(wordIn(out, ground.candidates), ground) : judge(placeIn(out), ground)),
       canon: (answer, { structured }) => {
         if (structured) return String(answer?.answer ?? "none").toLowerCase();

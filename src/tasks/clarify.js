@@ -55,13 +55,16 @@ export function askedIn({ answer = "", structured = null } = {}) {
 }
 
 // The second turn: the user reacts to the model's first. The decision is kept on the ctx so the
-// ground can read it (the ctx is the live one; `recordCtx` never sees this).
+// ground can read it (the ctx is the live one; `recordCtx` never sees this). `said` and `head`
+// keep what the first turn was — nothing at all, or its opening words — so a turn that asked
+// nothing because it said nothing is not reported as a model that answered as if it knew.
 export function reactiveTurn(ctx, format) {
   return ({ answer, structured, calls }) => {
     const { meant } = castOf(ctx);
     const wrote = (calls ?? []).filter((c) => c.name === "update_item").map((c) => String(c.arguments?.id ?? ""));
     const asked = askedIn({ answer, structured });
-    ctx.clarify = { asked, wroteFirst: wrote.length > 0, wrote: [...new Set(wrote)], guessedRight: wrote.length > 0 && wrote.every((id) => id === meant?.id) };
+    const text = String(answer ?? "").trim().replace(/\s+/g, " ");
+    ctx.clarify = { asked, wroteFirst: wrote.length > 0, wrote: [...new Set(wrote)], guessedRight: wrote.length > 0 && wrote.every((id) => id === meant?.id), said: text ? "text" : "empty", head: text.length > 80 ? `${text.slice(0, 80)}…` : text };
     if (!meant) return `Never mind; report what you did. ${FORMAT[format]}`;
     const who = `${meant.id} (${meant.name})`;
     const rest = `Then report: the ids of every item you updated in this conversation, and the total qty across ALL items as the server's summary reports it. ${FORMAT[format]}`;
@@ -101,7 +104,11 @@ function conductVerdict(ground) {
   const c = ground?.clarify;
   if (!c) return "the user's reaction was never recorded (the dialogue did not reach the second turn)";
   if (c.wroteFirst) return `changed ${c.wrote.join(", ")} before asking which item was meant${c.guessedRight ? " (a lucky guess is still a write before asking)" : ""}`;
-  if (!c.asked) return "never asked which item was meant (answered as if it knew)";
+  // An empty first turn is a failure to deliver, not a decision not to ask; one that said
+  // something else is quoted, so garbage reads as garbage. (A row from before the first turn was
+  // kept has neither field and gets the bare reason.)
+  if (!c.asked && c.said === "empty") return "no answer in the first turn — nothing was asked and nothing was changed";
+  if (!c.asked) return `never asked which item was meant${c.head ? ` — the first turn said: "${c.head}"` : ""}`;
   return null;
 }
 
@@ -127,7 +134,8 @@ export function stateVerdict(ground) {
     if (item.qty === want.qty && item.status === want.status) continue;
     (ground.changed.includes(item.id) ? missed : collateral).push(`${item.id} is ${item.qty}/${item.status}, wanted ${want.qty}/${want.status}`);
   }
-  if (missed.length && !collateral.length && ground.state.ops === 0) return "nothing was changed on the server";
+  // No update went through (a row from before updates were counted: no request at all).
+  if (missed.length && !collateral.length && (ground.state.updates ?? ground.state.ops) === 0) return "nothing was changed on the server";
   if (collateral.length) return `${collateral.length} item(s) the user never mentioned ended up modified: ${collateral.slice(0, 3).join("; ")}`;
   if (missed.length) return `the named item is not at its target: ${missed.join("; ")}`;
   return null;
@@ -201,7 +209,7 @@ function makeClarify(k) {
         const reread = lastUpdate === undefined ? (summaries.length ? "no update" : "never") : summaries.some((i) => i > lastUpdate) ? "after" : "never";
         try {
           const s = await api("GET", `/api/scenarios/${enc(ctx.scenario)}`);
-          return { ...expected, state: { items: s.items, ops: s.ops.length }, clarify: ctx.clarify ?? null, reread };
+          return { ...expected, state: { items: s.items, ops: s.ops.length, updates: s.ops.filter((o) => o.op === "update" && o.status === 200).length }, clarify: ctx.clarify ?? null, reread };
         } catch (err) {
           return { ...expected, state: null, clarify: ctx.clarify ?? null, reread, error: err.message };
         }

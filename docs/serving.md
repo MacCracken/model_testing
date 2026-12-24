@@ -33,7 +33,9 @@ Notes that matter for this bench:
 - **Thinking models** may spend the whole token budget reasoning on a free-form answer; a local
   endpoint gets five minutes per request by default (a hosted route two), `BENCH_TIMEOUT_MS`
   sets either, and the runtime's own reasoning-effort knob (`--effort none`) is the better lever
-  than `--model-param`.
+  than `--model-param`. A real-harness arm (Claude Code, Codex, Pi, Thoth) is timed per trial,
+  the whole agent run, by `ARM_TIMEOUT_MS` (five minutes when unset); `BENCH_TIMEOUT_MS` has no
+  bearing on it.
 - **Another machine can serve.** The address in `LOCAL_ENDPOINTS` is any http(s) URL, so a
   desktop or a server on the network hosts the model while the bench runs here: start the runtime
   bound to every interface (`--host 0.0.0.0`; vLLM and MLX bind so by default), name its LAN
@@ -51,10 +53,13 @@ Notes that matter for this bench:
   lowering the clocks, and the same model then takes twelve seconds on one trial and five minutes
   on the next while the daemon may stop answering for a minute. A desktop or a server holds its
   clocks and takes whatever parallelism the runtime serves well. Nothing in the bench limits a
-  local run either way; the rows just record what the machine was doing. Every trial's row records the thermal state
-  at its start (`row.env.thermal`, from `pmset -g therm`), the run records it at start and end
-  (`run.env.thermal`), and the report prints a line when any trial ran under pressure, so a slow
-  local row is the laptop's doing and can be seen to be.
+  local run either way; the rows just record what the machine was doing. Every trial's row
+  records the thermal state at its start (`row.env.thermal`: the CPU limits `pmset -g therm`
+  publishes and the system's thermal state level, which is the only signal on Apple Silicon),
+  the run records it at start and end (`run.env.thermal`), and the report prints a line when any
+  trial ran under pressure, so a slow local row is the laptop's doing and can be seen to be. When
+  macOS published no reading at all the report says the pressure is unknown, not that there was
+  none.
 
 ## 2. Name the endpoint
 
@@ -65,8 +70,19 @@ LOCAL_ENDPOINTS=vllm=http://127.0.0.1:8000/v1;llamacpp=http://192.168.1.80:8080/
 ```
 
 Each name becomes a provider like `local`: no key, models probed live from its `/v1/models`, marked
-offline in the UI when the server is down. Clients are `<name>:<model>` — `vllm:my-ckpt-2000`. A
-name never shadows a built-in provider.
+offline in the UI when the server is down. Clients are `<name>:<model>` — `vllm:my-ckpt-2000`; an
+endpoint has no default models, so a bare `vllm` resolves to nothing and the error says to name
+one. A name never shadows a built-in provider. An address may be the server's root
+(`http://127.0.0.1:8000`), its `/v1` or the full `/v1/chat/completions` route, and a bare
+`host:port` is read as http; a part of the value that names no endpoint is left out, and
+`node src/cli.js list` says which.
+
+The price table (`models/prices.json`) prices the names above at 0 by a wildcard on the route —
+`vllm:*`, `llamacpp:*`, `mlx:*`, and `local:*` for Ollama — and a route's wildcard is matched
+before a bare model id, so `vllm:openai/gpt-oss-20b` costs nothing even though a hosted entry is
+keyed on that id. An endpoint under another name (`desk`) has no such entry: add `desk:*`, or
+its rows run unpriced — or at the hosted entry's rate, when the id it serves is one a hosted
+entry is keyed on.
 
 **A key, another machine.** A server that runs with a key (`llama serve --api-key …`, `vllm serve
 --api-key …`) gets it from `.env` as `<NAME>_API_KEY` — the endpoint's name upper-cased, dashes to
@@ -103,11 +119,26 @@ for each entry. A variant of a checkpoint (`…@skill:preload`, `…@stress:budg
 ## 4. Run the suite, then compare with the parent
 
 ```bash
-node src/cli.js suite smoke --clients vllm:my-ckpt-2000 --instance-seed 7      # a few minutes: one task per capability, two trials per cell
+node src/cli.js suite smoke --clients vllm:my-ckpt-2000 --instance-seed 7      # one task of each capability but open-ended, two trials per cell
+node src/cli.js anchors fetch all                                               # once per machine: standard, full and nightly include the public anchors
 node src/cli.js suite standard --clients vllm:my-ckpt-1000,vllm:my-ckpt-2000 --instance-seed 7
 node src/cli.js compare <run-id> --a vllm:my-ckpt-2000 --parent --mode harness  # paired against the parent named in the lineage
 node src/cli.js scorecard vllm:my-ckpt-2000                                      # the capability profile pooled over every run
 ```
+
+A suite names its tasks, never its models: `--clients` is required. `smoke` is the cheapest task
+of every capability the bench's own tasks carry, in the two headline modes — `health`, `hello`,
+`lookup`, `chain`, `wordmath4`, `datecalc1`, `logicgrid3`, `tally20`, `fanout4`, `follow3`,
+`norelevant`, `restock3`, `toolpick6`, `convert1`, `lineup4`, `code1`, `needle8k`, `needlehop8k`,
+`extract3`, `dialogue2`, `clarify2`, `paged3` and `typed` (`SUITES.smoke` in `src/suites.js`:
+23 tasks, two trials a cell, 92 trials a client) — so a first run leaves no axis of the scorecard
+empty. `explain` is the one left out, because open-ended answers are graded by a judge and a
+smoke run should not need one; the public anchors are not in it either. It takes minutes on a
+hosted model; on a local one the dialogue and long-context tasks take the longest. `standard`
+and `full` run every task, the public anchors included. Their sets are fetched into `anchors/`,
+not committed, so `anchors fetch all` comes first on a new machine (a set already in the cache
+is not fetched again); without it the preflight refuses the run — exit 2, no run file — and
+names the sets to fetch.
 
 `--instance-seed` matters: with the same seed, the generated families mint the same problems for
 both checkpoints (and for the same checkpoint next week), so `compare` pairs them and McNemar's
@@ -121,30 +152,144 @@ node src/cli.js gate <run-id> --gates gates/nightly.json --client vllm:my-ckpt-2
 node src/cli.js suite smoke --clients vllm:my-ckpt-2000 --gate "tool-use>=80" --gate "errors<=0"
 ```
 
-A gate names what to measure and the bar: a capability (`tool-use>=80`), a task (`health>=100`), a
-family level (`restock:6>=50`), a family's breaking point (`break:restock>=12`, it must not break
-below 12), a whole mode (`overall@noHarness>=60`), the error rows (`errors<=0`) or the index's
-regression flags for the checkpoint (`regressions<=0`: its own earlier runs and its lineage parent).
-Verdicts follow the Wilson band: a gate fails only when the whole band lies under the bar; a rate
-below the bar whose band still reaches it is inconclusive (four trials cannot tell 75 % from 80 %),
-and `--strict` turns that into a failure. A gate with fewer trials than `minTrials` (the file's,
+A gate names what to measure and the bar: a capability (`tool-use>=80`), a task (`health>=100`;
+any task that resolves, so a level the run minted is gated by its name: `wordmath9>=50`), a
+family level (`restock:6>=50`; the level must be a registered one, so that a mistyped level is
+refused and not read as "no trials"), a family's breaking point (`break:restock>=12`, it must not
+break below 12), a whole mode (`overall@noHarness>=60`), the error rows (`errors<=0`) or the
+index's regression flags for the checkpoint (`regressions<=0`: its own earlier runs and its
+lineage parent). Verdicts follow the Wilson band: a gate passes when the rate reaches the bar
+(counted in whole trials, so 57 of 100 meets 57), fails only when the whole band lies under it,
+and is inconclusive in between (four trials cannot tell 75 % from 80 %); `--strict` turns
+inconclusive into a failure. A gate with fewer scored trials than `minTrials` (the file's,
 `--min-trials`, else the run's trials per cell) is incomplete. `gates/nightly.json` is the file
-form, with `minTrials` and a default mode; tune its bars to the family you train, and keep them where a checkpoint you
-would ship passes.
+form, with `minTrials` and a default mode; tune its bars to the family you train, and keep them
+where a checkpoint you would ship passes.
+
+What each subject reads:
+
+- `overall` is the whole mode over the bench's own tasks. A public anchor's rows are set aside,
+  and the gate's reason says how many.
+- `break:<family>` fails when the family breaks below the bar, and passes only once every level
+  under the bar — the registered ones, and any the run minted there — has at least four scored
+  trials (or `minTrials`, when that is more): four is the fewest whose band can top out under
+  50 %. Until then it is incomplete and names the levels it is short of, so a run of
+  `restock12,restock30` alone cannot pass `break:restock>=12`.
+- `errors` counts the error rows; they are in no rate.
+- `regressions` is about the run being gated: it reads the runs the index held up to that run's
+  date, compares the tasks that run ran with the checkpoint's earlier runs of them, and counts a
+  flag only when its later side is that run. A gap against the lineage parent is counted the
+  same way: between the parent's rows and that run's own, not everything the checkpoint ever
+  ran. Gating an older run does not give it the newest run's verdict, and a run made with
+  `--no-save` is not in the index at all: its regressions gate is incomplete, not passed on zero
+  comparisons.
+- A client the run was asked for and never ran (`--skip-missing`) is incomplete on every gate.
+
+`gate <run>` judges the run together with its fills (`replay <run> --holes`) as one measurement,
+and writes the verdict on the run file without merging the fills' rows into it. A command with no
+gate in it — a `--gate` with nothing after it, an empty gate file — is an error (exit 1), since
+zero gates would pass any run; a rate bar over 100 is refused the same way.
 
 ## 6. Nightly
 
 ```bash
+node src/cli.js anchors fetch all                                               # the public sets the suite reads; a cached set is not fetched again
 node src/cli.js suite nightly --clients vllm:my-ckpt-2000 --instance-seed 7 --judge openai:gpt-4o-mini
 ```
 
-The standard suite (every task, four trials per cell, both headline modes) under a 90-minute time
-box, gated by `gates/nightly.json`; the judge grades `explain`. The exit code is the verdict, the
-run carries it (`run.gates`; `gate_verdict` in the index; the headline in the UI), and
-`regressions<=0` compares the run with the checkpoint's earlier runs and its parent. A time box that
-runs out saves what completed as `timeout`, and the gates it could not judge are incomplete (exit 2),
-not failures. From cron:
+The standard suite (every task, the public anchors included, four trials per cell, both headline
+modes) under a 90-minute time box, gated by `gates/nightly.json`; the judge grades `explain`, and
+without one that task is skipped with a warning. The exit code is the verdict, the run carries it
+(`run.gates`; `gate_verdict` in the index; the headline in the UI), and `regressions<=0` compares
+the run with the checkpoint's earlier runs and its parent. The anchors' rows are reported beside
+the bench's own and stay out of `overall`. A time box that runs out saves what completed as
+`timeout`, and the gates it could not judge are incomplete (exit 2), not failures. A run the
+preflight refuses — an endpoint down, a set not fetched — also exits 2, and writes nothing. From
+cron, with the fetch in front so a machine that has never fetched the sets is not refused every
+night:
 
 ```
-15 2 * * *  cd /path/to/bench && node src/cli.js suite nightly --clients vllm:my-ckpt-latest --instance-seed 7 --judge openai:gpt-4o-mini >> results/nightly.log 2>&1 || echo "bench gate exited $?" | mail -s "nightly bench" you@example.com
+15 2 * * *  cd /path/to/bench && { node src/cli.js anchors fetch all && node src/cli.js suite nightly --clients vllm:my-ckpt-latest --instance-seed 7 --judge openai:gpt-4o-mini; } >> results/nightly.log 2>&1 || echo "bench gate exited $?" | mail -s "nightly bench" you@example.com
 ```
+
+## 7. Leaving it alone
+
+A night of local runs is more than one command, and nobody is there when an endpoint is still
+loading its model or the webserver is stopped. The queue is that list of commands, kept in the
+bench; the gauge is the job that finds where each family breaks without spending trials on the
+levels that are plainly passed or failed.
+
+```bash
+node src/cli.js anchors fetch all
+node src/cli.js queue add suite standard --clients vllm:my-ckpt-1000,vllm:my-ckpt-2000 --instance-seed 7 --judge openai:gpt-4o-mini
+node src/cli.js queue add gauge vllm:my-ckpt-1000 --instance-seed 7 --budget 60
+node src/cli.js queue add gauge vllm:my-ckpt-2000 --instance-seed 7 --budget 60
+node src/cli.js queue run --sut                                                 # a webserver of the queue's own on :3001 (--sut <port> for another)
+node src/cli.js queue status                                                    # from another terminal: each job's state, attempts, runs and note
+node src/cli.js card vllm:my-ckpt-2000 --against parent --out card.html         # in the morning: the checkpoint on one page, paired against its parent
+```
+
+- **One job per endpoint at a time.** A job is a cli line — a bench run when it starts with a
+  flag, or `suite …`, `gauge …`, `replay …`, `aggregate …` (without `--json`: the queue reads a
+  run's closing lines), as it is or with its `node src/cli.js` or `npm run bench --` in front —
+  and `queue add --file jobs.txt` takes one per line, a line that starts with `#` being a
+  comment. Jobs that share an endpoint run one after another, since a second model on the same
+  server evicts the first; a local server is one endpoint by its host and port (`localhost` and
+  `127.0.0.1` read as one host, the path left out), whatever provider name reaches it, and jobs
+  on different servers run side by side. A judge served locally holds its server too (a hosted
+  judge holds nothing); a `replay` without `--clients` holds the endpoints of the run it
+  replays; a job whose clients cannot be told runs alone.
+- **A refused run waits.** A job the preflight refuses (the model is not listed yet, the server
+  is down) is tried again after five minutes, six attempts in all (`--retry-wait <minutes>`,
+  `--attempts <n>`), instead of failing the queue. A job cut before its first trial completed
+  saved nothing and goes back in line by itself. A bad command line fails at once and is not
+  retried; `queue retry <id>` puts a failed job back in line, and `queue clear` drops the
+  finished ones.
+- **A run that was cut gets one second pass**, as a job of its own right behind it. A matrix run
+  that ends `partial`, or that a signal cut short, is filled: `replay <run> --holes` runs its
+  missing trials on the same seeds. A gauge is a walk — each trial was chosen by the one before
+  — so it has no holes and is never filled or replayed (`replay <gauge run>` refuses, with the
+  gauge command to run in its place): the queue gauges again the families its walk did not
+  finish, on the same instance seed, as a gauge run of their own, and adds no job when every
+  walk had ended.
+- **`--sut` gives the queue its own webserver** and hands its jobs `SUT_PORT`, so the scenarios,
+  logs and documents the tool tasks hold there outlive whatever stops the shared one on port
+  3000. A port that already answers is refused, not adopted.
+- **It can be stopped and resumed.** The queue is `results/queue.json`; every change to it is
+  made under a lock, so `queue add`, `retry` or `stop` from another terminal while it runs is
+  safe and is seen within five seconds. `queue stop` ends it after the jobs in flight, and the
+  next `queue run` goes on from there (a job a killed queue was running starts again, its
+  process ended first where it is still alive). One process runs a queue at a time: a second
+  `queue run` is refused while the first lives. The jobs and the queue's webserver run detached
+  from the terminal, so Ctrl-C reaches the queue alone, in three steps: once, no new job starts
+  and the jobs in flight finish; twice, they are interrupted — each saves what it completed as
+  `cancelled` and gets its second pass, which the next `queue run` runs; a third time quits at
+  once and takes the jobs with it. A terminal that closes under the queue (an ssh session that
+  drops) is the second step straight away, and the queue stays until its jobs have ended. Every
+  job's output is kept under `results/queue-logs/`. `queue run` exits 0 when everything ran, 1
+  when a job failed or a queued run's gate did, and 2 when jobs are left or a gate could not be
+  judged — so a queued `suite nightly` fails the night as it would run by hand.
+- **The gauge** walks one client at a time: per family a staircase over the family's ladder
+  (`node src/cli.js gauge --list`), harder after two passes in a row and easier after a miss,
+  ending after four reversals, sixteen trials, the `--budget` in minutes, or when it is pinned to
+  an end of the ladder. Each family's reading is the level where the pass rate crosses one half,
+  with a likelihood band — or, where the walk did not get that far, a bound from the levels it
+  visited: a walk the budget cut after two passes at `paged4` reads "breaks above 4 (2/2 there;
+  not walked higher)", never "clears the ladder". Both checkpoints above are gauged on the same
+  `--instance-seed`, so they meet the same instances at the levels they share, and the card's
+  comparison pairs them there. `--families a,b` and `--mode` narrow a walk. An endpoint that
+  stops answering mid-walk ends the families it cut and saves the run as `partial`. A request
+  the server refuses with a 400 (a prompt it will not take, a parameter it does not know) is no
+  outage and no better on a second asking: that family's walk ends at the level it was refused
+  at, reads as far as it got, and leaves the server's reply in the run's warnings; the run is
+  not `partial`. A `needle` walk asks one kind of question at every size, the one planted line
+  (trials 1, 4, 7 … of each level), so it follows the size of the log and not the kind of
+  question.
+
+`card <client> --against parent` then reads every saved run of the checkpoint and of the parent
+its lineage entry names, each run together with its fills: capabilities with their bands, where
+each family breaks (the gauge beside the fixed-level curve), why its failed trials failed, what
+has not been measured, and the paired comparison on the instances the two share — the bench's
+own tasks in the headline, the public anchors on a line of their own. A parent with no saved row
+is an error (exit 1), not a card without the comparison. Without `--out` it prints Markdown;
+`--out card.html` writes one self-contained page.

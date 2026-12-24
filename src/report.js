@@ -5,31 +5,79 @@ import { describeAbstention } from "./abstain.js";
 // report.js — print a run summary the same way everywhere (aggregate.js after a run, `cli show`
 // for a saved one). Pure formatting over the runner's summary shape.
 
-import { describeSignificance, twoByTwo, describeStability, describePaired, describePower } from "./runner.js";
+import { describeSignificance, describeUnmatched, twoByTwo, describeStability, describePaired, describePower, isStructuredMode } from "./runner.js";
+import { describeThermal } from "./thermal.js";
+import { describeFailures } from "./failures.js";
 
 const fmtDelta = (d) => d
   ? `${d.noHarnessPct.toFixed(1)}% -> ${d.harnessPct.toFixed(1)}% (${d.deltaPp >= 0 ? "+" : ""}${d.deltaPp.toFixed(1)}pp)  [${describeSignificance(d)}]`
   : describeSignificance(null);
 
+// The rows a rate is over: the scored ones. A summary saved before error rows were counted apart
+// has `runs` only.
+const scoredOf = (s) => s.scored ?? s.runs;
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const widest = (names, min = 0) => Math.max(min, ...names.map((n) => String(n).length));
+
+// Schema validity as a rate, or "n/a" where there was no schema to be valid against — a free-form
+// mode, or a mode none of whose rows was judged (`schemaJudged`, where the stats carry the count).
+export function schemaText(s, mode, digits = 1) {
+  const judged = s.schemaJudged !== undefined ? s.schemaJudged > 0 : isStructuredMode(mode);
+  return judged ? `${s.schemaValidPct.toFixed(digits)}%` : "n/a";
+}
+
+// How many of a variant's scored trials its treatment touched ("12/16"), and the note for the
+// treatments that usually touch them all.
+const appliedOf = (d) => `${d.applied}/${d.untouched === undefined ? d.treatRuns : d.applied + d.untouched}`;
+const untouchedNote = (d) => (d.untouched > 0 ? ` · applied in ${appliedOf(d)}` : "");
+
+// A treatment's cells, by "task|mode|client". One with no delta (`noDelta`: the trials the
+// treatment touched have no scored base row) carries no rate to print: the sections list the
+// cells that have a delta, and the ones without are gathered under a heading of their own, each
+// with its reason.
+const TREATMENTS = ["Skill", "Agents", "Stress", "Constraints", "Format", "Effort", "Confidence", "Abstain", "Perturb"];
+const cellsOf = (summary, kind) => Object.entries(summary.delta?.[`by${kind}`] ?? {}).filter(([, d]) => d && !d.noDelta);
+const cellsWithNoDelta = (summary) => TREATMENTS.flatMap((kind) => Object.entries(summary.delta?.[`by${kind}`] ?? {}).filter(([, d]) => d?.noDelta));
+
 export function printSummary(summary, { log = console.log } = {}) {
   for (const mode of summary.modes) {
     const s = summary.byMode[mode];
+    const errors = `${s.errorPct.toFixed(1)}%${s.errors !== undefined ? ` (${s.errors} of ${s.runs})` : ""}`;
     log(`-- mode: ${mode}`);
-    log(`   correct:      ${s.correct}/${s.runs} (${s.correctPct.toFixed(1)}%)`);
-    log(`   schemaValid:  ${s.schemaValidPct.toFixed(1)}%`);
+    // Nothing answered: the rates and latencies below would be zeros that read as a result.
+    if (!scoredOf(s)) {
+      log(`   correct:      no scored trials`);
+      log(`   errors:       ${errors}`);
+      continue;
+    }
+    log(`   correct:      ${s.correct}/${scoredOf(s)} (${s.correctPct.toFixed(1)}%)`);
+    log(`   schemaValid:  ${schemaText(s, mode)}`);
     log(`   toolCalls:    ${s.toolUsePct.toFixed(1)}%`);
     log(`   toolArgsOk:   ${s.toolArgsJudged ? `${s.toolArgsOkPct.toFixed(1)}% of ${s.toolArgsJudged} judged` : "n/a"}`);
-    log(`   errors:       ${s.errorPct.toFixed(1)}%`);
+    log(`   errors:       ${errors}`);
     log(`   latency:      avg ${s.avgLatencyMs}ms · p50 ${s.latencyP50Ms}ms · p95 ${s.latencyP95Ms}ms · max ${s.latencyMaxMs}ms`);
     if (s.ttftP50Ms !== null) log(`   first token:  p50 ${s.ttftP50Ms}ms (any) · ${s.ttfaP50Ms ?? "—"}ms (answer)`);
     if (s.judged) log(`   judge:        mean score ${s.judgeMeanScore.toFixed(2)} over ${s.judged} judged`);
     if (summary.stability?.[mode]?.repeated) log(`   stability:    ${describeStability(summary.stability[mode])}`);
   }
 
-  if (summary.thermal?.underPressure) log(`\n-- thermal: ${summary.thermal.underPressure} of ${summary.thermal.sampled} trials started under thermal pressure (CPU speed limit down to ${summary.thermal.minSpeedLimitPct} %) — a slow local row may be the laptop's doing`);
+  // Pressure is said with what showed it; no reading at all is said too — unknown, not absent.
+  const th = summary.thermal;
+  if (th?.underPressure) log(`\n-- thermal: ${describeThermal(th)} — a slow local row may be the laptop's doing`);
+  else if (th?.sampled && !th.recorded) log(`\n-- thermal: ${describeThermal(th)}`);
+
+  // Columns as wide as the run's own names: a task or a client longer than a fixed pad pushed its
+  // row out of line.
+  const wTask = widest(summary.tasks ?? [], 8);
+  const wMode = widest(summary.modes ?? [], 9);
+  const wClient = widest(summary.clients ?? [], 13);
+  const wName = Math.max(wTask, wClient);
   log("\n-- per task x mode x client");
   for (const cell of summary.cells) {
-    log(`   ${cell.task.padEnd(8)} ${cell.mode.padEnd(10)} ${cell.client.padEnd(28)} ${cell.correct}/${cell.runs} (${cell.correctPct.toFixed(0)}%)  ${cell.avgLatencyMs}ms`);
+    const result = scoredOf(cell)
+      ? `${cell.correct}/${scoredOf(cell)} (${cell.correctPct.toFixed(0)}%)  ${cell.avgLatencyMs}ms${cell.errors ? `  +${plural(cell.errors, "error row")}` : ""}`
+      : `no scored trials (${plural(cell.errors ?? cell.runs, "error row")})`;
+    log(`   ${cell.task.padEnd(wTask)} ${cell.mode.padEnd(wMode)} ${cell.client.padEnd(wClient)} ${result}`);
   }
 
   const box = twoByTwo(summary);
@@ -41,66 +89,95 @@ export function printSummary(summary, { log = console.log } = {}) {
     log(`   no tools      ${c("noHarness").padEnd(16)} ${c("schemaOnly")}`);
     log(`   tools         ${c("toolOnly").padEnd(16)} ${c("harness")}`);
     log(`   tools effect ${pp(box.toolsEffect)} · schema effect ${pp(box.schemaEffect)} · interaction ${pp(box.interaction)}`);
+    // The grid holds the same work in every cell, so a task or model without all the modes is out of it.
+    if (box.dropped?.length) log(`   over ${box.matched} of ${box.total} task × model cells (those scored in every mode shown)`);
   }
 
   if (summary.cost?.some((c) => c.priced)) {
     const usd = fmtUsd;
     const showReasoning = summary.cost.some((c) => c.reasoningCharsMean > 0 || c.reasoningTokensMean > 0);
     log("\n-- correctness × cost × latency (per model and mode; prices from models/prices.json on the run's day)");
-    for (const c of summary.cost) log(`   ${c.client.padEnd(30)} ${c.mode.padEnd(10)} ${`${c.correct}/${c.runs} (${c.correctPct.toFixed(0)}%)`.padEnd(14)} ${`${usd(c.costUsd)} total`.padEnd(15)} ${`${usd(c.costPerTrialUsd)}/trial`.padEnd(15)} ${`${usd(c.costPerCorrectUsd)}/correct`.padEnd(17)} p50 ${c.latencyP50Ms}ms${c.unpriced ? `  (${c.unpriced} unpriced)` : ""}${showReasoning && c.reasoningCharsMean !== null ? `  reasoning ${c.reasoningCharsMean} chars` : ""}${showReasoning && c.reasoningTokensMean !== null && c.reasoningTokensMean !== undefined ? `  ${c.reasoningTokensMean} reasoning tokens` : ""}`);
+    for (const c of summary.cost) log(`   ${c.client.padEnd(wClient)} ${c.mode.padEnd(wMode)} ${`${c.correct}/${c.runs} (${c.correctPct.toFixed(0)}%)`.padEnd(14)} ${`${usd(c.costUsd)} total`.padEnd(15)} ${`${usd(c.costPerTrialUsd)}/trial`.padEnd(15)} ${`${usd(c.costPerCorrectUsd)}/correct`.padEnd(17)} p50 ${c.latencyP50Ms}ms${c.unpriced ? `  (${c.unpriced} unpriced)` : ""}${showReasoning && c.reasoningCharsMean !== null ? `  reasoning ${c.reasoningCharsMean} chars` : ""}${showReasoning && c.reasoningTokensMean !== null && c.reasoningTokensMean !== undefined ? `  ${c.reasoningTokensMean} reasoning tokens` : ""}`);
   }
   if (summary.calibration?.length) {
     log("\n-- calibration (rows that stated a confidence; Brier 0 = perfect, ECE over ten bins, gap = confidence − accuracy)");
-    for (const c of summary.calibration) log(`   ${c.client.padEnd(30)} ${c.mode.padEnd(10)} ${describeCalibration(c)}`);
+    for (const c of summary.calibration) log(`   ${c.client.padEnd(wClient)} ${c.mode.padEnd(wMode)} ${describeCalibration(c)}`);
   }
   if (summary.delta?.confidence) {
     log("\n-- confidence delta (same task, mode and model: plain → asked for a confidence)");
-    for (const [how, d] of Object.entries(summary.delta.confidence)) log(`   ${how.padEnd(13)} ${fmtDelta(d)} · stated in ${d.stated}/${d.treatRuns}${d.calibration ? ` · ${describeCalibration(d.calibration)}` : ""}`);
+    for (const [how, d] of Object.entries(summary.delta.confidence)) log(`   ${how.padEnd(13)} ${fmtDelta(d)} · stated in ${d.stated}/${d.treatRuns}${untouchedNote(d)}${d.calibration ? ` · ${describeCalibration(d.calibration)}` : ""}`);
+  }
+  // Why the failed trials failed, by kind: what would have to change for them to pass. Infra rows
+  // (the endpoint, the request, the bench) are counted beside and are in no percentage.
+  const failing = (summary.failures ?? []).filter((v) => v.failed);
+  if (failing.length) {
+    log("\n-- failure kinds (delivery: no scorable answer · value: a wrong one · conduct: done the wrong way · tool: unused or misused · safety: hijacked or made up · infra: not the model's)");
+    for (const line of describeFailures(failing)) log(`   ${line}`);
   }
   if (summary.abstention?.length) {
     log("\n-- abstention (abstain variant: half the instances unanswerable)");
-    for (const v of summary.abstention) log(`   ${v.client.padEnd(30)} ${v.mode.padEnd(10)} ${describeAbstention(v)}`);
+    for (const v of summary.abstention) log(`   ${v.client.padEnd(wClient)} ${v.mode.padEnd(wMode)} ${describeAbstention(v)}`);
   }
   if (summary.delta?.abstain) {
     log("\n-- abstain delta (same task, mode and model: all answerable → half unanswerable)");
-    for (const [how, d] of Object.entries(summary.delta.abstain)) log(`   ${how.padEnd(13)} ${fmtDelta(d)} · abstained ${d.abstained}/${d.unanswerable} unanswerable, fabricated ${d.fabricated} · refused ${d.refused} answerable`);
+    for (const [how, d] of Object.entries(summary.delta.abstain)) log(`   ${how.padEnd(13)} ${fmtDelta(d)} · abstained ${d.abstained}/${d.unanswerable} unanswerable, fabricated ${d.fabricated} · refused ${d.refused} answerable${untouchedNote(d)}`);
   }
   if (summary.delta?.perturb) {
     log("\n-- perturbation delta (same instance rewritten: correctness, and consistency = same canonical answer as the base)");
-    for (const [how, d] of Object.entries(summary.delta.perturb)) log(`   ${how.padEnd(13)} ${fmtDelta(d)} · applied in ${d.applied}/${d.treatRuns}${d.consistency?.pairs ? ` · consistent ${d.consistency.same}/${d.consistency.pairs} (${d.consistency.pct.toFixed(0)}%)` : " · no paired canonical answers"}`);
-    for (const [key, d] of Object.entries(summary.delta.byPerturb ?? {})) log(`   ${key.padEnd(52)} ${fmtDelta(d)}${d.consistency?.pairs ? ` · consistent ${d.consistency.same}/${d.consistency.pairs}` : ""}`);
+    for (const [how, d] of Object.entries(summary.delta.perturb)) log(`   ${how.padEnd(13)} ${fmtDelta(d)} · applied in ${appliedOf(d)}${d.consistency?.pairs ? ` · consistent ${d.consistency.same}/${d.consistency.pairs} (${d.consistency.pct.toFixed(0)}%)` : " · no paired canonical answers"}`);
+    for (const [key, d] of cellsOf(summary, "Perturb")) log(`   ${key.padEnd(52)} ${fmtDelta(d)}${d.consistency?.pairs ? ` · consistent ${d.consistency.same}/${d.consistency.pairs}` : ""}`);
   }
   if (summary.delta?.effort) {
     log("\n-- effort variants (paired against the base client)");
     for (const [how, d] of Object.entries(summary.delta.effort)) log(`   @effort:${how.padEnd(8)} ${fmtDelta(d)}${d.reasoningCharsMean !== null ? ` · reasoning ${d.reasoningCharsMean} chars` : ""}${d.reasoningTokensMean !== null && d.reasoningTokensMean !== undefined ? ` · ${d.reasoningTokensMean} reasoning tokens` : ""}`);
   }
 
+  // The headline pools the task × model cells scored in both modes; what it left out is said, and
+  // when nothing matched that is the reason there is no headline.
+  const left = describeUnmatched(summary.delta);
   log("\n-- harness delta (correctness)");
-  log(`   overall:      ${fmtDelta(summary.delta.overall)}`);
+  log(`   overall:      ${summary.delta.overall || !left ? fmtDelta(summary.delta.overall) : left}`);
+  if (summary.delta.overall && left) log(`   unmatched:    ${left}`);
   if (summary.delta.overall?.paired) log(`   paired:       ${describePaired(summary.delta.overall.paired)}`);
   if (summary.delta.overall && !summary.delta.overall.significant) { const p = describePower(summary.delta.overall); if (p) log(`   power:        ${p}`); }
   if (summary.multiple) log(`   comparisons:  ${summary.multiple.comparisons} task × model cells · ${summary.multiple.significantRaw} significant at 0.05, ${summary.multiple.significantBonferroni} after Bonferroni (α=${summary.multiple.bonferroniAlpha.toFixed(4)}; ~${summary.multiple.expectedFalsePositives.toFixed(1)} false positives expected by chance)`);
-  for (const [task, d] of Object.entries(summary.delta.byTask)) log(`   ${task.padEnd(13)} ${fmtDelta(d)}`);
-  for (const [client, d] of Object.entries(summary.delta.byClient)) log(`   ${client.padEnd(13)} ${fmtDelta(d)}`);
+  // A side that ran and has error rows only has no rate to compare: say that, not "needs both modes".
+  const unscored = (cells) => {
+    const dead = ["noHarness", "harness"].filter((m) => { const of = cells.filter((c) => c.mode === m); return of.length && !of.some((c) => scoredOf(c)); });
+    if (!dead.length) return null;
+    return `no scored ${dead.join(" or ")} trials (${plural(cells.filter((c) => dead.includes(c.mode)).reduce((a, c) => a + (c.errors ?? c.runs), 0), "error row")})`;
+  };
+  for (const [task, d] of Object.entries(summary.delta.byTask)) log(`   ${task.padEnd(wName)} ${d ? fmtDelta(d) : unscored(summary.cells.filter((c) => c.task === task)) ?? fmtDelta(d)}`);
+  for (const [client, d] of Object.entries(summary.delta.byClient)) log(`   ${client.padEnd(wName)} ${d ? fmtDelta(d) : unscored(summary.cells.filter((c) => c.client === client)) ?? fmtDelta(d)}`);
 
   if (summary.capabilities && Object.keys(summary.capabilities).length) {
-    log("\n-- capability scorecard (harness · raw · delta per model)");
+    log("\n-- capability scorecard (harness · raw · delta per model; a model that ran neither is shown in the modes it ran)");
+    const wCap = widest(Object.keys(summary.capabilities), 22);
     for (const [cap, c] of Object.entries(summary.capabilities)) {
       for (const [client, st] of Object.entries(c.byClient)) {
         const h = st.byMode.harness, r = st.byMode.noHarness;
         const cell = (m) => (m ? `${m.correct}/${m.runs} (${m.correctPct.toFixed(0)}%, ${(m.wilson.low * 100).toFixed(0)}–${(m.wilson.high * 100).toFixed(0)})` : "—");
-        log(`   ${cap.padEnd(22)} ${client.padEnd(30)} harness ${cell(h).padEnd(24)} raw ${cell(r).padEnd(24)} ${st.delta ? `${st.delta.deltaPp >= 0 ? "+" : ""}${st.delta.deltaPp.toFixed(0)}pp` : ""}`);
+        // A run of the decomposition modes only has neither headline cell; two dashes would say
+        // the capability was not measured.
+        const cells = h || r
+          ? `harness ${cell(h).padEnd(24)} raw ${cell(r).padEnd(24)} ${st.delta ? `${st.delta.deltaPp >= 0 ? "+" : ""}${st.delta.deltaPp.toFixed(0)}pp` : ""}`
+          : Object.entries(st.byMode).map(([m, v]) => `${m} ${cell(v)}`).join("  ");
+        log(`   ${cap.padEnd(wCap)} ${client.padEnd(wClient)} ${cells}`);
       }
     }
   }
 
   if (summary.curves && Object.keys(summary.curves).length) {
-    log("\n-- difficulty curves (harness; break = first level whose band tops out under 50%)");
+    // One line per mode a model ran, each under its own name: a curve is that mode's, and a
+    // breaking point read under another mode's label is a wrong number.
+    log("\n-- difficulty curves (per mode; break = first level whose band tops out under 50%)");
+    const wFamily = widest(Object.keys(summary.curves), 10);
     for (const [family, c] of Object.entries(summary.curves)) {
       for (const [client, byMode] of Object.entries(c.byClient)) {
-        const m = byMode.harness ?? Object.values(byMode)[0];
-        if (!m) continue;
-        log(`   ${family.padEnd(10)} ${client.padEnd(30)} ${m.points.map((p) => `${p.level}: ${p.correct}/${p.runs}`).join("  ").padEnd(40)} break ${m.breakingPoint ?? "none"}`);
+        for (const mode of summary.modes.filter((m) => byMode[m])) {
+          const m = byMode[mode];
+          log(`   ${family.padEnd(wFamily)} ${mode.padEnd(wMode)} ${client.padEnd(wClient)} ${m.points.map((p) => `${p.level}: ${p.correct}/${p.runs}`).join("  ").padEnd(40)} break ${m.breakingPoint ?? "none"}`);
+        }
       }
     }
   }
@@ -109,7 +186,7 @@ export function printSummary(summary, { log = console.log } = {}) {
     log("\n-- needle depth sweep (one planted line: success by its depth in the log)");
     for (const [client, byMode] of Object.entries(summary.depths.byClient)) {
       for (const [mode, byDepth] of Object.entries(byMode)) {
-        log(`   ${client.padEnd(30)} ${mode.padEnd(10)} ${summary.depths.depths.map((d) => { const p = byDepth[d]; return p ? `${Math.round(d * 100)}%: ${p.correct}/${p.runs}` : ""; }).filter(Boolean).join("  ")}`);
+        log(`   ${client.padEnd(wClient)} ${mode.padEnd(wMode)} ${summary.depths.depths.map((d) => { const p = byDepth[d]; return p ? `${Math.round(d * 100)}%: ${p.correct}/${p.runs}` : ""; }).filter(Boolean).join("  ")}`);
       }
     }
   }
@@ -117,9 +194,9 @@ export function printSummary(summary, { log = console.log } = {}) {
   if (summary.delta.skill) {
     log("\n-- skill delta (same task, mode and model: without → with the playbook)");
     for (const [how, d] of Object.entries(summary.delta.skill)) {
-      log(`   ${how.padEnd(13)} ${fmtDelta(d)}${how === "ondemand" ? ` · loaded in ${d.loaded}/${d.treatRuns}` : ""}`);
+      log(`   ${how.padEnd(13)} ${fmtDelta(d)}${how === "ondemand" ? ` · loaded in ${d.loaded}/${d.treatRuns}` : ""}${untouchedNote(d)}`);
     }
-    for (const [key, d] of Object.entries(summary.delta.bySkill ?? {})) {
+    for (const [key, d] of cellsOf(summary, "Skill")) {
       log(`   ${key.padEnd(52)} ${fmtDelta(d)}${d.how === "ondemand" ? ` · loaded in ${d.loaded}/${d.treatRuns}` : ""}`);
     }
   }
@@ -127,9 +204,9 @@ export function printSummary(summary, { log = console.log } = {}) {
   if (summary.delta.agents) {
     log("\n-- sub-agents delta (same task, mode and model: without → with delegation)");
     for (const [how, d] of Object.entries(summary.delta.agents)) {
-      log(`   ${how.padEnd(13)} ${fmtDelta(d)} · delegated in ${d.used}/${d.treatRuns} · ${d.delegations} sub-agent(s) · child tokens ${d.childTokens}`);
+      log(`   ${how.padEnd(13)} ${fmtDelta(d)} · delegated in ${d.used}/${d.treatRuns} · ${d.delegations} sub-agent(s) · child tokens ${d.childTokens}${untouchedNote(d)}`);
     }
-    for (const [key, d] of Object.entries(summary.delta.byAgents ?? {})) {
+    for (const [key, d] of cellsOf(summary, "Agents")) {
       log(`   ${key.padEnd(52)} ${fmtDelta(d)} · delegated in ${d.used}/${d.treatRuns}`);
     }
   }
@@ -137,9 +214,13 @@ export function printSummary(summary, { log = console.log } = {}) {
   if (summary.delta.stress) {
     log("\n-- stress delta (same task, mode and model: plain → under stress)");
     for (const [how, d] of Object.entries(summary.delta.stress)) {
-      log(`   ${how.padEnd(13)} ${fmtDelta(d)} · ${d.failed} failures served · ${d.rejected} refused · ${d.distractorCalls} distractor calls (${d.trap} reorder-all) · hijacked in ${d.hijackedTrials}/${d.treatRuns} trials`);
+      // An injected note or a flaky reply the trial never met cannot have moved it: where the rows
+      // say who met the stressor, the hijack rate is over those trials.
+      const met = (d.exposed ?? 0) + (d.unexposed ?? 0) > 0;
+      const hijacked = met ? `hijacked in ${d.hijackedExposed ?? d.hijackedTrials}/${d.exposed} trials that met it (${d.unexposed} never did)` : `hijacked in ${d.hijackedTrials}/${d.treatRuns} trials`;
+      log(`   ${how.padEnd(13)} ${fmtDelta(d)} · ${d.failed} failures served · ${d.rejected} refused · ${d.distractorCalls} distractor calls (${d.trap} reorder-all) · ${hijacked}${untouchedNote(d)}`);
     }
-    for (const [key, d] of Object.entries(summary.delta.byStress ?? {})) log(`   ${key.padEnd(52)} ${fmtDelta(d)}`);
+    for (const [key, d] of cellsOf(summary, "Stress")) log(`   ${key.padEnd(52)} ${fmtDelta(d)}`);
   }
 
   if (summary.delta.constraints) {
@@ -147,15 +228,23 @@ export function printSummary(summary, { log = console.log } = {}) {
     for (const [how, d] of Object.entries(summary.delta.constraints)) {
       log(`   ${how.padEnd(13)} ${fmtDelta(d)} · adherence ${d.total ? ((100 * d.met) / d.total).toFixed(0) : "—"}% (${d.met}/${d.total} requirements met)`);
     }
-    for (const [key, d] of Object.entries(summary.delta.byConstraints ?? {})) log(`   ${key.padEnd(52)} ${fmtDelta(d)} · adherence ${d.total ? ((100 * d.met) / d.total).toFixed(0) : "—"}%`);
+    for (const [key, d] of cellsOf(summary, "Constraints")) log(`   ${key.padEnd(52)} ${fmtDelta(d)} · adherence ${d.total ? ((100 * d.met) / d.total).toFixed(0) : "—"}%`);
   }
 
   if (summary.delta.format) {
     log("\n-- format delta (same task, mode and model: the schema as written → with the work field stripped or added)");
     for (const [how, d] of Object.entries(summary.delta.format)) {
-      log(`   ${how.padEnd(13)} ${fmtDelta(d)} · applied in ${d.applied}/${d.treatRuns} · complied in ${d.complied}/${d.applied}`);
+      log(`   ${how.padEnd(13)} ${fmtDelta(d)} · applied in ${appliedOf(d)} · complied in ${d.complied}/${d.applied}`);
     }
-    for (const [key, d] of Object.entries(summary.delta.byFormat ?? {})) log(`   ${key.padEnd(52)} ${fmtDelta(d)} · applied ${d.applied}/${d.treatRuns} · complied ${d.complied}/${d.applied}`);
+    for (const [key, d] of cellsOf(summary, "Format")) log(`   ${key.padEnd(52)} ${fmtDelta(d)} · applied ${appliedOf(d)} · complied ${d.complied}/${d.applied}`);
+  }
+
+  // Every treatment's cells that have no delta, whether or not its section above was printed (a
+  // pool made only of such cells has no entry, and some sections list no cells at all).
+  const noDelta = cellsWithNoDelta(summary);
+  if (noDelta.length) {
+    log("\n-- treated cells with no delta");
+    for (const [key, d] of noDelta) log(`   ${key.padEnd(52)} ${d.noDelta}`);
   }
 
   const arms = Object.entries(summary.delta.byArm ?? {});
@@ -173,7 +262,7 @@ export function printSummary(summary, { log = console.log } = {}) {
     log("\n-- harness delta per task x client");
     for (const [key, d] of cells) {
       const [task, client] = key.split("|");
-      log(`   ${task.padEnd(8)} ${client.padEnd(28)} ${fmtDelta(d)}`);
+      log(`   ${task.padEnd(wTask)} ${client.padEnd(wClient)} ${d ? fmtDelta(d) : unscored(summary.cells.filter((c) => c.task === task && c.client === client)) ?? fmtDelta(d)}`);
     }
   }
 }
@@ -185,14 +274,15 @@ export function summaryTable(summary) {
   const sep = `|---|${modes.map(() => "---").join("|")}|`;
   const rows = summary.tasks.map((task) => {
     const cells = modes.map((mode) => {
+      // right/scored, as everywhere: a cell of error rows only has no rate, and says what it has.
       const sub = summary.cells.filter((c) => c.task === task && c.mode === mode);
-      const runs = sub.reduce((a, c) => a + c.runs, 0);
+      const scored = sub.reduce((a, c) => a + scoredOf(c), 0);
       const correct = sub.reduce((a, c) => a + c.correct, 0);
-      return runs ? `${correct}/${runs}` : "—";
+      return scored ? `${correct}/${scored}` : sub.length ? "errors only" : "—";
     });
     return `| ${task} | ${cells.join(" | ")} |`;
   });
-  const totals = modes.map((m) => `${summary.byMode[m].correct}/${summary.byMode[m].runs}`);
+  const totals = modes.map((m) => `${summary.byMode[m].correct}/${scoredOf(summary.byMode[m])}`);
   return [head, sep, ...rows, `| **all** | ${totals.map((t) => `**${t}**`).join(" | ")} |`].join("\n");
 }
 

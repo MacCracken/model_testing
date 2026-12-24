@@ -4,11 +4,14 @@
 // An unattended run once wrote 152 error rows in three seconds against a model that had left the
 // server, and three whole runs against a daemon that was down for ninety minutes. None of that says
 // anything about a model, so a run now asks first — each model's endpoint (listed, and a plain
-// request comes back) and the webserver when a selected task runs against it — and refuses to start
-// on a no. Mid-run the same checks tell an outage from a model's failures (see `runMatrix`). Node
+// request comes back), the webserver when a selected task runs against it, and the local copy of
+// every public set a selected anchor task reads — and refuses to start on a no. Mid-run the same
+// endpoint and webserver checks tell an outage from a model's failures (see `runMatrix`). Node
 // only: the runner is served to the browser and takes these as functions.
 
+import { existsSync } from "node:fs";
 import { pingClient } from "./probe.js";
+import { SOURCES, cachePath, metaPath } from "./anchors.js";
 import { resolveClients, probeLocalModels, PROVIDERS } from "./providers/index.js";
 import { BASE } from "./tasks/util.js";
 
@@ -41,9 +44,25 @@ export async function checkServer({ base = BASE, timeoutMs = 3000, fetchImpl = f
   }
 }
 
-// Every distinct endpoint of the run, and the webserver when a selected task needs it, asked at
-// once. → { ok, checked: [{ what, ok, note }], problems: [string] }.
-export async function preflight({ clients = [], tasks = [] } = {}, { checkClient = checkClientWith(), server = checkServer } = {}) {
+// A public anchor task (`source: "public"`, named for its set) reads the set from `anchors/`,
+// which is gitignored: on a fresh checkout nothing is there, the task's setup throws, and every
+// one of its trials is an error row — enough to fail `errors <= 0` in the nightly gates whatever
+// the checkpoint did. The same test `loadAnchor` makes, without reading the set.
+export const anchorCached = (name) => existsSync(metaPath(name)) && existsSync(cachePath(name, "items"));
+
+// One verdict for the selected anchors together, or null when no selected task is one.
+export function checkAnchors(tasks, { cached = anchorCached } = {}) {
+  const sets = (tasks ?? []).filter((t) => t?.source === "public" && SOURCES[t.name]).map((t) => t.name);
+  if (!sets.length) return null;
+  const missing = sets.filter((name) => !cached(name));
+  return missing.length
+    ? { what: "the anchors cache", ok: false, sets, missing, note: `${missing.join(", ")} not fetched — run: node src/cli.js anchors fetch ${missing.join(",")}` }
+    : { what: "the anchors cache", ok: true, sets, missing, note: `${sets.join(", ")} fetched` };
+}
+
+// Every distinct endpoint of the run, the webserver when a selected task needs it, and the cached
+// set of each selected anchor, asked at once. → { ok, checked: [{ what, ok, note }], problems: [string] }.
+export async function preflight({ clients = [], tasks = [] } = {}, { checkClient = checkClientWith(), server = checkServer, cached = anchorCached } = {}) {
   const seen = new Map();
   for (const c of clients) {
     const key = c?.baseName ?? c?.name;
@@ -52,7 +71,8 @@ export async function preflight({ clients = [], tasks = [] } = {}, { checkClient
   const jobs = [...seen.entries()].map(async ([what, c]) => ({ what, ...(await checkClient(c)) }));
   const needy = tasks.filter((t) => t.server).map((t) => t.name);
   if (needy.length) jobs.push(server().then((v) => ({ what: "the webserver", needs: needy, ...v })));
-  const checked = await Promise.all(jobs);
+  const anchors = checkAnchors(tasks, { cached });
+  const checked = [...(await Promise.all(jobs)), ...(anchors ? [anchors] : [])];
   // A client names itself in its own errors; the problem line says it once.
   const said = (c) => (String(c.note).startsWith(`${c.what}: `) ? String(c.note).slice(c.what.length + 2) : c.note);
   const problems = checked.filter((c) => !c.ok).map((c) => `${c.what}: ${said(c)}${c.needs ? ` — needed by ${c.needs.slice(0, 6).join(", ")}${c.needs.length > 6 ? `, … (${c.needs.length} tasks)` : ""}` : ""}`);

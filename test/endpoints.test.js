@@ -62,9 +62,10 @@ test("the model-list probe sends the endpoint's key, and describeProviders says 
   } finally { keyed.srv.close(); open.srv.close(); }
 });
 
+// A bare environment, as in list.test.js: the shell's hosted keys must not reach a child that lists models.
 function cli(args, env) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [join(root, "src/cli.js"), ...args], { env: { ...process.env, ...env }, cwd: root });
+    const child = spawn(process.execPath, [join(root, "src/cli.js"), ...args], { env: { PATH: process.env.PATH, HOME: process.env.HOME, BENCH_ENV_FILE: "", ...env }, cwd: root });
     let out = "";
     child.stdout.on("data", (d) => { out += d; }); child.stderr.on("data", (d) => { out += d; });
     child.on("close", (code) => resolve({ code, out }));

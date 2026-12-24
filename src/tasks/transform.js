@@ -169,8 +169,9 @@ export const task = {
   },
 };
 
+// One line per name. A list marker in front ("- ", "1. ", "2) ", "• ") is layout, not content.
 function parseLines(text) {
-  const lines = String(text ?? "").replace(/[*`"]/g, "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const lines = String(text ?? "").replace(/[*`"]/g, "").split(/\r?\n/).map((l) => l.replace(/^\s*(?:[-•]|\(?\d{1,2}[.)])\s+/, "").trim()).filter(Boolean);
   const entries = [];
   for (const name of NAMES) {
     const line = lines.find((l) => l.toLowerCase().startsWith(name));

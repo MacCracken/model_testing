@@ -10,16 +10,21 @@
 //     with the same schema instruction the synthetic harness gets.
 //   - `tool_result` events carry a name, ok flag and byte count, not the content, so `toolResults`
 //     here have empty content. Tasks whose ground truth is read from tool results (`lookup`, `chain`)
-//     therefore cannot be scored from this arm yet; see plan.md.
+//     are scored from what the webserver says it served during the trial (`recentGreetings`).
 //   - stdin MUST be closed: in one-shot mode Thoth appends piped stdin to the task and blocks until
 //     EOF, which over ssh means forever.
+//   - The events carry no marker per model request, so the arm reports no round count
+//     (`rounds: null`), and a stream with no `response` event is a run that died, not an answer.
 //
 // Where Thoth runs is configured, not assumed: THOTH_CMD is the command prefix (default `thoth`),
-// e.g. `ssh -n arch cd ~/Repos/thoth && thoth` when it lives on another host. The model is whatever
+// e.g. `ssh -n arch cd ~/Repos/thoth && thoth` when it lives on another host. Over ssh the remote
+// shell reads the argument list again, so the task is quoted for it; the arm knows a remote prefix
+// by its command word (`ssh` or `autossh`, by any path, also behind `env NAME=value …`), and
+// THOTH_REMOTE=1 or 0 says so outright for a wrapper it cannot recognise. The model is whatever
 // Thoth's config routes to; the `model` reported in the events is recorded on every row.
 
 import { parseJSONLoose } from "../json.js";
-import { goalPrompt, synthesizeToolResults, recentGreetings, splitCommand, runChild, eventTimings } from "./util.js";
+import { goalPrompt, synthesizeToolResults, recentGreetings, splitCommand, runChild, eventTimings, isRemoteCommand, shellQuote, armTimeout, exitNote, ARM_TIMEOUT_MS } from "./util.js";
 import { BASE } from "../tasks/util.js";
 
 export function parseEvents(ndjson) {
@@ -57,14 +62,18 @@ export function parseEvents(ndjson) {
   return { text, error, model, tokens, turnEnd, toolCalls, toolResults };
 }
 
+// THOTH_REMOTE as the operator wrote it: true, false, or null to read it off the command.
+const remoteFlag = (v) => (/^(1|true|yes|on)$/i.test(String(v ?? "").trim()) ? true : /^(0|false|no|off)$/i.test(String(v ?? "").trim()) ? false : null);
 
 export class ThothClient {
-  constructor({ name = "thoth", model = "thoth", command = process.env.THOTH_CMD ?? "thoth", timeoutMs = 300_000 } = {}) {
+  constructor({ name = "thoth", model = "thoth", command = process.env.THOTH_CMD ?? "thoth", timeoutMs = ARM_TIMEOUT_MS, remote = remoteFlag(process.env.THOTH_REMOTE) } = {}) {
     this.name = name;
     this.provider = "thoth";
     this.model = model;
     this.command = command;
-    this.timeoutMs = timeoutMs;
+    this.timeoutMs = armTimeout(timeoutMs);
+    // Whether the command hands the task to a remote shell: stated, or null to tell from the command.
+    this.remote = typeof remote === "boolean" ? remote : null;
     this.structuredOnly = true;
   }
 
@@ -78,20 +87,24 @@ export class ThothClient {
     const taskText = goalPrompt(task, mode, prompt, ctx, skill, constraints, confidence, { abstain, schema });
 
     const prefix = splitCommand(this.command);
-    // Over ssh the remote shell re-parses the argument list, so the task text is single-quoted for it.
-    const remote = prefix[0] === "ssh";
-    const argv = [...prefix, "--events", remote ? `'${taskText.replace(/'/g, "'\\''")}'` : taskText];
+    // Over ssh the remote shell re-parses the argument list, so the task text is single-quoted for
+    // it; unquoted there, Thoth would get the goal's first word as its task and the shell the rest.
+    const remote = this.remote ?? isRemoteCommand(prefix);
+    const argv = [...prefix, "--events", remote ? shellQuote(taskText) : taskText];
     const t0 = performance.now();
     const startedAt = new Date().toISOString();
-    const { stdout, stderr, code, lines } = await runChild(argv, { signal, timeoutMs, label: "thoth" });
+    const { stdout, stderr, code, killedBy, lines } = await runChild(argv, { signal, timeoutMs, label: "thoth" });
     const timing = eventTimings(lines,
       (l) => /"event":"(tool_call|response)"/.test(l),
       (l) => /"event":"response"/.test(l));
     const endedAt = new Date().toISOString();
     const parsed = parseEvents(stdout);
-    const text = parsed.text ?? "";
     if (parsed.error) throw new Error(`thoth: ${parsed.error}`);
-    if (code !== 0 && !parsed.text) throw new Error(`thoth exited ${code}: ${stderr.trim().split("\n").pop() ?? ""}`);
+    if (code !== 0 && !parsed.text) throw new Error(`thoth ${exitNote({ code, killedBy, stderr })}`);
+    // No response event means the turn never answered (it failed, or the stream was cut): an
+    // error, where an empty answer would be scored as the model's miss.
+    if (parsed.text === null) throw new Error(`thoth: ${parsed.turnEnd?.ok === false ? "the turn failed with no response" : "no response event in the stream"}`);
+    const text = parsed.text;
     if (parsed.model) this.model = parsed.model;
     // Thoth's events carry no tool-result contents, so what the server served is the only truth.
     const served = await recentGreetings(BASE, startedAt, endedAt);
@@ -102,7 +115,7 @@ export class ThothClient {
       structured: parseJSONLoose(text),
       toolCalls: parsed.toolCalls,
       toolResults: [...parsed.toolResults, ...synthesizeToolResults(task, mode, [], served)],
-      rounds: 1,
+      rounds: null,
       finishReason: parsed.turnEnd?.ok === false ? "error" : "stop",
       usage: parsed.tokens === null ? null : { total_tokens: parsed.tokens },
       elapsedMs: Math.round(performance.now() - t0),

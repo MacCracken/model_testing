@@ -11,7 +11,7 @@ process.env.ANCHORS_DIR = dir;
 const { checkInstruction, checkPrompt, looseVariants, detectLanguage, countWords, countSentences, INSTRUCTION_IDS, APPROXIMATE } = await import("../src/ifeval.js");
 const { toSchema, toolsFrom, toolName, standardize, valueMatches, checkCall, scoreCalls, parseCalls } = await import("../src/bfcl.js");
 const { SOURCES, fetchAnchor, loadAnchor, anchorOrder, anchorItem, anchorProvenance, describeAnchor, CAVEAT } = await import("../src/anchors.js");
-const { publicTasks, gsm8k, ifeval, bfclsimple, bfclmultiple, gsm8kRead, gsm8kAnswer } = await import("../src/tasks/public.js");
+const { publicTasks, gsm8k, ifeval, bfclsimple, bfclmultiple, gsm8kRead, gsm8kAnswer, distinctCalls } = await import("../src/tasks/public.js");
 const { listTasks } = await import("../src/tasks/registry.js");
 const { runTrial } = await import("../src/runner.js");
 
@@ -99,6 +99,32 @@ test("IFEval prompt-level scoring: strict wants every instruction; loose forgive
   assert.deepEqual(looseVariants("a\nb\nc").slice(0, 4), ["a\nb\nc", "b\nc", "a\nb", "b"]);
 });
 
+test("IFEval: an empty reply follows no instruction, though every 'never' and 'less than' holds of it", () => {
+  // evaluation_lib: `response.strip() and instruction.check_following(response)`.
+  const negatives = [
+    ["punctuation:no_comma", {}],
+    ["keywords:forbidden_words", { forbidden_words: ["rock"] }],
+    ["length_constraints:number_sentences", { num_sentences: 3, relation: "less than" }],
+    ["length_constraints:number_words", { num_words: 50, relation: "less than" }],
+    ["keywords:letter_frequency", { letter: "e", let_frequency: 3, let_relation: "less than" }],
+    ["keywords:frequency", { keyword: "war", frequency: 2, relation: "less than" }],
+    ["change_case:capital_word_frequency", { capital_frequency: 2, capital_relation: "less than" }],
+  ];
+  for (const [id, kwargs] of negatives) {
+    const item = { instruction_id_list: [id], kwargs: [kwargs] };
+    assert.equal(checkInstruction(id, kwargs, ""), true, `${id} holds of nothing at all`);
+    for (const blank of ["", "  \n", "\n\n\t", null, undefined]) {
+      const r = checkPrompt(item, blank);
+      assert.deepEqual([r.strict, r.loose, r.instructions[0].strict, r.instructions[0].loose], [false, false, false, false], `${id} on ${JSON.stringify(blank)}`);
+    }
+    assert.equal(checkPrompt(item, "Yes").strict, true, `${id}: a one-word answer still passes`);
+  }
+  // Through the task: a model that returns no visible text is not credited.
+  const ground = { instruction_id_list: ["punctuation:no_comma"], kwargs: [{}] };
+  assert.deepEqual(ifeval.eval.scoreNoHarness("", ground), { correct: false, reason: "0/1 instruction(s) followed strictly, 0/1 loosely (failed: punctuation:no_comma)" });
+  assert.equal(ifeval.eval.scoreNoHarness("Yes", ground).correct, true);
+});
+
 test("BFCL: types map to JSON Schema, tool names lose their dots, values compare the leaderboard's way", () => {
   const fn = { name: "math.hypot", description: "d", parameters: { type: "dict", properties: { x: { type: "integer" }, pts: { type: "array", items: { type: "float" } }, opts: { type: "dict", properties: { k: { type: "tuple" } } } }, required: ["x"] } };
   const [tool] = toolsFrom([fn]);
@@ -144,6 +170,35 @@ test("BFCL: the call check wants the function, every required parameter, and all
   assert.match(scoreCalls([{ name: "calculate_triangle_area", arguments: { base: 10, height: 5 } }, { name: "calculate_triangle_area", arguments: { base: 1, height: 1 } }], triAnswer, [tri]).reason, /2 calls for one expected/);
   assert.equal(checkCall({ name: "math_hypot", arguments: { x: 4, y: 5 } }, { "math.hypot": { x: [4], y: [5], z: ["", 0] } }).ok, true, "the underscored tool name counts as the dotted function");
   assert.equal(checkCall({ name: "math.hypot", arguments: { x: 4, y: 5, z: 0 } }, { "math.hypot": { x: [4], y: [5], z: ["", 0] } }).ok, true);
+});
+
+test("BFCL tool modes: the same call made again across rounds is one call; a different one is still a second", () => {
+  // A saved gpt-4o-mini row made route_planner.calculate_route four times, once a round, to the
+  // round limit — the stub tells it nothing — and was scored "4 calls for one expected".
+  const route = { name: "route_planner.calculate_route", description: "d", parameters: { type: "dict", properties: { start: { type: "string" }, destination: { type: "string" }, method: { type: "string" }, via: { type: "dict", properties: { stops: { type: "array" } } } }, required: ["start", "destination"] } };
+  const ctx = { functions: [route], groundTruth: [{ "route_planner.calculate_route": { start: ["London"], destination: ["Edinburgh"], method: ["fastest", ""], via: ["", { stops: [["York"]] }] } }] };
+  const call = (args) => ({ name: "route_planner_calculate_route", arguments: args });
+  const again = [call({ start: "London", destination: "Edinburgh", method: "fastest" }), call({ method: "fastest", destination: "Edinburgh", start: "London" }), call({ start: "London", destination: "Edinburgh", method: "fastest" }), call({ start: "London", destination: "Edinburgh", method: "fastest" })];
+  const ground = bfclmultiple.eval.ground({ toolCalls: again, ctx });
+  assert.equal(ground.calls.length, 4, "the row records every call as made");
+  for (const verdict of [bfclmultiple.eval.scoreHarness({ called: "route_planner.calculate_route" }, ground, { mode: "harness" }), bfclmultiple.eval.scoreNoHarness("done", ground, { mode: "toolOnly" })]) {
+    assert.deepEqual(verdict, { correct: true, reason: "route_planner.calculate_route(start, destination, method) matches" });
+  }
+  assert.equal(bfclmultiple.eval.toolUse({ toolCalls: again, ctx }).ok, true);
+  // Key order does not make a call another call, at any depth; another value does.
+  assert.equal(distinctCalls([call({ start: "London", via: { stops: ["York"], mode: "rail" } }), call({ via: { mode: "rail", stops: ["York"] }, start: "London" })]).length, 1);
+  assert.equal(distinctCalls([call({ via: { stops: ["York", "Leeds"] } }), call({ via: { stops: ["Leeds", "York"] } })]).length, 2, "a list's order is part of the value");
+  assert.equal(distinctCalls([call({ start: "London" }), { name: "other", arguments: { start: "London" } }]).length, 2);
+  assert.deepEqual(distinctCalls(undefined), []);
+  const second = bfclmultiple.eval.ground({ toolCalls: [again[0], call({ start: "London", destination: "Glasgow" }), again[0]], ctx });
+  assert.match(bfclmultiple.eval.scoreHarness({}, second, { mode: "harness" }).reason, /2 calls for one expected/);
+  assert.match(bfclmultiple.eval.scoreNoHarness("done", second, { mode: "toolOnly" }).reason, /2 calls for one expected/);
+  assert.equal(bfclmultiple.eval.toolUse({ toolCalls: [again[0], call({ start: "London", destination: "Glasgow" })], ctx }).ok, false);
+  // A repeated wrong call is one wrong call, and no call is still no call.
+  assert.match(bfclmultiple.eval.scoreHarness({}, bfclmultiple.eval.ground({ toolCalls: [call({ start: "Leeds", destination: "Edinburgh" }), call({ start: "Leeds", destination: "Edinburgh" })], ctx }), { mode: "harness" }).reason, /start = "Leeds", wanted one of \["London"\]/);
+  assert.match(bfclmultiple.eval.scoreHarness({}, bfclmultiple.eval.ground({ toolCalls: [], ctx }), { mode: "harness" }).reason, /no function call/);
+  // The prompting mode is the text as written: two calls in the list are two calls.
+  assert.match(bfclmultiple.eval.scoreNoHarness('[route_planner.calculate_route(start="London", destination="Edinburgh"), route_planner.calculate_route(start="London", destination="Edinburgh")]', ground, { mode: "noHarness" }).reason, /2 calls for one expected/);
 });
 
 test("BFCL: the prompting-mode parser reads Python-style calls with their literals", () => {

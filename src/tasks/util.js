@@ -23,6 +23,9 @@ export function unwrapList(out, keys = [], isEntry = () => false) {
   return [];
 }
 
+// A literal string as a pattern source, for a reader that looks for an answer's own words.
+export const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 // Judge a tool that takes one name (or several, comma-separated) per call: every expected name must
 // have been passed to `toolName`, and nothing else. Other tools are ignored here — a decoy check
 // belongs to the task that defines the decoy.

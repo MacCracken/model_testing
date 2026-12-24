@@ -6,18 +6,35 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+// What a run's behaviour comes from: the code, the system under test, the playbooks, the price and
+// lineage tables, the gates. A change to any of them that is not committed makes the stamp `dirty`;
+// an edit to the docs or a file under results/ does not.
+const STAMPED = ["src", "webserver", "skills", "models", "gates", "package.json"];
+
 let cached = null;
 
-export function benchVersions() {
-  if (cached) return cached;
+// `git` is asked about this checkout, not the directory the process stands in — started from
+// inside another repository, a run used to be stamped with that project's commit. `dirty` says the
+// commit is not the whole story (true / false; null when git could not say), so runs made on
+// uncommitted code are not filed under the commit before them.
+export function benchVersions({ root = ROOT } = {}) {
+  if (cached && root === ROOT) return cached;
   let bench = null;
   try {
-    bench = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "package.json"), "utf8")).version ?? null;
+    bench = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version ?? null;
   } catch { /* not in a checkout */ }
-  let git = null;
+  const git = (args) => execFileSync("git", args, { cwd: root, stdio: ["ignore", "pipe", "ignore"] }).toString();
+  let commit = null;
+  let dirty = null;
   try {
-    git = execFileSync("git", ["rev-parse", "--short", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] }).toString().trim() || null;
+    commit = git(["rev-parse", "--short", "HEAD"]).trim() || null;
+    dirty = git(["status", "--porcelain", "--", ...STAMPED]).trim().length > 0;
   } catch { /* no git */ }
-  cached = { bench, git, node: process.version, harness: "synthetic" };
-  return cached;
+  const versions = { bench, git: commit, dirty, node: process.version, harness: "synthetic" };
+  if (root === ROOT) cached = versions;
+  return versions;
 }
+
+// The commit as a run shows it: "4505c40+dirty" when the code had uncommitted changes.
+export const describeCommit = (versions) => (versions?.git ? `${versions.git}${versions.dirty ? "+dirty" : ""}` : null);

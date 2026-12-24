@@ -23,6 +23,19 @@ test("replayArgs takes the parent's configuration wherever the command line is s
   assert.deepEqual(replayArgs({ id: "bare", config: {} }, {}), { replayParams: {} });
 });
 
+test("replayArgs keeps a fill's trial list unless the command line changes what the keys name, and never inherits a count no run could have", () => {
+  const only = ["health|harness|openai:gpt-4o-mini|2", "wordmath2|harness|openai:gpt-4o-mini|4"];
+  const fill = { id: "20260909T000000-fil1", config: { ...parent.config, only }, rows: [] };
+  assert.deepEqual(replayArgs(fill, {}).only, only, "the fill's trials, not the whole matrix of its configuration");
+  assert.deepEqual(replayArgs(fill, { parallel: 4, judge: "openai:gpt-4o-mini", instanceSeed: 3 }).only, only);
+  for (const over of [{ task: "health" }, { mode: "harness" }, { clients: "anthropic:claude-haiku-4-5" }, { count: 2 }]) {
+    assert.equal(replayArgs(fill, over).only, undefined, `${Object.keys(over)[0]} given: the keys would name other trials`);
+  }
+  assert.equal(replayArgs(parent, {}).only, undefined, "an ordinary run has no list");
+  const odd = replayArgs({ id: "odd", config: { count: 0, parallel: -2, only: [] } }, {});
+  assert.deepEqual(odd, { replayParams: {} });
+});
+
 test("withParentDefaults fills a web launch from the parent run's config, body first", () => {
   const filled = withParentDefaults({ replayOf: parent.id }, parent);
   assert.deepEqual(filled.tasks, ["health", "wordmath2"]);
@@ -54,6 +67,20 @@ test("describeReplay pairs the replay with its parent by task and index and read
   assert.match(describeReplay(p, other), /4 paired trial\(s\)/);
   // Nothing in common: say so, and how to narrow.
   assert.match(describeReplay(p, { id: "r3", rows: [trial("reason", 1, true)] }), /0 paired trial\(s\)[\s\S]*nothing pairs/);
+});
+
+test("describeReplay: a parent's outage is not a replay that improved on it — an error row is half of no pair", () => {
+  const lost = (index) => ({ ...trial("health", index, false), error: "openai:gpt-4o-mini: fetch failed — is https://api.openai.com/v1/chat/completions reachable?", errorKind: "transport" });
+  const six = [1, 2, 3, 4, 5, 6];
+  const replay = { id: "20260909T000001-rep2", rows: six.map((i) => trial("health", i, true)) };
+  // Six transport errors against six passes used to read "6 up · 0 down · McNemar p=0.03".
+  const dead = describeReplay({ ...parent, rows: six.map(lost) }, replay);
+  assert.match(dead, /replay of 20260909T000000-par1: 0 paired trial\(s\)/);
+  assert.doesNotMatch(dead, /6 up|McNemar|→ replay 100/);
+  // Where the parent answered, those trials pair and only those are read.
+  const half = describeReplay({ ...parent, rows: six.map((i) => (i <= 2 ? lost(i) : trial("health", i, i <= 4))) }, replay);
+  assert.match(half, /: 4 paired trial\(s\)/);
+  assert.match(half, /overall: parent 50\.0% → replay 100\.0% · paired 4: 2 up · 0 down/);
 });
 
 const loopRow = {

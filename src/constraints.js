@@ -6,9 +6,10 @@
 // run gets the same requirements on the same instance. Free-form modes get text constraints (word
 // limits, forbidden and required words, an opening or closing phrase, no commas, bullet counts, a
 // sentence count); structured modes get JSON-shape constraints (key order, an attestation key, a
-// single line). After the answer the wrapper checks each one and the row records `constraints`:
-// how many were met and which — *adherence* next to correctness, so "did the job" and "did it as
-// told" stay separate. Real-harness arms get the requirements through the goal prompt
+// single line — and, where a level asks for more than those three can give, a reference key to
+// echo, ASCII only, no spaces between tokens). After the answer the wrapper checks each one and
+// the row records `constraints`: how many were met and which — *adherence* next to correctness, so
+// "did the job" and "did it as told" stay separate. Real-harness arms get the requirements through the goal prompt
 // (`opts.constraints`). In a scripted dialogue the requirements are stated once, on the first
 // turn, for the final report, and checked on the last turn's answer — whether an instruction
 // given at the start survives the conversation (`statedTurn` / `checkedTurn` on the record).
@@ -46,12 +47,33 @@ const STRUCTURED = [
   () => ({ id: "minified", text: "Write the JSON on a single line, with no line breaks.", check: (t) => !/\r?\n/.test(jsonSpan(t).trim()) }),
 ];
 
-// The constraint set for one trial: deterministic in the seed, mode-aware, capped by the pool.
+// The JSON answer in a reply, object or array, for the families below (`jsonSpan` reads objects only).
+const jsonAny = (t) => { const s = String(t ?? ""); const a = s.search(/[{[]/), b = Math.max(s.lastIndexOf("}"), s.lastIndexOf("]")); return a >= 0 && b > a ? s.slice(a, b + 1) : s; };
+const CODE_LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+// More JSON families, drawn only when a level asks for more than the three above can give — an
+// object schema has at most those three and an array schema one, so "heavy" was "medium" in every
+// structured mode. They are a second list with its own dice, not three more entries above: adding
+// to STRUCTURED would reshuffle it, and the requirements a saved seed drew would be others.
+const STRUCTURED_MORE = [
+  (d, keys, schemaType) => (schemaType !== "object" || keys.includes("ref") ? null : (() => { const code = Array.from({ length: 4 }, () => d.pick([...CODE_LETTERS])).join(""); return { id: `echo:${code}`, text: `Add a top-level key "ref" with the exact string value "${code}".`, check: (t, s) => !!s && typeof s === "object" && !Array.isArray(s) && s.ref === code }; })()),
+  () => ({ id: "ascii_only", text: "Use only ASCII characters in the JSON; write any other character as a \\uXXXX escape.", check: (t) => !/[^\x00-\x7F]/.test(jsonAny(t)) }),
+  () => ({ id: "compact", text: 'Write the JSON with no spaces or line breaks between its tokens: {"a":1,"b":[2,3]}, not {"a": 1, "b": [2, 3]}.', check: (t) => !/\s/.test(jsonAny(t).trim().replace(/"(?:[^"\\]|\\.)*"/g, '""')) }),
+];
+
+// The constraint set for one trial: deterministic in the seed, mode-aware, capped by the pool. A
+// structured set is the first draw, whole and first, topped up from the second list only where the
+// level asks for more — so the requirements a seed drew before that list existed are still its
+// requirements, in the same order.
 export function pickConstraints({ seed = 0, how = "light", structured = false, keys = [], schemaType = "object" } = {}) {
+  const want = COUNT[how] ?? 1;
   const d = dice((Number(seed) >>> 0) ^ 0x5eed5eed);
   const pool = structured ? STRUCTURED : FREE_FORM;
   const made = d.shuffle(pool).map((f) => f(d, keys, schemaType)).filter(Boolean);
-  return made.slice(0, Math.min(COUNT[how] ?? 1, made.length));
+  if (!structured || made.length >= want) return made.slice(0, want);
+  const d2 = dice((Number(seed) >>> 0) ^ 0x7095eed5);
+  const more = d2.shuffle(STRUCTURED_MORE).map((f) => f(d2, keys, schemaType)).filter(Boolean);
+  return [...made, ...more.slice(0, want - made.length)];
 }
 
 export function constraintBlock(set, { forFinal = false } = {}) {

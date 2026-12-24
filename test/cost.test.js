@@ -5,7 +5,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 const dir = mkdtempSync(join(tmpdir(), "hb-cost-"));
 process.env.PRICES_FILE = join(dir, "prices.json");
@@ -17,7 +20,7 @@ writeFileSync(process.env.PRICES_FILE, JSON.stringify({
   "claude-*": { input: 1, output: 5 },
 }));
 process.env.RESULTS_DIR = join(dir, "results");
-const { loadPrices, priceFor, costOf, pricingFor, fmtUsd, describePrice } = await import("../src/prices.js");
+const { loadPrices, priceFor, costOf, pricingFor, fmtUsd, describePrice, usageFromTurns, repricedCost } = await import("../src/prices.js");
 const { summarize, costStats, costView, runTrial } = await import("../src/runner.js");
 const { printSummary } = await import("../src/report.js");
 const { EFFORT_LEVELS, parseEffortSuffix, effortParams, withEffort, describeEffort } = await import("../src/effort.js");
@@ -96,6 +99,143 @@ test("the runner prices a row from the pricing it is given, and records the reas
   assert.equal(unpriced.cost, null);
   const none = await runTrial({ task: health, mode: "noHarness", client, index: 1 });
   assert.equal(none.cost, null, "no pricing given: nothing priced");
+});
+
+test("a tool-loop row is priced with its cached input and records its reasoning tokens, like a free-form one", async () => {
+  // The real client over a scripted two-round stream: each reply reports 2000 prompt tokens, 1536
+  // of them cached, and 300 reasoning tokens — what a provider sends on the rounds of a loop.
+  const { Client } = await import("../src/providers/client.js");
+  const usage = { prompt_tokens: 2000, completion_tokens: 400, total_tokens: 2400, prompt_tokens_details: { cached_tokens: 1536 }, completion_tokens_details: { reasoning_tokens: 300 } };
+  const sse = (...chunks) => new Response([...chunks, { choices: [], usage }].map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n");
+  const delta = (d, finish) => ({ choices: [{ index: 0, delta: d, finish_reason: finish }] });
+  const scripted = () => {
+    let round = 0;
+    return new Client({ name: "openai:gpt-4o-mini", model: "gpt-4o-mini", apiKey: "k", url: "http://x", fetchImpl: async (_url, init) => {
+      round += 1;
+      return JSON.parse(init.body).tools && round === 1
+        ? sse(delta({ tool_calls: [{ index: 0, id: "c1", function: { name: "t", arguments: "{}" } }] }, "tool_calls"))
+        : sse(delta({ content: "{\"answer\":\"alpha\"}" }, "stop"));
+    } });
+  };
+  const fakeTask = {
+    name: "fake", category: "test", capabilities: ["tool-use"],
+    noHarness: { prompt: "p" },
+    harness: { prompt: "p", tools: [{ name: "t", description: "", parameters: { type: "object", properties: {} }, impl: async () => "x" }], schema: { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] } },
+    eval: { ground: "alpha", scoreHarness: (out) => ({ correct: out?.answer === "alpha", reason: "" }), scoreNoHarness: () => ({ correct: true, reason: "" }) },
+  };
+  const loop = await runTrial({ task: fakeTask, mode: "harness", client: scripted(), index: 1, pricing: pricingFor() });
+  assert.equal(loop.error, null);
+  assert.equal(loop.rounds, 2);
+  assert.equal(loop.usage.prompt_tokens, 4000);
+  assert.equal(loop.cost.cachedTokens, 3072, "both rounds' cached tokens reach the price");
+  assert.equal(loop.reasoningTokens, 600);
+  assert.ok(Math.abs(loop.cost.usd - ((4000 - 3072) * 0.15 + 3072 * 0.075 + 800 * 0.6) / 1e6) < 1e-12, "was priced as 4000 uncached tokens");
+  const free = await runTrial({ task: fakeTask, mode: "noHarness", client: scripted(), index: 1, pricing: pricingFor() });
+  assert.equal(free.cost.cachedTokens, 1536);
+  assert.equal(free.reasoningTokens, 300);
+});
+
+test("a row saved with its details only on the rounds can be priced again from them, when the rounds account for it", () => {
+  // As the tool loop saved rows before it kept the details: three totals on the row, the cached
+  // tokens on each round, a cost that billed every prompt token at the input rate.
+  const round = (prompt, cached, completion) => ({ usage: { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion, prompt_tokens_details: { cached_tokens: cached }, completion_tokens_details: { reasoning_tokens: 0 } } });
+  const saved = {
+    client: "openai:gpt-4o-mini", model: "gpt-4o-mini", mode: "harness",
+    usage: { prompt_tokens: 4000, completion_tokens: 20, total_tokens: 4020 },
+    turns: [round(1800, 0, 12), round(2200, 1536, 8)],
+    cost: { usd: (4000 * 0.15 + 20 * 0.6) / 1e6, input: (4000 * 0.15) / 1e6, output: (20 * 0.6) / 1e6, cachedTokens: 0, currency: "USD", asOf: "2026-09-11", price: "gpt-4o-mini" },
+  };
+  assert.deepEqual(usageFromTurns(saved), { prompt_tokens: 4000, completion_tokens: 20, total_tokens: 4020, prompt_tokens_details: { cached_tokens: 1536 }, completion_tokens_details: { reasoning_tokens: 0 } });
+  const again = repricedCost(saved);
+  assert.equal(again.cost.cachedTokens, 1536);
+  assert.ok(Math.abs(again.cost.usd - ((4000 - 1536) * 0.15 + 1536 * 0.075 + 20 * 0.6) / 1e6) < 1e-12);
+  assert.ok(again.cost.usd < saved.cost.usd);
+  assert.deepEqual([again.cost.price, again.cost.asOf], ["gpt-4o-mini", "2026-09-11"], "at the price of its day");
+  assert.equal(saved.cost.cachedTokens, 0, "the saved row is not touched");
+  // Nothing to rebuild, or nothing that can be trusted: null.
+  assert.equal(usageFromTurns({ ...saved, usage: { ...saved.usage, prompt_tokens_details: { cached_tokens: 9 } } }), null, "the row already carries its details");
+  assert.equal(usageFromTurns({ ...saved, turns: [round(1800, 0, 12)] }), null, "the rounds do not add up to the row (a delegated child's rounds are not here)");
+  assert.equal(usageFromTurns({ ...saved, turns: saved.turns.map((t) => ({ usage: { prompt_tokens: t.usage.prompt_tokens, completion_tokens: t.usage.completion_tokens } })) }), null, "the rounds have no details either");
+  assert.equal(usageFromTurns({ ...saved, turns: undefined }), null);
+  assert.equal(usageFromTurns({ usage: null }), null);
+  assert.equal(repricedCost({ ...saved, cost: { ...saved.cost, asOf: "2025-01-01" } }), null, "the table's price is from another day");
+  assert.equal(repricedCost({ ...saved, cost: null }), null, "an unpriced row stays unpriced here");
+});
+
+// The table the bench ships, read as the bench reads it (this file runs on a fixture table).
+function shippedPrices() {
+  const fixture = process.env.PRICES_FILE;
+  process.env.PRICES_FILE = join(root, "models", "prices.json");
+  try { return loadPrices({ force: true }).entries; } finally { process.env.PRICES_FILE = fixture; loadPrices({ force: true }); }
+}
+// A tool-loop row as the loop saved it before it kept the details: totals on the row, cached tokens on the rounds.
+const round = (prompt, cached, completion) => ({ usage: { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion, prompt_tokens_details: { cached_tokens: cached }, completion_tokens_details: { reasoning_tokens: 0 } } });
+const savedLoop = (price, asOf, { input, output }) => ({
+  usage: { prompt_tokens: 4000, completion_tokens: 20, total_tokens: 4020 },
+  turns: [round(1800, 0, 12), round(2200, 1536, 8)],
+  cost: { usd: (4000 * input + 20 * output) / 1e6, input: (4000 * input) / 1e6, output: (20 * output) / 1e6, cachedTokens: 0, currency: "USD", asOf, price },
+});
+
+test("the shipped table: a price that was only checked again keeps its date, so a row saved under it can still be priced again", () => {
+  const real = shippedPrices();
+  // `asOf` is the day the entry's rates were read as they stand — it moves when a rate does, a row
+  // keeps it, and repricedCost applies an entry backwards only to a row of that date. `checked` is
+  // the last day the entry was held against the provider's list. The 2026-12-23 upkeep re-dated
+  // every entry, the unchanged ones too, and not one of 1,759 saved tool-loop rows could be rebuilt.
+  for (const e of Object.values(real)) {
+    assert.match(String(e.asOf), /^\d{4}-\d{2}-\d{2}$/, e.id);
+    if (e.checked !== null) assert.ok(/^\d{4}-\d{2}-\d{2}$/.test(e.checked) && e.checked >= e.asOf, `${e.id}: checked on or after the day its rates were read`);
+  }
+  // The rates the saved runs were priced at (2026-09-11) that still stand.
+  for (const [id, rates] of [["gpt-4o-mini", { input: 0.15, output: 0.6, cached: 0.075 }], ["local:*", { input: 0, output: 0, cached: 0 }]]) {
+    const row = savedLoop(id, "2026-09-11", rates);
+    const again = repricedCost(row, { entries: real });
+    assert.ok(again, `${id}: a row priced on 2026-09-11 is rebuilt from today's table (its rates did not move)`);
+    assert.equal(again.cost.cachedTokens, 1536);
+    assert.equal(again.cost.asOf, "2026-09-11", "the price of its day");
+    assert.ok(Math.abs(again.cost.usd - ((4000 - 1536) * rates.input + 1536 * rates.cached + 20 * rates.output) / 1e6) < 1e-12);
+  }
+  assert.match(describePrice(real["gpt-4o-mini"]), /as of 2026-09-11, checked 2026-12-23/);
+  assert.doesNotMatch(describePrice(real["gpt-6-luna"]), /checked/, "read and checked on the same day: said once");
+});
+
+test("a row is priced again only at the entry it was priced with: the same date, and rates that reproduce what the row recorded", () => {
+  const entry = (over = {}) => ({ "gpt-4o-mini": { id: "gpt-4o-mini", input: 0.15, cachedInput: 0.075, output: 0.6, per: 1_000_000, currency: "USD", asOf: "2026-09-11", checked: "2026-12-23", ...over } });
+  const row = savedLoop("gpt-4o-mini", "2026-09-11", { input: 0.15, output: 0.6 });
+  assert.equal(repricedCost(row, { entries: entry() }).cost.cachedTokens, 1536);
+  // The date moved: the rates did, and a price cannot be applied backwards.
+  assert.equal(repricedCost(row, { entries: entry({ asOf: "2026-12-23" }) }), null);
+  // The date did not move but a rate did (an entry edited in place): the row's own usage no longer gives the cost it recorded.
+  assert.equal(repricedCost(row, { entries: entry({ input: 0.2 }) }), null, "was rebuilt at a rate the row never paid");
+  assert.equal(repricedCost(row, { entries: entry({ output: 0.8 }) }), null);
+  // A row that recorded only its total is held to the total.
+  const { input: _i, output: _o, ...bare } = row.cost;
+  assert.ok(repricedCost({ ...row, cost: bare }, { entries: entry() }));
+  assert.equal(repricedCost({ ...row, cost: bare }, { entries: entry({ input: 0.2 }) }), null);
+  assert.equal(repricedCost(row, { entries: {} }), null, "the entry is gone");
+});
+
+test("a locally served model is priced by its own route's wildcard, not by a hosted entry that carries the same model id", () => {
+  const real = shippedPrices();
+  // `vllm serve openai/gpt-oss-20b` names the model by the id Groq's entry is keyed on.
+  for (const [client, want] of [["vllm:openai/gpt-oss-20b", "vllm:*"], ["llamacpp:openai/gpt-oss-120b", "llamacpp:*"], ["mlx:openai/gpt-oss-20b@effort:low", "mlx:*"], ["vllm:qwen/qwen3.8-27b", "vllm:*"], ["local:hf.co/openai/gpt-oss-20b", "local:*"], ["local:gpt-4o-mini", "local:*"], ["vllm:ckpt-1200", "vllm:*"]]) {
+    const price = priceFor(client, { entries: real });
+    assert.equal(price?.id, want, client);
+    assert.equal(price.input + price.output, 0, `${client} is served locally`);
+  }
+  assert.equal(pricingFor({ entries: real })({ name: "vllm:openai/gpt-oss-20b", model: "openai/gpt-oss-20b" }, { prompt_tokens: 1e6, completion_tokens: 1e6 }).usd, 0, "was $0.53 at Groq's rate");
+  // The hosted routes and the arms keep the prices they had.
+  for (const [client, want, opts] of [["groq:openai/gpt-oss-20b", "openai/gpt-oss-20b"], ["groq:qwen/qwen3.8-27b", "qwen/qwen3.8-27b"], ["pi:openai/gpt-5.4-mini", "gpt-5.4-mini"], ["openai:gpt-4o-mini@abstain", "gpt-4o-mini"], ["anthropic:claude-haiku-4-5", "claude-haiku-4-5"], ["claude-code:claude-haiku-4-5", "claude-haiku-4-5", { model: "claude-haiku-4-5" }], ["codex:gpt-5.4-mini", "gpt-5.4-mini"]]) {
+    assert.equal(priceFor(client, { ...opts, entries: real })?.id, want, client);
+  }
+  // On the fixture table: the exact client id first, a route's wildcard before a bare model id, a model wildcard last.
+  assert.equal(priceFor("local:gpt-4o-mini").id, "local:*", "was gpt-4o-mini, at OpenAI's rate");
+  assert.equal(priceFor("openai:special").id, "openai:special");
+  assert.equal(priceFor("anthropic:claude-haiku-4-5").id, "claude-*");
+  const table = { "vllm:*": { id: "vllm:*", input: 0, output: 0 }, "vllm:paid": { id: "vllm:paid", input: 1, output: 2 }, "ckpt-*": { id: "ckpt-*", input: 3, output: 4 } };
+  assert.equal(priceFor("vllm:paid", { entries: table }).id, "vllm:paid", "a client named exactly still wins over its route's wildcard");
+  assert.equal(priceFor("other:ckpt-9", { entries: table }).id, "ckpt-*");
+  assert.equal(priceFor("vllm:ckpt-9", { entries: table }).id, "vllm:*");
 });
 
 test("the index carries cost_usd per trial and per cell", async () => {

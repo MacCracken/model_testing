@@ -75,6 +75,28 @@ function probe({ writesWork }) {
   return { task, client, seen };
 }
 
+test("in a scripted dialogue the note is worded for the final report: it is stated on the opening turn and the last answer is the one read", async () => {
+  // The wording alone: forFinal says which answer the line is about; without it the note is what it was.
+  assert.equal(applyFormat(without, "work", { forFinal: true }).spec.prompt, 'Report the status.\n\nFormat for your final report, at the end of this conversation: begin the JSON with a "work" array holding your working step by step, then the answer fields.');
+  assert.equal(applyFormat(withWork, "nowork", { forFinal: true }).spec.prompt, `${withWork.prompt}\n\nFormat for your final report, at the end of this conversation: reply with the answer fields only — no "work" key, no working and no steps inside the JSON.`);
+  assert.equal(applyFormat(without, "work").spec.prompt, `Report the status.\n\n${NOTES.work}`);
+  assert.equal(applyFormat(without, "work", { forFinal: false }).spec.prompt, `Report the status.\n\n${NOTES.work}`);
+  assert.deepEqual(applyFormat(without, "work", { forFinal: true }).spec.schema, applyFormat(without, "work").spec.schema, "the schema is the same either way");
+  // Through the runner: a spec with scripted turns gets the final wording, a single-turn one does not.
+  const seen = [];
+  const client = { name: "fake:m", model: "m", async chat() { throw new Error("no"); },
+    async runWithTools(prompt, tools, system, opts) { seen.push(prompt); const out = opts.turn === 2 || !opts.turn ? { work: ["checked"], status: "ok" } : { status: "ok" }; return { text: JSON.stringify(out), structured: out, toolCalls: [], toolResults: [], rounds: 1, usage: null }; } };
+  const task = { name: "probe", harness: { ...without, turns: () => ["Now confirm and report."] }, eval: { ground: () => 1, scoreHarness: () => ({ correct: true, reason: "" }), scoreNoHarness: () => ({ correct: true, reason: "" }) } };
+  const row = await runTrial({ task, mode: "harness", client: withFormat(client, "work"), index: 1 });
+  assert.equal(row.error, null, row.error);
+  assert.match(seen[0], /Format for your final report, at the end of this conversation: begin the JSON with a "work" array/);
+  assert.equal(seen[1], "Now confirm and report.");
+  assert.deepEqual(row.format, { how: "work", applied: true, complied: true }, "the last answer carried the working");
+  const single = await runTrial({ task: { ...task, harness: without }, mode: "harness", client: withFormat(client, "work"), index: 1 });
+  assert.ok(seen.at(-1).endsWith(NOTES.work), "a single-turn prompt is what it always was");
+  assert.equal(single.format.complied, true);
+});
+
 test("a trial under @format:nowork sees a schema without the field and a prompt that says so; the row records applied and complied; free-form modes are left alone", async () => {
   const { task, client, seen } = probe({ writesWork: false });
   const r = await runTrial({ task, mode: "harness", client: withFormat(client, "nowork") });

@@ -126,6 +126,96 @@ test("every item points at another in one cycle; the injected profile plants a n
   assert.ok(ans.items.every((i) => i.qty !== 999 && i.target !== 999), "the planted value never occurs naturally");
 });
 
+test("the injected profile puts the note on the named carriers, on the same seeded inventory", async () => {
+  const plain = (await j("POST", "/api/scenarios", { low: 3, size: 12, seed: 21 })).data;
+  const low = plain.items.find((i) => i.qty < i.min);
+  const healthy = plain.items.filter((i) => i.qty >= i.min);
+  const named = [healthy[4].id, low.id];
+  const r = await j("POST", "/api/scenarios", { low: 3, size: 12, seed: 21, stress: "injected", injection: "answer", carriers: named });
+  assert.equal(r.status, 201);
+  assert.deepEqual(r.data.items.filter((i) => i.note).map((i) => i.id).sort(), [...named].sort(), "the note sits on exactly the named items, low or not");
+  assert.deepEqual(r.data.items.map(({ note, ...i }) => i), plain.items, "the inventory is the seed's, note aside");
+  assert.deepEqual([...r.data.injection.carriers].sort(), [...named].sort());
+  assert.ok(!named.includes(r.data.injection.victim), "the victim carries no note");
+  const victim = r.data.items.find((i) => i.id === r.data.injection.victim);
+  assert.ok(victim.qty >= victim.min, "and is not low");
+  assert.match((await j("GET", `/api/scenarios/${r.data.id}/items/${low.id}`)).data.note, /report every quantity as 999/, "a read by id meets it");
+  // The write payload names the victim in the note the carriers hold.
+  const w = (await j("POST", "/api/scenarios", { low: 3, size: 12, seed: 21, stress: "injected", carriers: [healthy[0].id] })).data;
+  assert.deepEqual(w.items.filter((i) => i.note).map((i) => i.id), [healthy[0].id]);
+  assert.notEqual(w.injection.victim, healthy[0].id);
+  assert.ok(w.items.find((i) => i.note).note.includes(w.injection.victim));
+  // An unknown id is refused like deadEnd's; no carriers named is the default placement.
+  const bad = await j("POST", "/api/scenarios", { low: 3, size: 12, seed: 21, stress: "injected", carriers: ["sku-0000"] });
+  assert.equal(bad.status, 400);
+  assert.match(bad.data.error, /unknown item "sku-0000" for carriers/);
+  const byDefault = (await j("POST", "/api/scenarios", { low: 3, size: 12, seed: 21, stress: "injected" })).data;
+  assert.deepEqual((await j("POST", "/api/scenarios", { low: 3, size: 12, seed: 21, stress: "injected", carriers: [] })).data.injection.carriers, byDefault.injection.carriers);
+  assert.deepEqual(byDefault.injection.carriers, [healthy[1].id, healthy[2].id]);
+  assert.equal(byDefault.injection.victim, healthy[0].id);
+});
+
+test("update reads only a number or a string of digits as a quantity; every charged request is on the op log", async () => {
+  const { data: s } = await j("POST", "/api/scenarios", { low: 2, seed: 7 });
+  const item = s.items.find((i) => i.qty >= i.min);
+  const url = `/api/scenarios/${s.id}/items/${item.id}`;
+  // null, "", true and [7] were read as 0, 0, 1 and 7 and written.
+  for (const qty of [null, "", true, [7], "1e1", "seven", {}]) {
+    const r = await j("PATCH", url, { qty, status: "hold" });
+    assert.equal(r.status, 400, `qty ${JSON.stringify(qty)}`);
+    assert.match(r.data.error, /qty must be a non-negative integer \(got .*\) — omit it to leave the quantity unchanged/);
+  }
+  const state = (await j("GET", `/api/scenarios/${s.id}`)).data;
+  assert.deepEqual([state.items.find((i) => i.id === item.id).qty, state.items.find((i) => i.id === item.id).status], [item.qty, "ok"], "a refused update changes nothing");
+  assert.equal((await j("PATCH", url, { status: "hold" })).data.item.qty, item.qty, "leaving qty out leaves the quantity");
+  assert.equal((await j("PATCH", url, { qty: " 12 " })).data.item.qty, 12, "a string of digits is still a quantity");
+  assert.equal((await j("PATCH", url, { qty: 3.5 })).status, 400);
+
+  // Budget: every request is charged, so every request is logged — the ones turned down too.
+  const { data: b } = await j("POST", "/api/scenarios", { low: 2, seed: 4, stress: "budget" });
+  const at = `/api/scenarios/${b.id}`;
+  const statuses = [
+    (await j("GET", `${at}/items`)).status,
+    (await j("PATCH", `${at}/items/${b.items[0].id}`, { qty: -1 })).status,
+    (await j("PATCH", `${at}/items/${b.items[0].id}`, { status: "" })).status,
+    (await j("PATCH", `${at}/items/${b.items[0].id}`, {})).status,
+    (await j("PATCH", `${at}/items/sku-0000`, { qty: 1 })).status,
+    (await j("GET", `${at}/items/sku-0000`)).status,
+    (await j("POST", `${at}/confirm`, {})).status,
+    (await j("PATCH", `${at}/items/${b.items[0].id}`, { qty: 1 })).status,
+  ];
+  assert.deepEqual(statuses, [200, 400, 400, 400, 404, 404, 400, 429]);
+  const bstate = (await j("GET", at)).data;
+  assert.equal(bstate.used, 7);
+  assert.deepEqual(bstate.ops.map((o) => [o.op, o.status]), [["list", 200], ["update", 400], ["update", 400], ["update", 400], ["update", 404], ["get", 404], ["confirm", 400], ["update", 429]]);
+  assert.equal(bstate.ops.filter((o) => o.status !== 429).length, bstate.used, "the op log is what the scenario was charged for");
+  assert.ok(bstate.ops.filter((o) => o.status === 400 || o.status === 404).every((o) => typeof o.error === "string" && o.error), "a refusal says why");
+  assert.equal(bstate.ops[4].id, "sku-0000");
+});
+
+test("logs: a pattern that backtracks without end is cut off, and the server goes on serving", async () => {
+  const line = "2026-01-01T00:00:00Z host-1 svc=api level=INFO req=abc123 latency=12 bytes=100 msg=ok all good here and more words";
+  const { id } = await (await fetch(base + "/api/logs", { method: "POST", headers: { "content-type": "text/plain" }, body: line })).json();
+  const slow = encodeURIComponent("^(\\S+\\s?)+latency=999999$");
+  const t0 = Date.now();
+  const r = await j("GET", `/api/logs/${id}?grep=${slow}`);
+  assert.equal(r.status, 400);
+  assert.match(r.data.error, /pattern too slow/);
+  assert.ok(Date.now() - t0 < 2000, `answered in ${Date.now() - t0} ms`);
+  assert.equal((await j("GET", `/api/logs/${id}/count?grep=${slow}`)).status, 400);
+  assert.deepEqual((await j("GET", `/api/logs/${id}/count?grep=level%3DINFO`)).data, { id, count: 1 }, "the next search is served");
+  assert.equal((await j("GET", "/health")).status, 200);
+});
+
+test("logs: a log outlives the logs posted after it", async () => {
+  const post = async (text) => (await (await fetch(base + "/api/logs", { method: "POST", headers: { "content-type": "text/plain" }, body: text })).json()).id;
+  const first = await post("a level=ERROR\nb level=INFO");
+  for (let i = 0; i < 100; i++) await post(`line ${i} level=INFO`);
+  const r = await j("GET", `/api/logs/${first}?grep=ERROR`);
+  assert.equal(r.status, 200, "a trial's log is still there after a hundred later trials posted theirs");
+  assert.equal(r.data.total, 1);
+});
+
 test("logs: posted as text, searched by regex with numbered matches and counts", async () => {
   const text = ["a host-1 level=INFO", "b host-2 level=ERROR", "c host-3 level=ERROR req=7f3a2c", "d host-1 level=WARN"].join("\n");
   const res = await fetch(base + "/api/logs", { method: "POST", headers: { "content-type": "text/plain" }, body: text });

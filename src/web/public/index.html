@@ -60,6 +60,11 @@
             <span class="field-tools"><button type="button" class="link" data-all="tasks">all</button><button type="button" class="link" data-none="tasks">none</button></span>
           </div>
           <div id="tasks" class="groups"></div>
+          <div class="add-level">
+            <input id="task-add" type="text" class="filter" placeholder="add a level: wordmath9, restock20&hellip;" aria-label="Add a task at another level of its family" autocomplete="off" spellcheck="false" list="task-levels" />
+            <datalist id="task-levels"></datalist>
+            <p id="task-add-note" class="hint" hidden></p>
+          </div>
         </section>
 
         <section class="field">
@@ -90,7 +95,7 @@
 
         <section class="field settings">
           <div class="field-head"><span class="eyebrow">Settings</span></div>
-          <div class="setting"><label for="count">trials / cell</label><input id="count" type="number" min="1" max="20" value="1" /></div>
+          <div class="setting"><label for="count">trials / cell</label><input id="count" type="number" min="1" max="20" step="1" value="1" /></div>
           <div class="setting"><label for="parallel" title="Trials in flight at once. Real-harness arms always run alone (they are scored from the webserver's time-windowed log). Latencies measured under parallel load include queueing.">in parallel</label><input id="parallel" type="number" min="1" max="16" value="1" /></div>
           <div class="setting"><label for="temperature" title="Sent as-is with every request. Blank keeps the provider default; some models reject non-default values.">temperature</label><input id="temperature" type="number" step="0.1" min="0" max="2" placeholder="default" /></div>
           <div class="setting"><label for="seed" title="Sent as-is with every request where the provider supports it (OpenAI, Ollama).">seed</label><input id="seed" type="number" step="1" placeholder="none" /></div>
@@ -118,6 +123,10 @@
 
     <!-- ============ results ============ -->
     <main class="results">
+      <!-- What an action on the open run was refused with, or a server that stopped answering: in
+           the results column, where the viewer is looking, and in view while the report scrolls. -->
+      <div id="report-error" class="notice" role="alert" hidden></div>
+
       <div id="empty" class="empty panel">
         <p class="serif">No run selected.</p>
         <p class="hint">Set one up in <b>New run</b>, or pick a past run from the header.</p>
@@ -158,6 +167,23 @@
             <div id="abstention-legend" class="legend"></div>
           </div>
           <div id="abstention" class="costview"></div>
+        </section>
+
+        <section id="gauge-block" class="block panel" hidden>
+          <div class="block-head">
+            <h3 class="serif-title">Where it breaks</h3>
+            <div id="gauge-legend" class="legend"></div>
+          </div>
+          <div id="gauge" class="gauge"></div>
+          <div id="gauge-again" class="again"></div>
+        </section>
+
+        <section id="failures-block" class="block panel" hidden>
+          <div class="block-head">
+            <h3 class="serif-title">Why trials failed</h3>
+            <div id="failures-legend" class="legend"></div>
+          </div>
+          <div id="failures" class="failures"></div>
         </section>
 
         <section id="scorecard-block" class="block panel" hidden>
@@ -203,10 +229,12 @@
             <h3 id="live-title" class="serif-title">Trials</h3>
             <div class="legend">
               <span><i class="key pass"></i>pass</span><span><i class="key fail"></i>fail</span>
+              <span title="the trial never produced an answer to score: the endpoint, the request or the bench"><i class="key error"></i>error</span>
               <span><i class="key running"></i>running</span><span><i class="key queued"></i>queued</span>
+              <span id="notrun-key" hidden title="planned, and never run: the run was cut, cancelled, or an endpoint stayed down"><i class="key notrun"></i>not run</span>
             </div>
           </div>
-          <div id="live" class="live"></div>
+          <div id="live" class="live" role="group" aria-label="Trials, one cell each. The arrow keys move between the cells; Enter opens one."></div>
         </section>
 
         <section class="block panel">
@@ -234,7 +262,7 @@
   </div>
 
   <!-- ============ trial detail ============ -->
-  <aside id="detail" class="detail" hidden aria-label="Trial detail">
+  <aside id="detail" class="detail" hidden role="dialog" aria-modal="true" aria-labelledby="detail-title" tabindex="-1">
     <div class="detail-head">
       <div class="detail-title-wrap">
         <div id="detail-crumbs" class="crumbs"></div>

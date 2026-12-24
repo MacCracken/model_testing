@@ -155,3 +155,134 @@ test("runWithTools continues a conversation handed in as history and hands it ba
   const single = await client.runWithTools("q", [{ name: "noop", parameters: {}, impl: async () => "done" }], "");
   assert.deepEqual(single.messages.map((m) => m.role), ["user", "assistant", "tool", "assistant"]);
 });
+
+// ---- a stream that did not finish is an error, not an answer -----------------------------------
+
+// The raw SSE text as one reply, for the shapes sseFetch's `data:` framing cannot write.
+const rawFetch = (body, { status = 200 } = {}) => async () => new Response(new ReadableStream({ start(c) { if (body) c.enqueue(new TextEncoder().encode(body)); c.close(); } }), { status });
+const data = (o) => `data: ${typeof o === "string" ? o : JSON.stringify(o)}\n\n`;
+const client = (fetchImpl, opts = {}) => new Client({ name: "local:m", model: "m", apiKey: "k", url: "http://x/v1/chat/completions", fetchImpl, ...opts });
+const hi = [{ role: "user", content: "hi" }];
+// assert.rejects holds a pattern against "Error: …"; these read the message itself, so ^ and $ mean it.
+const says = (re) => (err) => { assert.match(err.message, re); return true; };
+
+test("a provider's error inside a 200 stream throws with the client's name, whatever shape it takes", async () => {
+  // OpenAI, vLLM: an error object as a data chunk, after the first tokens.
+  await assert.rejects(client(sseFetch([chunk({ content: "The answer is" }), { error: { message: "upstream worker crashed" } }, "[DONE]"])).chat(hi),
+    says(/^local:m: the provider reported an error mid-stream: upstream worker crashed — the stream from http:\/\/x\/v1\/chat\/completions ended early$/));
+  // The error as the only event.
+  await assert.rejects(client(sseFetch([{ error: { message: "model not loaded", type: "server_error" } }])).chat(hi), says(/mid-stream: model not loaded/));
+  // Anthropic: `event: error` ahead of the data line.
+  await assert.rejects(client(rawFetch(data(chunk({ content: "The" })) + `event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } })}\n\n`)).chat(hi), says(/mid-stream: Overloaded/));
+  await assert.rejects(client(rawFetch(data(chunk({ content: "The" })) + `event: error\ndata: ${JSON.stringify({ message: "slot unavailable" })}\n\n`)).chat(hi), says(/mid-stream: slot unavailable/));
+  // llama.cpp: its own SSE field.
+  await assert.rejects(client(rawFetch(data(chunk({ content: "The" })) + `error: ${JSON.stringify({ code: 500, message: "context shift failed" })}\n\n`)).chat(hi), says(/mid-stream: context shift failed/));
+  // A finish_reason that says so.
+  await assert.rejects(client(sseFetch([chunk({ content: "abc" }), chunk({}, "error"), "[DONE]"])).chat(hi), says(/local:m: finish_reason "error" — the stream .* ended early/));
+  // "error": null on an ordinary chunk is not an error.
+  const fine = await client(sseFetch([{ ...chunk({ content: "ok" }, "stop"), error: null }, "[DONE]"])).chat(hi);
+  assert.equal(fine.text, "ok");
+});
+
+test("a stream that closes with neither a finish_reason nor [DONE] throws; either marker alone is a finished stream", async () => {
+  await assert.rejects(client(sseFetch([chunk({ content: "{\"work\":[\"12 * 4 = 48\"],\"ans" })])).chat(hi), says(/^local:m: no finish_reason and no \[DONE\] — the stream from .* ended early$/));
+  await assert.rejects(client(sseFetch([chunk({ tool_calls: [{ index: 0, id: "c1", function: { name: "get_item", arguments: "{\"id\":" } }] })])).chat(hi), says(/no finish_reason and no \[DONE\]/), "a call cut off mid-arguments is not a call");
+  const finished = await client(sseFetch([chunk({ content: "ok" }, "stop")])).chat(hi);
+  assert.deepEqual([finished.text, finished.finishReason], ["ok", "stop"], "a finish_reason without [DONE]");
+  const done = await client(sseFetch([chunk({ content: "ok" }), "[DONE]"])).chat(hi);
+  assert.deepEqual([done.text, done.finishReason], ["ok", "stop"], "[DONE] without a finish_reason");
+});
+
+test("a 200 that is not a stream: an error body throws, a whole completion is read as one, anything else throws", async () => {
+  await assert.rejects(client(rawFetch(JSON.stringify({ error: { message: "bad gateway upstream" } }))).chat(hi), says(/^local:m: the provider reported an error: bad gateway upstream — /));
+  await assert.rejects(client(rawFetch("")).chat(hi), says(/local:m: an empty reply — /));
+  await assert.rejects(client(rawFetch("<html>502 Bad Gateway</html>")).chat(hi), says(/local:m: no stream in the reply \(it began "<html>502 Bad Gateway<\/html>"\)/));
+  // A server that ignored `stream: true`: the answer is there, with its usage and its tool calls.
+  const whole = await client(rawFetch(JSON.stringify({ choices: [{ message: { content: "OK", tool_calls: [{ id: "c1", function: { name: "noop", arguments: "{\"a\":1}" } }] }, finish_reason: "tool_calls" }], usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 } }, null, 2))).chat(hi);
+  assert.equal(whole.text, "OK");
+  assert.deepEqual(whole.toolCalls, [{ id: "c1", name: "noop", arguments: { a: 1 } }]);
+  assert.deepEqual(whole.usage, { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 });
+  assert.equal(whole.ttftMs, null);
+});
+
+test("whole tool calls that all arrive at index 0 stay separate calls", async () => {
+  const r = await client(sseFetch([
+    chunk({ tool_calls: [{ index: 0, id: "call_a", function: { name: "get_item", arguments: "{\"id\":\"a\"}" } }] }),
+    chunk({ tool_calls: [{ index: 0, id: "call_b", function: { name: "get_item", arguments: "{\"id\":\"b\"}" } }] }),
+    chunk({}, "tool_calls"),
+    "[DONE]",
+  ])).chat(hi, [{ name: "get_item", parameters: {} }]);
+  assert.deepEqual(r.toolCalls, [{ id: "call_a", name: "get_item", arguments: { id: "a" } }, { id: "call_b", name: "get_item", arguments: { id: "b" } }], "was one call named get_itemget_item with no arguments");
+  // A call split across chunks that repeats its id is still one call.
+  const split = await client(sseFetch([
+    chunk({ tool_calls: [{ index: 0, id: "call_a", function: { name: "get_item", arguments: "{\"id\":" } }] }),
+    chunk({ tool_calls: [{ index: 0, id: "call_a", function: { arguments: "\"a\"}" } }] }),
+    chunk({}, "tool_calls"),
+    "[DONE]",
+  ])).chat(hi, [{ name: "get_item", parameters: {} }]);
+  assert.deepEqual(split.toolCalls, [{ id: "call_a", name: "get_item", arguments: { id: "a" } }]);
+});
+
+test("the timeout names the client and how long it waited", async () => {
+  const hung = client((_url, init) => new Promise((_resolve, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason))), { timeoutMs: 20 });
+  await assert.rejects(hung.chat(hi), says(/^local:m: request timed out after 20 ms$/));
+  const cancel = new AbortController();
+  const p = client((_url, init) => new Promise((_resolve, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason))), { timeoutMs: 120_000 }).chat(hi, undefined, { signal: cancel.signal });
+  cancel.abort(new Error("cancelled"));
+  await assert.rejects(p, says(/^cancelled$/), "a cancellation keeps its own reason");
+});
+
+// ---- the loop: usage with its details, and a call whose arguments never parsed ------------------
+
+test("runWithTools sums usage across rounds with the cached and reasoning details", async () => {
+  const usage = { prompt_tokens: 2000, completion_tokens: 10, total_tokens: 2010, prompt_tokens_details: { cached_tokens: 1536 }, completion_tokens_details: { reasoning_tokens: 4 } };
+  let round = 0;
+  const c = client(async () => {
+    round += 1;
+    return round === 1
+      ? sseFetch([chunk({ tool_calls: [{ index: 0, id: "c1", function: { name: "noop", arguments: "{}" } }] }, "tool_calls"), { choices: [], usage }, "[DONE]"])()
+      : sseFetch([chunk({ content: "{\"ok\":1}" }, "stop"), { choices: [], usage }, "[DONE]"])();
+  });
+  const r = await c.runWithTools("go", [{ name: "noop", parameters: {}, impl: async () => "done" }], "");
+  assert.deepEqual(r.usage, { prompt_tokens: 4000, completion_tokens: 20, total_tokens: 4020, prompt_tokens_details: { cached_tokens: 3072 }, completion_tokens_details: { reasoning_tokens: 8 } });
+  assert.deepEqual(r.turns.map((t) => t.usage.prompt_tokens_details.cached_tokens), [1536, 1536], "each round keeps its own");
+  // A route that reports no details gets none invented: not reported is not zero.
+  round = 0;
+  const bare = { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 };
+  const plain = client(async () => {
+    round += 1;
+    return round === 1
+      ? sseFetch([chunk({ tool_calls: [{ index: 0, id: "c1", function: { name: "noop", arguments: "{}" } }] }, "tool_calls"), { choices: [], usage: bare }, "[DONE]"])()
+      : sseFetch([chunk({ content: "x" }, "stop"), { choices: [], usage: bare }, "[DONE]"])();
+  });
+  assert.deepEqual((await plain.runWithTools("go", [{ name: "noop", parameters: {}, impl: async () => "done" }], "")).usage, { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 });
+});
+
+test("a tool call whose arguments are not valid JSON is not run: the model is told, and the row keeps the text", async () => {
+  const bodies = [];
+  let ran = 0;
+  let round = 0;
+  const c = client(async (_url, init) => {
+    bodies.push(JSON.parse(init.body));
+    round += 1;
+    return round === 1
+      ? sseFetch([chunk({ tool_calls: [{ index: 0, id: "c1", function: { name: "update_item", arguments: "{\"id\": \"sku-7\", \"qty\": 4" } }] }, "length"), "[DONE]"])()
+      : sseFetch([chunk({ content: "done" }, "stop"), "[DONE]"])();
+  });
+  const r = await c.runWithTools("go", [{ name: "update_item", parameters: {}, impl: async () => { ran += 1; return { ok: true }; } }], "");
+  assert.equal(ran, 0, "the impl was run with {} before");
+  assert.deepEqual(r.toolCalls, [{ id: "c1", name: "update_item", arguments: {}, rawArguments: "{\"id\": \"sku-7\", \"qty\": 4" }]);
+  assert.deepEqual(r.toolResults, [{ id: "c1", name: "update_item", ok: false, arguments: {}, content: "tool error: the arguments were not valid JSON — send the call again with a complete JSON object" }]);
+  const replayed = bodies[1].messages.find((m) => m.tool_calls);
+  assert.equal(replayed.tool_calls[0].function.arguments, "{}", "the history stays valid JSON for the route");
+  assert.match(bodies[1].messages.at(-1).content, /not valid JSON/);
+  // No arguments at all is a call with none, on both paths; an array is not an argument object.
+  const c2 = client(async () => new Response("{}"));
+  assert.deepEqual(c2.readToolArgs({ function: { arguments: "" } }), { arguments: {} });
+  assert.deepEqual(c2.readToolArgs({ function: { arguments: "null" } }), { arguments: {} });
+  assert.deepEqual(c2.readToolArgs({ function: { arguments: { a: 1 } } }), { arguments: { a: 1 } });
+  assert.deepEqual(c2.readToolArgs({ function: { arguments: "[1,2]" } }), { arguments: {}, rawArguments: "[1,2]" });
+  assert.deepEqual(c2.parseToolArgs({ function: { arguments: "{\"a\":" } }), {});
+  const plain = new Client({ name: "t", model: "m", apiKey: "k", url: "http://x", stream: false, fetchImpl: async () => new Response(JSON.stringify({ choices: [{ message: { content: "", tool_calls: [{ id: "c9", function: { name: "f", arguments: "{\"a\":" } }] }, finish_reason: "length" }] })) });
+  assert.deepEqual((await plain.chat(hi)).toolCalls, [{ id: "c9", name: "f", arguments: {}, rawArguments: "{\"a\":" }]);
+});

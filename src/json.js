@@ -11,6 +11,13 @@ export function parseJSONLoose(text) {
   const s = String(text).trim();
   if (!s) return null;
 
+  // An answer that is a JSON object or array as a whole is the answer: a fence inside one of its
+  // strings (the code family's fenced `code` value, a ```[1, 2]``` quoted in the working) is
+  // content, and peeling it would return a fragment. A bare string or number is read on the path
+  // below, as it always was.
+  const whole = tryParse(s);
+  if (whole !== null && typeof whole === "object") return whole;
+
   // Fenced blocks first — the ```json ones before the rest, since a model may fence its working
   // before its answer — then the whole text. Each candidate is tried as is, then as its first
   // balanced {...} or [...] block.

@@ -3,13 +3,22 @@
 // One JSON file per run under `results/runs/`. `results/` is gitignored; nothing here assumes
 // the directory exists yet.
 
-import { mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync, existsSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync, renameSync, rmSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
+import { PROJECT_ROOT } from "./util.js";
 
-const ROOT = process.env.RESULTS_DIR
-  ? resolve(process.env.RESULTS_DIR)
-  : resolve(process.cwd(), "results");
+// Where the runs live: RESULTS_DIR when set; else the working directory's `results/` when the
+// command was started somewhere that is a bench home — it has a `results/` already, or a `.env` of
+// its own (the rule `.env` itself is found by, `envFilePath` in util.js); else the checkout's. A
+// scheduler that starts `node /path/to/src/cli.js …` from another directory takes its keys from the
+// checkout, and its runs belong beside the ones every other command reads, not in `<cwd>/results`.
+export function defaultResultsRoot({ env = process.env, cwd = process.cwd(), root = PROJECT_ROOT, exists = existsSync } = {}) {
+  if (env.RESULTS_DIR) return resolve(env.RESULTS_DIR);
+  return exists(resolve(cwd, "results")) || exists(resolve(cwd, ".env")) ? resolve(cwd, "results") : resolve(root, "results");
+}
+
+const ROOT = defaultResultsRoot();
 
 const RUNS_DIR = join(ROOT, "runs");
 
@@ -40,9 +49,19 @@ function pathFor(id) {
   return join(runsDir(), `${id}.json`);
 }
 
+// Written beside the file and renamed over it. A live web run is saved after every trial, and a
+// save cut short (a kill, a crash, a full disk) would otherwise leave half a JSON document where
+// the run was: unreadable, so listed as absent and dropped from the index. The `.tmp` name ends in
+// nothing a listing reads, and the next save writes over a leftover one.
+export function writeFileAtomic(path, body) {
+  const tmp = `${path}.tmp`;
+  writeFileSync(tmp, body);
+  renameSync(tmp, path);
+}
+
 export function saveRun(run) {
   const p = pathFor(run.id);
-  writeFileSync(p, JSON.stringify(run, null, 2));
+  writeFileAtomic(p, JSON.stringify(run, null, 2));
   for (const fn of saveListeners) {
     try { fn(run, p); } catch { /* an index must never block a save */ }
   }
@@ -81,8 +100,11 @@ export function listRuns({ limit = 100 } = {}) {
   } catch {
     return [];
   }
+  // Until `limit` runs are in hand, not the first `limit` file names: a .json that is not a run (a
+  // stray document, a half-written file) took a place and one run fewer came back.
   const runs = [];
-  for (const f of files.sort().reverse().slice(0, limit)) {
+  for (const f of files.sort().reverse()) {
+    if (runs.length >= limit) break;
     const run = loadRun(f.replace(/\.json$/, ""));
     if (run) runs.push(runHeader(run));
   }

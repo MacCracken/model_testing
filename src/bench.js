@@ -7,32 +7,40 @@
 //   node src/bench.js --task wordmath4,tally60 --modes noHarness,harness --clients openai:gpt-4o-mini --count 4 --instance-seed 7   # same problems every run
 //   node src/bench.js --task hello --clients local            # every local model
 //
+// Flags are written "--flag value". A flag this command does not read, a --flag=value, a flag
+// without its value and a number that is not one are errors (args.js); so is a named client that
+// does not resolve, unless --skip-missing says to run without it.
+//
 // Every run is saved under results/runs/ (so the web UI can review it too); --json also prints
-// the rows to stdout, --no-save skips persistence.
+// the rows to stdout, --no-save skips persistence. Ctrl-C (or a kill) stops the run after the trials
+// in flight and saves what completed as "cancelled", to be filled with --replay <run> --holes.
 
 import "./env.js";
-import { scoredInstances, instanceKey } from "./store.js";
+import { resolve as resolvePath } from "node:path";
+import { indexRuns, scoredInstances, instanceKey } from "./store.js";
 import { lineageOf } from "./lineage.js";
-import { getTask, tasks as allTasks } from "./tasks/registry.js";
-import { endpointsFor, resolveClients } from "./providers/index.js";
-import { runMatrix, planMatrix, isStructuredMode, describeSignificance, compareRows, describePaired, errorKindOf, MODE_NAMES, DEFAULT_MODES } from "./runner.js";
+import { getTask, tasks as allTasks, capabilityMap, levelMap } from "./tasks/registry.js";
+import { endpointsFor, resolveClients, unresolvedClients, describeUnresolved, modelNote, whyUnresolved } from "./providers/index.js";
+import { runMatrix, planMatrix, trialKey, isStructuredMode, describeSignificance, compareRows, describePaired, describeSetAside, errorKindOf, MODE_NAMES, DEFAULT_MODES } from "./runner.js";
 import { preflight, checkClientWith, checkServer } from "./preflight.js";
-import { holesOf, stillOpen, describeHoles, describeFill } from "./holes.js";
-import { newRunId, saveRun, loadRun } from "./results.js";
+import { holesOf, stillOpen, describeHoles, describeFill, gaugeRefusal } from "./holes.js";
+import { newRunId, saveRun, loadRun, resultsRoot } from "./results.js";
 import { pricingFor } from "./prices.js";
 import { parseArgs } from "./args.js";
 import { benchVersions } from "./version.js";
-import { thermalState, sampleEnvironment } from "./thermal.js";
+import { thermalState, sampleEnvironment, thermalSummary } from "./thermal.js";
 import { makeJudge } from "./judge.js";
 import { envValue } from "./util.js";
 import { gatesFromArgs, gateNames, gateRun, describeRunGates } from "./gates.js";
+import { schemaText } from "./report.js";
 
 // The judge model for open-ended tasks: --judge provider:model, else BENCH_JUDGE, else none.
 export function resolveJudge(spec) {
   const chosen = spec || envValue("BENCH_JUDGE");
   if (!chosen) return null;
   const [client] = resolveClients(chosen);
-  if (!client) throw new Error(`--judge ${chosen}: no usable client (unknown provider, missing key, or a harness arm)`);
+  // The reason by name where there is one: a retired id, a key that is not set, an unknown provider.
+  if (!client) throw new Error(`--judge ${chosen}: ${whyUnresolved(chosen) ?? "no usable client (unknown provider, missing key, or a harness arm)"}`);
   if (client.structuredOnly) throw new Error(`--judge ${chosen}: a harness arm cannot be the judge`);
   return makeJudge(client);
 }
@@ -42,13 +50,23 @@ function fail(msg) {
   process.exit(1);
 }
 
+// main() as an entry point runs it: an error (a bad flag included) is one JSON line on stderr and
+// exit 1. `cli bench`, `cli replay` and `cli suite` call this in their own process — a wrapper
+// process would have to pass signals on, and a Ctrl-C would reach the run twice.
+export const run = (argv, opts) => main(argv, opts).catch((err) => fail(err.message));
+
+// The flags a run reads (parseArgs keys); anything else on its command line is an error.
+export const BENCH_FLAGS = ["task", "mode", "provider", "model", "clients", "count", "parallel", "instanceSeed", "json", "noSave", "temperature", "seed", "modelParam", "judge", "replay", "gate", "gates", "timeBox", "strict", "minTrials", "effort", "noPreflight", "endpointWaits", "holes", "skipMissing"];
+
+// A name given twice is one task (or mode): twice in the matrix it would run every trial twice
+// under one trial key, and nothing pairs on a key that is not unique.
 export function resolveTasks(spec) {
   if (!spec) return allTasks;
   const names = (Array.isArray(spec) ? spec : String(spec).split(","))
     .map((s) => String(s).trim())
     .filter(Boolean);
   if (!names.length || names.includes("all")) return allTasks;
-  return names.map(getTask);
+  return [...new Set(names)].map(getTask);
 }
 
 export function resolveModes(spec) {
@@ -60,7 +78,7 @@ export function resolveModes(spec) {
   for (const m of modes) {
     if (!MODE_NAMES.includes(m)) throw new Error(`--mode must be one of ${MODE_NAMES.join(", ")}, got "${m}"`);
   }
-  return modes;
+  return [...new Set(modes)];
 }
 
 // The determinism knobs from the CLI, keeping only the ones actually given.
@@ -84,13 +102,17 @@ export function modelParamsFrom({ temperature, seed, modelParam, effort } = {}) 
   return params;
 }
 
-// Human-readable note for each (task, mode) pair a run skips because the task has no such spec.
+// Human-readable note for each (task, mode) pair a run skips: the task has no such spec, it is
+// graded by a judge the run does not have, an arm cannot run it, or its endpoint went down. A
+// variant shares its base client's endpoint, so "its endpoint" covers both names.
 export function describeSkipped(skipped) {
   return skipped.map((s) => (s.why === "endpoint down"
-    ? `${s.task}/${s.mode} for ${s.client}: ${s.trials} trial${s.trials === 1 ? "" : "s"} not run — ${s.endpoint === s.client ? "its endpoint" : s.endpoint} stopped answering`
-    : s.client
-      ? `${s.task}/${s.mode} skipped for ${s.client}: ${s.why === "multi-turn" ? "a harness arm cannot take a user's scripted turns" : "a harness arm runs structured modes only"}`
-      : `${s.task}/${s.mode} skipped: the task declares no ${s.mode} spec`));
+    ? `${s.task}/${s.mode} for ${s.client}: ${s.trials} trial${s.trials === 1 ? "" : "s"} not run — ${s.endpoint === s.client || String(s.client).startsWith(`${s.endpoint}@`) ? "its endpoint" : s.endpoint} stopped answering`
+    : s.why === "no judge"
+      ? `${s.task}/${s.mode} skipped: graded by a judge and the run has none (--judge provider:model or BENCH_JUDGE)`
+      : s.client
+        ? `${s.task}/${s.mode} skipped for ${s.client}: ${s.why === "multi-turn" ? "a harness arm cannot take a user's scripted turns" : "a harness arm runs structured modes only"}`
+        : `${s.task}/${s.mode} skipped: the task declares no ${s.mode} spec`));
 }
 
 // What a run's error rows were, by whose failure: "12 transport, 3 timeout". Rows from before the
@@ -110,10 +132,14 @@ export function replayArgs(run, args = {}) {
   if (args.task === undefined && c.tasks?.length) out.task = c.tasks.join(",");
   if (args.mode === undefined && c.modes?.length) out.mode = c.modes.join(",");
   if (args.clients === undefined && c.clients?.length) out.clients = c.clients.join(",");
-  if (args.count === undefined && Number.isInteger(c.count)) out.count = c.count;
-  if (args.parallel === undefined && Number.isInteger(c.parallel)) out.parallel = c.parallel;
+  if (args.count === undefined && Number.isInteger(c.count) && c.count >= 1) out.count = c.count;
+  if (args.parallel === undefined && Number.isInteger(c.parallel) && c.parallel >= 1) out.parallel = c.parallel;
   if (args.instanceSeed === undefined && Number.isInteger(c.instanceSeed)) out.instanceSeed = c.instanceSeed;
   if (args.judge === undefined && c.judge) out.judge = c.judge;
+  // A fill (or a replay of one) ran only the trials it lists, so its replay runs those and not the
+  // whole matrix of its configuration. With another task, mode, client or count on the command line
+  // the keys would name other trials than the ones asked for: the list is dropped.
+  if (Array.isArray(c.only) && c.only.length && ["task", "mode", "clients", "count"].every((k) => args[k] === undefined)) out.only = c.only;
   return out;
 }
 
@@ -121,26 +147,44 @@ export function replayArgs(run, args = {}) {
 export function describeReplay(parent, run) {
   const c = compareRows(parent.rows ?? [], run.rows ?? []);
   const L = [`replay of ${parent.id}: ${c.pairs} paired trial(s) (${c.unpairedA} parent-only, ${c.unpairedB} replay-only)`];
+  // An error row is no answer: a pair with one on either side is set aside and counted, never a discordant pair.
+  const aside = describeSetAside(c, { a: "parent", b: "replay" });
+  if (aside) L.push(aside);
   if (!c.pairs) {
-    L.push("nothing pairs — a pair needs the same task and trial index, and the same client when both runs share models; narrow with --clients, --task or --modes");
+    L.push(c.setAside
+      ? `nothing pairs — every trial both runs have is an error row on one side; replay ${parent.id} --holes runs the parent's lost trials again`
+      : "nothing pairs — a pair needs the same task and trial index, and the same client when both runs share models; narrow with --clients, --task or --modes");
     return L.join("\n");
   }
-  L.push(`${"task".padEnd(12)} ${"parent".padEnd(7)} ${"replay".padEnd(7)} both  parent-only  replay-only  neither  McNemar`);
+  const wTask = Math.max(12, ...Object.keys(c.byTask).map((t) => t.length));
+  L.push(`${"task".padEnd(wTask)} ${"parent".padEnd(7)} ${"replay".padEnd(7)} both  parent-only  replay-only  neither  McNemar`);
   for (const [task, d] of Object.entries(c.byTask)) {
-    L.push(`${task.padEnd(12)} ${(d.aPct.toFixed(0) + "%").padEnd(7)} ${(d.bPct.toFixed(0) + "%").padEnd(7)} ${String(d.both).padStart(4)}  ${String(d.onlyBase).padStart(11)}  ${String(d.onlyTreat).padStart(11)}  ${String(d.neither).padStart(7)}  p=${d.pValue.toFixed(3)}${d.significant ? " *" : ""}`);
+    L.push(`${task.padEnd(wTask)} ${(d.aPct.toFixed(0) + "%").padEnd(7)} ${(d.bPct.toFixed(0) + "%").padEnd(7)} ${String(d.both).padStart(4)}  ${String(d.onlyBase).padStart(11)}  ${String(d.onlyTreat).padStart(11)}  ${String(d.neither).padStart(7)}  p=${d.pValue.toFixed(3)}${d.significant ? " *" : ""}`);
   }
   if (c.overall) L.push(`overall: parent ${c.overall.aPct.toFixed(1)}% → replay ${c.overall.bPct.toFixed(1)}% · ${describePaired(c.overall)}`);
   return L.join("\n");
 }
 
-async function main() {
-  const args = parseArgs(process.argv.slice(2));
+/**
+ * A whole CLI run: the arguments, the preflight, the matrix with pricing and the dead-endpoint
+ * stop, the run record, the gates and the exit code. aggregate.js is this same function with
+ * another default client list and the full report after the run (`report`), so the two entry
+ * points cannot differ in what protects a run or in what a row records.
+ */
+export async function main(argv = process.argv.slice(2), { source = "cli", everyClient = false, report = null } = {}) {
+  const args = parseArgs(argv, { allow: BENCH_FLAGS, positionals: 0, command: source === "aggregate" ? "aggregate" : "bench" });
+  // What the command line itself names, before a replay fills in the rest: a client typed here
+  // that does not resolve stops the run; one inherited from the parent is a warning.
+  const clientsTyped = args.clients !== undefined || args.provider !== undefined || args.model !== undefined;
 
   // --replay <run>: the saved run's configuration, each part overridable, and the new run parented to it.
   let parentRun = null;
   if (args.replay) {
     parentRun = loadRun(args.replay);
     if (!parentRun) fail(`unknown run: ${args.replay}`);
+    // A gauge run is a walk: its tasks × count is a rectangle it never asked for, so neither a
+    // replay nor a fill of it is the same measurement. The gauge line walks it again.
+    if (parentRun.config?.gauge) fail(gaugeRefusal(parentRun));
     Object.assign(args, replayArgs(parentRun, args));
   }
 
@@ -153,16 +197,30 @@ async function main() {
   }
 
   const count = args.count ?? 1;
-  const parallel = Math.max(1, Math.floor(args.parallel ?? 1) || 1);
+  const parallel = args.parallel ?? 1;
+  const quiet = !!args.json;
 
-  // --clients takes precedence over --provider/--model.
+  // --clients takes precedence over --provider/--model. The comparative report's default is every
+  // configured model; a run's is one named model.
   const modelParams = { ...(args.replayParams ?? {}), ...modelParamsFrom(args) };
-  const clients = args.clients
-    ? resolveClients(args.clients, { modelParams })
-    : resolveClients([{ provider: args.provider ?? "openai", model: args.model ?? "gpt-4o-mini" }], { modelParams });
-  if (!clients.length) {
-    fail(`no client resolved — check the model name and that ${(args.provider ?? "the provider").toUpperCase()}_API_KEY is set in .env`);
+  const clientSpec = args.clients ?? (everyClient && !clientsTyped ? null : [{ provider: args.provider ?? "openai", model: args.model ?? "gpt-4o-mini" }]);
+  let clients, unresolved;
+  try {
+    clients = resolveClients(clientSpec, { modelParams });
+    unresolved = clientSpec ? describeUnresolved(unresolvedClients(clientSpec)) : [];
+  } catch (err) {
+    fail(err.message);
   }
+  // "Every configured model" leaves the harness arms to be named: each is an agent with its own
+  // tools and its own bill, not one more model to line up.
+  if (!clientSpec) clients = clients.filter((c) => !c.structuredOnly);
+  if (!clients.length) fail(`no client resolved — ${unresolved.join("; ") || "no provider has a key or a model listed; name one with --clients provider:model"}`);
+  // A named client that does not resolve is not dropped in silence: a typo in one of two would turn
+  // an A/B into a single-model run. A list inherited from a replayed run goes on with what resolves.
+  if (unresolved.length && clientsTyped && !args.skipMissing) fail(`${unresolved.join("; ")} (--skip-missing runs without ${unresolved.length === 1 ? "it" : "them"})`);
+  for (const line of unresolved) console.error(`client not run — ${line}`);
+  const requestedClients = clientSpec ? (Array.isArray(clientSpec) ? clientSpec : String(clientSpec).split(",")).map((s) => (typeof s === "string" ? s.trim() : `${s.provider}:${s.model}`)).filter(Boolean) : null;
+  if (!clientSpec && !quiet) console.log(`clients  ${clients.map((c) => c.name).join(", ")}  (every configured model; name some with --clients)`);
 
   let judge = null;
   try { judge = resolveJudge(args.judge); } catch (err) { fail(err.message); }
@@ -171,20 +229,17 @@ async function main() {
   // evaluated once the run is saved — with an exit code, so a checkpoint can fail CI.
   let gateSpec = null;
   if (args.gate?.length || args.gates) {
-    try { gateSpec = gatesFromArgs(args, gateNames(allTasks), { fallbackMinTrials: count }); } catch (err) { fail(err.message); }
+    // A task gate may name any task that resolves — a level this run mints (wordmath9) like a
+    // registered one; a family:level gate stays on the registered levels (gates.js).
+    const names = { ...gateNames(allTasks), resolves: (name) => { try { return !!getTask(name); } catch { return false; } } };
+    try { gateSpec = gatesFromArgs(args, names, { fallbackMinTrials: count }); } catch (err) { fail(err.message); }
   }
-  const capabilitiesOfAll = Object.fromEntries(allTasks.map((t) => [t.name, t.capabilities ?? []]));
-  const levelsOfAll = Object.fromEntries(allTasks.filter((t) => t.family).map((t) => [t.name, { family: t.family, level: t.level }]));
+  const capabilitiesOfAll = capabilityMap(taskList.map((t) => t.name));
+  const levelsOfAll = levelMap(taskList.map((t) => t.name));
 
-  // A time box (--time-box <minutes>): when it is up, no more trials start, the ones in flight are
-  // cancelled, and what completed is saved (status "timeout") and gated like any run.
-  const controller = new AbortController();
-  const timeBoxMs = Number.isFinite(args.timeBox) && args.timeBox > 0 ? Math.round(args.timeBox * 60_000) : null;
-  let timeBoxHit = false;
-  const timer = timeBoxMs ? setTimeout(() => { timeBoxHit = true; controller.abort(); }, timeBoxMs) : null;
-
-  const quiet = !!args.json;
-  const plan = planMatrix({ tasks: taskList, modes: modeList, clients, count });
+  // The run has no judge: a task graded by one is skipped here as the matrix will skip it, so the
+  // plan, the skip notes and a fill's hole list all describe the trials that really start.
+  const plan = planMatrix({ tasks: taskList, modes: modeList, clients, count, judge: !!judge });
 
   // --replay <run> --holes: only what that run was asked for and has no scored row for — the rows
   // that errored and the trials that never started — on the same seeds, as a run parented to it.
@@ -193,9 +248,16 @@ async function main() {
     if (!parentRun) fail("--holes fills a saved run: node src/bench.js --replay <run-id> --holes");
     holes = holesOf(parentRun, { cells: plan.cells, count });
     // A hole another run has since scored — an earlier fill, a replay of those tasks — is closed.
-    // The index is a convenience here, never a dependency: without it every hole of the run counts.
+    // The index is a convenience here, never a dependency: without it every hole of the run counts,
+    // and the fill says so. It is brought up to date first (`indexRuns` opens it, adds the columns
+    // an older bench did not write and reads the changed files): asked as it lies, an index from
+    // before `ctx_seed` refuses the question, and one just migrated answers it with every seed
+    // unknown — an old inventory then closes a hole it never ran.
     const all = holes.length;
-    try { holes = stillOpen(holes, parentRun, scoredInstances({ clients: clients.map((c) => c.name) }), instanceKey); } catch { /* no index */ }
+    if (all) {
+      try { indexRuns(); holes = stillOpen(holes, parentRun, scoredInstances({ clients: clients.map((c) => c.name) }), instanceKey); }
+      catch (err) { console.error(`fill  the index could not be read (${err?.message ?? err}) — every hole of ${parentRun.id} counts, one another run has since closed included`); }
+    }
     if (!quiet && holes.length < all) console.log(`fill  ${all - holes.length} of ${all} hole(s) in ${parentRun.id} were closed by other runs since`);
     if (!holes.length) {
       if (args.json) console.log(JSON.stringify({ status: "nothing-to-fill", parent: parentRun.id }));
@@ -204,22 +266,57 @@ async function main() {
     }
     if (!quiet) console.log(`fill  ${holes.length} hole(s) in ${parentRun.id}: ${describeHoles(holes)}`);
   }
-  if (!quiet) {
-    for (const note of describeSkipped(plan.skipped)) console.log(`skip  ${note}`);
-    if (!plan.total) fail("nothing to run — no selected task declares any of the selected modes");
+  // A replay of a fill is limited to the trials the fill ran (`replayArgs`); when the command line
+  // changed the matrix, say that the whole of it runs instead.
+  const only = holes ? holes.map((h) => h.key) : args.only ?? null;
+  if (!quiet && !holes && parentRun) {
+    if (only) console.log(`replay  limited to the ${only.length} trial(s) ${parentRun.id} ran (it was a fill)`);
+    else if (Array.isArray(parentRun.config?.only)) console.log(`replay  ${parentRun.id} ran ${parentRun.config.only.length} trial(s) of this matrix; with --task, --modes, --clients or --count given, the whole matrix runs`);
   }
+  const skipNotes = describeSkipped(plan.skipped);
+  if (!quiet) for (const note of skipNotes) console.log(`skip  ${note}`);
+  // With or without --json: a request that plans nothing is refused before anything is saved.
+  if (!plan.total) fail(`nothing to run — ${skipNotes.length ? `${skipNotes.slice(0, 3).join("; ")}${skipNotes.length > 3 ? `; and ${skipNotes.length - 3} more` : ""}` : "no selected task declares any of the selected modes"}`);
+  // The trials that will start: the plan's, or the listed ones among them.
+  const listed = only ? new Set(only) : null;
+  let planned = listed
+    ? plan.cells.reduce((n, c) => n + Array.from({ length: count }, (_, i) => trialKey({ task: c.task.name, mode: c.mode, client: c.client.name, index: i + 1 })).filter((k) => listed.has(k)).length, 0)
+    : plan.total;
+  if (!planned) fail(`nothing to run — none of the ${only.length} trial(s) ${parentRun.id} lists is in this matrix (a task, mode or client it names is not planned here)`);
+  if (report && !quiet) console.log(`running ${taskList.length} task(s) x ${modeList.length} mode(s) x ${clients.length} client(s) x ${count} = ${listed ? `${planned} of ${plan.total}` : plan.total} trials\n`);
 
   // OpenAI's chat route refuses a temperature other than the default on its reasoning models, and
   // function tools with any reasoning_effort but "none"; say so before the rows do.
   if (clients.some((c) => (c.provider === "openai" || String(c.name).startsWith("openai:")) && (c.effort || modelParams.effort)) && modelParams.temperature !== undefined) {
     console.error("note: OpenAI's reasoning models refuse a temperature with reasoning_effort (and function tools with any effort but none); those rows will carry the refusal");
   }
+  // What a named model needs on this route (the registry's MODEL_NOTES, from the provider's docs):
+  // said once per model before the run, so a refusal in the rows is not the first news of it.
+  const noted = new Set();
+  for (const c of clients) {
+    // An arm reaches its model through its own harness, where these do not apply.
+    const note = c.structuredOnly ? null : modelNote(c.model);
+    if (!note || noted.has(c.model)) continue;
+    noted.add(c.model);
+    console.error(`note: ${c.model} — ${note}`);
+  }
+
+  // A time box (--time-box <minutes>): when it is up, no more trials start, the ones in flight are
+  // cancelled, and what completed is saved (status "timeout") and gated like any run. It starts
+  // here, with the preflight inside it — after the paths above that end without a run, so none of
+  // them is held open by the timer.
+  const controller = new AbortController();
+  const timeBoxMs = args.timeBox ? Math.round(args.timeBox * 60_000) : null;
+  let timeBoxHit = false;
+  const timer = timeBoxMs ? setTimeout(() => { timeBoxHit = true; controller.abort(); }, timeBoxMs) : null;
+
   // Ask before writing anything: every model's endpoint, and the webserver when a selected task runs
   // against it. A no ends the run here with exit code 2 (not judged) — not as a file of error rows.
   const checkClient = checkClientWith();
   if (!args.noPreflight) {
     const pre = await preflight({ clients, tasks: taskList }, { checkClient });
     if (!pre.ok) {
+      // The queue reads this first line to tell a refusal from a failure (queue.js `readOutcome`).
       const lines = ["not started — something this run needs is not answering:", ...pre.problems.map((p) => `  ${p}`), "(--no-preflight runs anyway)"];
       if (args.json) console.log(JSON.stringify({ status: "not-started", problems: pre.problems, checked: pre.checked }, null, 2));
       else console.error(lines.join("\n"));
@@ -228,6 +325,23 @@ async function main() {
     if (!quiet) for (const c of pre.checked) console.log(`ready  ${c.what}: ${c.note}`);
   }
 
+  // Ctrl-C or a kill: the same clean ending as the time box — nothing more starts, the trials in
+  // flight are cancelled, what completed is saved. A second signal quits at once.
+  let interrupted = false;
+  const onSignal = () => {
+    if (interrupted) process.exit(130);
+    interrupted = true;
+    controller.abort();
+    console.error("\ninterrupted — saving the completed trials (again to quit without saving)");
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+
+  // Column widths from the plan, so a long task name does not push its row out of line.
+  const wTask = Math.max(8, ...taskList.map((t) => t.name.length));
+  const wMode = Math.max(...modeList.map((m) => m.length));
+  const wModel = Math.max(...clients.map((c) => String(c.model ?? c.name).length));
+
   const thermalStart = thermalState();
   const { rows, summary, skipped, instanceSeed, partial, down } = await runMatrix({
     sampleEnv: sampleEnvironment,
@@ -235,7 +349,7 @@ async function main() {
     checkClient,
     checkServer,
     breaker: args.endpointWaits?.length ? { waitsMs: args.endpointWaits.map((s) => Math.round(s * 1000)) } : {},
-    only: holes ? holes.map((h) => h.key) : null,
+    only,
     pricing: pricingFor(),
     tasks: taskList,
     modes: modeList,
@@ -245,16 +359,20 @@ async function main() {
     instanceSeed: Number.isInteger(args.instanceSeed) ? args.instanceSeed : null,
     judge,
     signal: controller.signal,
-    onEvent: quiet ? undefined : (ev) => {
+    onEvent: (ev) => {
+      if (ev.type === "start") { planned = ev.total; return; }
+      if (quiet) return;
       if (ev.type === "endpoint") {
         console.log(ev.state === "checking" ? `wait  ${ev.key} stopped answering (${ev.note}); checking, then again after each wait` : ev.state === "up" ? `back  ${ev.key}: ${ev.note}` : `down  ${ev.key}: ${ev.note} — its remaining trials are skipped`);
         return;
       }
       if (ev.type !== "trial") return;
       const r = ev.result;
-      const mark = r.correct ? "PASS" : "FAIL";
+      // An error row is a trial with no answer, not a wrong one.
+      const mark = r.error ? "ERR " : r.correct ? "PASS" : "FAIL";
+      const tick = report ? `[${String(ev.completed).padStart(String(ev.total).length)}/${ev.total}] ` : "";
       console.log(
-        `${mark}  ${r.task.padEnd(8)} ${r.mode.padEnd(10)} ${r.model.padEnd(22)} #${r.index}  ${String(r.latencyMs).padStart(6)}ms  ${r.reason}`,
+        `${tick}${mark}  ${r.task.padEnd(wTask)} ${r.mode.padEnd(wMode)} ${String(r.model).padEnd(wModel)} #${r.index}  ${String(r.latencyMs).padStart(6)}ms  ${r.reason}`,
       );
       if (r.error) console.log(`      error: ${r.error}`);
       else if (!r.correct) console.log(`      answer: ${preview(isStructuredMode(r.mode) ? r.structured ?? r.answerText : r.answerText)}`);
@@ -262,28 +380,45 @@ async function main() {
   });
 
   if (timer) clearTimeout(timer);
+  process.off("SIGINT", onSignal);
+  process.off("SIGTERM", onSignal);
+  // The thermal record with what only this side can count: how many samples carried a reading at
+  // all, and the highest thermal state — so "no pressure" is never said of trials nobody read.
+  summary.thermal = thermalSummary(rows);
+  // The time box and the signal both abort; whichever came first names the ending.
+  if (timeBoxHit) interrupted = false;
   const completed = rows.filter((r) => !(r.error && r.reason === "cancelled")).length;
+  // Interrupted before any trial finished: there is nothing to keep, and no empty run to explain.
+  if (interrupted && !completed) {
+    if (args.json) console.log(JSON.stringify({ status: "interrupted", completed: 0, planned }));
+    else console.log("interrupted: no trial had completed — nothing saved");
+    process.exit(130);
+  }
   // Error rows that are the bench's outage, not the model's doing, and how to fill them.
   const lost = rows.filter((r) => r.error && (r.errorKind === "transport" || r.errorKind === "timeout")).length;
   const notRun = skipped.filter((s) => s.why === "endpoint down").reduce((n, s) => n + s.trials, 0);
   const id = newRunId();
+  const fillHint = `node src/bench.js --replay ${id} --holes`;
   const run = {
     id,
     createdAt: rows[0]?.startedAt ?? new Date().toISOString(),
     finishedAt: new Date().toISOString(),
     // "partial": an endpoint stopped answering and the trials that needed it were not run.
-    status: timeBoxHit ? "timeout" : partial ? "partial" : "done",
-    source: "cli",
+    // "cancelled": stopped by hand (the web launcher's word; its holes are fillable like any).
+    status: timeBoxHit ? "timeout" : interrupted ? "cancelled" : partial ? "partial" : "done",
+    source,
     // A fill is the parent's missing trials, not a second measurement of the ones it has.
     parent: parentRun ? { id: parentRun.id, kind: holes ? "fill" : "replay" } : null,
     config: {
       tasks: taskList.map((t) => t.name),
       modes: modeList,
       clients: clients.map((c) => c.name),
+      // What was asked for, when that is more than what ran (a client that did not resolve).
+      requestedClients,
       count,
       parallel,
       instanceSeed,
-      ...(holes ? { only: holes.map((h) => h.key) } : {}),
+      ...(only ? { only } : {}),
       modelParams,
       judge: judge?.name ?? null,
       suite: process.env.BENCH_SUITE ?? null,
@@ -294,10 +429,12 @@ async function main() {
     versions: benchVersions(),
     env: thermalStart ? { thermal: { start: thermalStart, end: thermalState() } } : null,
     warnings: [
+      ...unresolved.map((line) => `client not run — ${line}`),
       ...describeSkipped(skipped),
-      ...(timeBoxHit ? [`time box of ${args.timeBox} min reached: ${completed} of ${plan.total} trials completed`] : []),
+      ...(timeBoxHit ? [`time box of ${args.timeBox} min reached: ${completed} of ${planned} trials completed`] : []),
+      ...(interrupted ? [`interrupted: ${completed} of ${planned} trials completed — run the rest with: ${fillHint}`] : []),
       ...down.map((d) => `${d.key} stopped answering and did not come back (${d.note}): ${notRun} trial${notRun === 1 ? "" : "s"} not run`),
-      ...(lost ? [`${describeErrors(rows)} error row(s) are not the model's doing — run them again with: node src/bench.js --replay ${id} --holes`] : []),
+      ...(lost ? [`${describeErrors(rows)} error row(s) are not the model's doing — run them again with: ${fillHint}`] : []),
     ],
     progress: { completed: rows.length, total: rows.length },
     summary,
@@ -307,13 +444,15 @@ async function main() {
   if (!args.noSave) saveRun(run);
 
   // Gates read the saved run (the regressions gate needs it in the index) and set the exit code.
-  if (gateSpec) {
+  // A run stopped by hand is not judged: its verdict belongs to the run once filled (`cli gate`).
+  if (gateSpec && !interrupted) {
     run.gates = await gateRun(run, { ...gateSpec, capabilitiesOf: capabilitiesOfAll, levelsOf: levelsOfAll });
     if (!args.noSave) saveRun(run);
     process.exitCode = run.gates.exitCode;
   }
   // A partial run was not judged in full: exit 2, unless a gate already said something worse.
   if (partial && !process.exitCode) process.exitCode = 2;
+  if (interrupted) process.exitCode = 130;
 
   if (args.json) {
     console.log(JSON.stringify(run, null, 2));
@@ -321,19 +460,30 @@ async function main() {
   }
 
   console.log("");
-  for (const mode of summary.modes) {
-    const s = summary.byMode[mode];
-    const args = s.toolArgsJudged ? `  args ok ${s.toolArgsOkPct.toFixed(0)}%` : "";
-    console.log(`[${mode}] ${s.correct}/${s.runs} correct (${s.correctPct.toFixed(1)}%)  schema ${s.schemaValidPct.toFixed(0)}%  tools ${s.toolUsePct.toFixed(0)}%${args}  ${s.avgLatencyMs}ms avg · p95 ${s.latencyP95Ms}ms`);
+  if (report) report(summary);
+  else {
+    for (const mode of summary.modes) {
+      const s = summary.byMode[mode];
+      const toolArgs = s.toolArgsJudged ? `  args ok ${s.toolArgsOkPct.toFixed(0)}%` : "";
+      // Rates are over the scored rows; an error row is counted beside them, never as a miss.
+      const scored = s.scored ?? s.runs;
+      const errors = s.errors ? `, ${s.errors} error row${s.errors === 1 ? "" : "s"}` : "";
+      console.log(`[${mode}] ${s.correct}/${scored} correct (${s.correctPct.toFixed(1)}%)${errors}  schema ${schemaText(s, mode, 0)}  tools ${s.toolUsePct.toFixed(0)}%${toolArgs}  ${s.avgLatencyMs}ms avg · p95 ${s.latencyP95Ms}ms`);
+    }
+    const d = summary.delta.overall;
+    if (d) {
+      console.log(`\nharness delta: ${d.noHarnessPct.toFixed(1)}% -> ${d.harnessPct.toFixed(1)}% (${d.deltaPp >= 0 ? "+" : ""}${d.deltaPp.toFixed(1)}pp)  [${describeSignificance(d)}]`);
+    }
   }
-  const d = summary.delta.overall;
-  if (d) {
-    console.log(`\nharness delta: ${d.noHarnessPct.toFixed(1)}% -> ${d.harnessPct.toFixed(1)}% (${d.deltaPp >= 0 ? "+" : ""}${d.deltaPp.toFixed(1)}pp)  [${describeSignificance(d)}]`);
-  }
-  if (!args.noSave) console.log(`\nsaved: results/runs/${run.id}.json`);
-  if (timeBoxHit) console.log(`\ntime box: ${args.timeBox} min reached — ${completed} of ${plan.total} trials completed; the run is saved as "timeout"`);
+  // `saved: results/runs/<id>.json` is the line a queue reads the run id from (queue.js), so it
+  // stays as it is; where the results directory really is goes after it when it is not ./results
+  // (RESULTS_DIR, or a command started outside a bench home, whose runs go to the checkout's).
+  const where = resolvePath(process.cwd(), "results") === resultsRoot() ? "" : `  (the results directory is ${resultsRoot()})`;
+  if (!args.noSave) console.log(`\nsaved: results/runs/${run.id}.json${where}`);
+  if (timeBoxHit) console.log(`\ntime box: ${args.timeBox} min reached — ${completed} of ${planned} trials completed; the run is saved as "timeout"`);
+  if (interrupted) console.log(`\ninterrupted: ${completed} of ${planned} trials completed${args.noSave ? "" : `; the run is saved as "cancelled" — run the rest with: ${fillHint}`}${gateSpec ? " (gates not evaluated)" : ""}`);
   if (partial) console.log(`\npartial: ${down.map((d) => d.key).join(", ")} stopped answering — ${notRun} trial(s) were not run; the run is saved as "partial"`);
-  if (lost) console.log(`\n${describeErrors(rows)} error row(s) are not the model's doing — run them again with: node src/bench.js --replay ${id} --holes`);
+  if (lost) console.log(`\n${describeErrors(rows)} error row(s) are not the model's doing — run them again with: ${fillHint}`);
   if (parentRun) console.log(`\n${holes ? describeFill(parentRun, run, holes) : describeReplay(parentRun, run)}`);
   if (run.gates) console.log(`\n${describeRunGates(run.gates)}`);
 }
@@ -345,6 +495,4 @@ function preview(value, max = 200) {
 }
 
 // Only run the CLI when invoked directly, not when imported by aggregate.js or the web server.
-if (process.argv[1] && import.meta.url === `file://${process.argv[1]}`) {
-  main().catch((err) => fail(err.message));
-}
+if (process.argv[1] && import.meta.url === `file://${process.argv[1]}`) run();

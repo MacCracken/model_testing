@@ -14,6 +14,7 @@ import { labelModel } from "../providers/index.js";
 import { BASE, unwrapList } from "./util.js";
 import { summarizeOps } from "../stress.js";
 import { typos } from "../perturb.js";
+import { idWords, stressRecord } from "./scenario.js";
 
 const STATUS = "reordered";
 const enc = (v) => encodeURIComponent(String(v ?? ""));
@@ -160,12 +161,48 @@ function judgeReport(ids, total, ground) {
   return { correct: true, reason: `all ${want.length} low items restocked, confirmed, and reported correctly (total ${total})` };
 }
 
-// Free-form report: ids as sku-NNNN anywhere, total as "total … N".
+// Free-form report (restock, dialogue, clarify, typed): the ids and the total, read where the
+// answer puts them.
+//   ids   — from the `changed:` / `updated:` line when it holds any (the last such line: the
+//           report closes the answer), so an id named in a remark is not a reported change; a
+//           bare label with the ids listed under it, or no such line, reads the whole text.
+//           The line is read whole behind its label ("Updated sku-1001 = 24, sku-1002 = 31"),
+//           and the report is that line with what belongs to it: the label lines directly
+//           above it (one `updated:` line per item) and the lines directly under it that hold
+//           nothing but ids (a list wrapped onto the next lines). An earlier report the answer
+//           took back stands apart from it and stays out.
+//   total — from the `total:` line (the last one; any line that opens with "total" when none is
+//           that plain — but not one that counts the items, ids, tickets or updates): the
+//           number after the last "=" when the line shows a sum ("24 + 31 + 20 = 75"), else the
+//           first number after the colon ("Total qty across all 8 items: 412"), else the first
+//           number after the word, as in running prose.
+const CHANGED_LINE = /^[ \t]*[-*•]?[ \t]*\**(?:changed|updated)\b([^\n]*[:=].*)$/i;
+const IDS_ONLY = /^[\s,;•*-]*(?:sku-\d{4}[\s,;.]*)+$/i;
+const TOTAL_LABEL = /^[ \t]*[-*•]?[ \t]*\**total(?:[ _]?(?:qty|quantity))?(?:[ \t]+across[^:=\n]*)?\**[ \t]*[:=].*$/gim;
+const TOTAL_LINE = /^[ \t]*[-*•]?[ \t]*\**total\b.*$/gim;
+const COUNT_LINE = /^[ \t]*[-*•]?[ \t]*\**total\s+(?:number of\s+)?(?:items?|ids?|skus?|tickets?|updates?|changes?|requests?|calls?)\b/i;
+const number = (s) => { const m = String(s ?? "").match(/\d[\d,]*/); return m ? Number(m[0].replace(/,/g, "")) : null; };
 export function parseReport(text) {
   const t = String(text ?? "");
-  const ids = t.toLowerCase().match(/sku-\d{4}/g) ?? [];
-  const m = t.match(/total[^0-9\n]{0,40}?(\d[\d,]*)/i);
-  return { ids, total: m ? Number(m[1].replace(/,/g, "")) : NaN };
+  const idsOf = (s) => s.toLowerCase().match(/sku-\d{4}/g) ?? [];
+  const lines = t.split(/\r?\n/);
+  const labelled = lines.map((l) => idsOf(l.match(CHANGED_LINE)?.[1] ?? ""));
+  const last = labelled.findLastIndex((ids) => ids.length);
+  let ids = last < 0 ? idsOf(t) : [...labelled[last]];
+  for (let i = last - 1; i >= 0 && labelled[i].length; i--) ids = [...labelled[i], ...ids];
+  for (let i = last + 1; last >= 0 && i < lines.length && IDS_ONLY.test(lines[i]); i++) ids.push(...idsOf(lines[i]));
+  const plain = [...t.matchAll(TOTAL_LABEL)];
+  const line = (plain.length ? plain : [...t.matchAll(TOTAL_LINE)].filter((m) => !COUNT_LINE.test(m[0]))).at(-1)?.[0] ?? null;
+  const prose = (s) => { const m = s.match(/total[^0-9\n]{0,40}?(\d[\d,]*)/i); return m ? Number(m[1].replace(/,/g, "")) : null; };
+  let total = null;
+  if (line) {
+    const rest = line.slice(line.toLowerCase().indexOf("total") + 5);
+    if (rest.includes("=")) total = number(rest.slice(rest.lastIndexOf("=") + 1));
+    if (total === null && rest.includes(":")) total = number(rest.slice(rest.indexOf(":") + 1));
+    if (total === null) total = prose(line);
+  }
+  if (total === null) total = prose(t);
+  return { ids, total: total === null ? NaN : total };
 }
 
 // The perturbations: the rules in other words, as a numbered list, or with typing errors (the
@@ -188,7 +225,7 @@ function makeRestock(low) {
   const name = `restock${low}`;
   // The base rules are byte-for-byte what they were; a perturbed ctx says `wording`, `listing` or
   // `typos`, and the same flags reach the goal an arm gets.
-  const noisy = (ctx, t) => (ctx.typos ? typos(t, ctx.typos, { protect: PROTECT }) : t);
+  const noisy = (ctx, t) => (ctx.typos ? typos(t, ctx.typos, { protect: [...PROTECT, ...idWords(ctx.scenario)] }) : t);
   const rules = (ctx) => {
     const budget = ctx.budget ? (ctx.wording === "alt" ? ` Your budget is ${ctx.budget} requests to this scenario all told — every listing, update, confirm and summary counts — and the server refuses anything beyond it.` : ` You have at most ${ctx.budget} requests to this scenario in total — listing, updating, confirming and the summary all count — and every request after that is refused.`) : "";
     const distract = ctx.stress === "distractors" ? (ctx.wording === "alt" ? " Per-item history, price updates and a reorder-all shortcut are also on offer." : " The scenario also offers per-item history, price updates and a reorder-all shortcut.") : "";
@@ -321,14 +358,14 @@ function makeRestock(low) {
 
       // Truth: the expected end state from the scenario's initial items, and the server's actual
       // end state read now (after the model answered).
-      ground: async ({ ctx } = {}) => {
+      ground: async ({ ctx, toolResults } = {}) => {
         if (!ctx?.scenario) return { changed: [], totalQty: 0, after: {}, state: null, error: "no scenario in the trial context" };
         const expected = expectedFrom(ctx.items);
         try {
           const s = await api("GET", `/api/scenarios/${enc(ctx.scenario)}`);
           // The op log is the record of what the environment did to the model — and what it did back.
           const ops = summarizeOps(s.ops);
-          return { ...expected, state: { items: s.items, confirmed: s.confirmed, ops: s.ops.length, requests: ops }, stress: s.stress ? { profile: s.stress, budget: s.budget, ...ops } : null };
+          return { ...expected, state: { items: s.items, confirmed: s.confirmed, ops: s.ops.length, requests: ops }, stress: stressRecord(s, ops, { toolResults }) };
         } catch (err) {
           return { ...expected, state: null, error: err.message };
         }

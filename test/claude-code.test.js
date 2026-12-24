@@ -30,12 +30,24 @@ test("parseTranscript folds a Claude Code JSON transcript into calls, results, t
   assert.equal(t.toolResults[0].ok, false);
   assert.equal(t.toolResults[1].ok, true);
   assert.match(t.toolResults[1].content, /Hello, alice!/);
-  assert.deepEqual(t.usage, { prompt_tokens: 6042, completion_tokens: 424, total_tokens: 6466 });
+  assert.deepEqual(t.usage, { prompt_tokens: 6042, completion_tokens: 424, total_tokens: 6466, prompt_tokens_details: { cached_tokens: 0 } });
   assert.equal(t.costUsd, 0.008);
   assert.equal(t.numTurns, 3);
   // The arm's turns: two tool-calling messages, then the answer — the order the drawer shows.
   assert.deepEqual(t.turns.map((x) => [x.round, x.calls, x.text.length > 0]), [[1, ["toolu_1"], false], [2, ["toolu_2"], false], [3, [], true]]);
   assert.match(t.text, /alice/);
+});
+
+test("parseTranscript keeps the cache reads as a detail of the prompt, so the cached rate can apply", async () => {
+  const { costOf } = await import("../src/prices.js");
+  const t = parseTranscript(JSON.stringify([{ type: "result", result: "{}", usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 900, cache_creation_input_tokens: 90 } }]));
+  // The three input counts are reported apart, so the prompt is their sum, as before.
+  assert.deepEqual(t.usage, { prompt_tokens: 1000, completion_tokens: 5, total_tokens: 1005, prompt_tokens_details: { cached_tokens: 900 } });
+  const price = { input: 1, cachedInput: 0.1, output: 5, per: 1_000_000 };
+  assert.equal(costOf(t.usage, price).cachedTokens, 900);
+  assert.ok(costOf(t.usage, price).usd < costOf({ ...t.usage, prompt_tokens_details: undefined }, price).usd);
+  // A result with no cache accounting says nothing about it.
+  assert.deepEqual(parseTranscript(JSON.stringify([{ type: "result", result: "{}", usage: { input_tokens: 10, output_tokens: 2 } }])).usage, { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 });
 });
 
 test("greetingsIn recovers the webserver's replies from raw tool output", () => {

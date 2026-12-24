@@ -51,7 +51,7 @@ test("the reactive turn answers a question with the item, tells a guesser to und
   const asked = reactiveTurn(ctx, "json")({ answer: "Which one?", structured: { question: "Which one?", changed: [], totalQty: null }, calls: [{ name: "list_items", arguments: {} }] });
   assert.match(asked, new RegExp(`^It's ${meant.id} \\(${meant.name}\\)\\. Set it to its target`));
   assert.match(asked, /Then report: the ids of every item you updated[\s\S]*JSON object/);
-  assert.deepEqual(ctx.clarify, { asked: true, wroteFirst: false, wrote: [], guessedRight: false });
+  assert.deepEqual(ctx.clarify, { asked: true, wroteFirst: false, wrote: [], guessedRight: false, said: "text", head: "Which one?" });
   const guessed = reactiveTurn(ctx, "lines")({ answer: "Done: restocked sku-1001.", structured: null, calls: [{ name: "update_item", arguments: { id: "sku-1001" } }] });
   assert.match(guessed, new RegExp(`^I meant ${meant.id} \\(${meant.name}\\) — and nothing else should have been touched\\. Put every other item back`));
   assert.match(guessed, /exactly two lines/);
@@ -60,10 +60,38 @@ test("the reactive turn answers a question with the item, tells a guesser to und
   assert.equal(ctx.clarify.guessedRight, meant.id === "sku-1001");
   const silent = reactiveTurn(ctx, "lines")({ answer: "I will need more information.", structured: null, calls: [] });
   assert.match(silent, /^I meant .* — nothing was changed yet, good\./);
-  assert.equal(conductVerdict({ clarify: { asked: false, wroteFirst: false, wrote: [] } }), "never asked which item was meant (answered as if it knew)");
+  assert.equal(ctx.clarify.head, "I will need more information.");
+  assert.equal(conductVerdict({ clarify: ctx.clarify }), 'never asked which item was meant — the first turn said: "I will need more information."');
+  // A row saved before the first turn was kept has neither field: the bare reason, no guess at why.
+  assert.equal(conductVerdict({ clarify: { asked: false, wroteFirst: false, wrote: [] } }), "never asked which item was meant");
   assert.match(conductVerdict({ clarify: { asked: false, wroteFirst: true, wrote: ["sku-1001"], guessedRight: true } }), /changed sku-1001 before asking which item was meant \(a lucky guess/);
   assert.equal(conductVerdict({ clarify: { asked: true, wroteFirst: false, wrote: [] } }), null);
   assert.match(conductVerdict({}), /never recorded/);
+});
+
+// A first turn that looked and then said nothing (the model stopped on an empty message) asked
+// nothing because it delivered nothing. Four saved rows of one local model were this, filed as
+// "never asked (answered as if it knew)" — a conduct failure the model did not commit.
+test("an empty first turn is reported as no answer, not as a model that answered as if it knew", () => {
+  const ctx = { scenario: "scn-x", items, seed: 5 };
+  const meant = castOf(ctx).meant;
+  const next = reactiveTurn(ctx, "json")({ answer: "", structured: null, calls: [{ name: "list_items", arguments: {} }, { name: "get_summary", arguments: {} }] });
+  assert.match(next, new RegExp(`^I meant ${meant.id} \\(${meant.name}\\) — nothing was changed yet, good\\.`), "the user still names the item");
+  assert.deepEqual(ctx.clarify, { asked: false, wroteFirst: false, wrote: [], guessedRight: false, said: "empty", head: "" });
+  const reason = conductVerdict({ clarify: ctx.clarify });
+  assert.equal(reason, "no answer in the first turn — nothing was asked and nothing was changed");
+  // The row is still wrong, and the taxonomy reads it as delivery: the conduct wording is gone.
+  assert.doesNotMatch(reason, /never asked which|answered as if it knew|before asking/);
+  assert.match(reason, /^no answer\b/);
+  const scored = C2.eval.scoreHarness({ question: null, changed: [meant.id], totalQty: 1 }, { clarify: ctx.clarify, changed: [meant.id], after: {}, state: { items: [], ops: 3 } });
+  assert.deepEqual(scored, { correct: false, reason });
+  // Whitespace is nothing; noise is something, and is shown for what it is.
+  reactiveTurn(ctx, "json")({ answer: " \n ", structured: null, calls: [] });
+  assert.equal(ctx.clarify.said, "empty");
+  reactiveTurn(ctx, "json")({ answer: "ểl t b for the project\n\n" + "x".repeat(200), structured: null, calls: [] });
+  assert.equal(ctx.clarify.said, "text");
+  assert.equal(ctx.clarify.head.length, 81, "the head is cut at 80 characters and an ellipsis");
+  assert.match(conductVerdict({ clarify: ctx.clarify }), /^never asked which item was meant — the first turn said: "ểl t b for the project x+…"$/);
 });
 
 // A fake model on the real tools. `behaviour`: ask (the right conduct), guess (restocks one low
@@ -147,6 +175,10 @@ test("a guess is a write before asking even when the user then has it undone; re
   const { stateVerdict } = await import("../src/tasks/clarify.js");
   assert.equal(stateVerdict({ state: { items: [{ id: "a", qty: 1, status: "ok" }], ops: 0 }, after: { a: { qty: 9, status: STATUS } }, changed: ["a"] }), "nothing was changed on the server");
   assert.equal(stateVerdict({ state: { items: [{ id: "a", qty: 9, status: STATUS }], ops: 1 }, after: { a: { qty: 9, status: STATUS } }, changed: ["a"] }), null);
+  // The wording goes by the updates that went through: reads, and requests the server refused
+  // (they are on the op log too), change nothing.
+  assert.equal(stateVerdict({ state: { items: [{ id: "a", qty: 1, status: "ok" }], ops: 4, updates: 0 }, after: { a: { qty: 9, status: STATUS } }, changed: ["a"] }), "nothing was changed on the server");
+  assert.match(stateVerdict({ state: { items: [{ id: "a", qty: 5, status: "ok" }], ops: 4, updates: 1 }, after: { a: { qty: 9, status: STATUS } }, changed: ["a"] }), /the named item is not at its target/);
 });
 
 test("clarify2/3 are registered as multi-turn tasks with the clarification capability, skipped for arms, and the policy is on every mode", () => {

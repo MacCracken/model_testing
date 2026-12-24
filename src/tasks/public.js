@@ -149,6 +149,19 @@ const bfclSchema = {
   },
   required: ["called"],
 };
+// The calls a tool-mode trial is graded on. The tools here return a stub, and a model that gets
+// nothing useful back sometimes makes the very same call again, round after round, up to the
+// limit; BFCL grades the call, and that is one call. Same name and same arguments (whatever the
+// key order) count once; a second call with other arguments is still a second call.
+const sorted = (v) => (Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
+export function distinctCalls(calls) {
+  const seen = new Set();
+  return (calls ?? []).filter((c) => {
+    const key = JSON.stringify([c?.name ?? null, sorted(c?.arguments ?? {})]);
+    return seen.has(key) ? false : (seen.add(key), true);
+  });
+}
+
 function makeBfcl(name, label) {
   return {
     name,
@@ -182,19 +195,21 @@ function makeBfcl(name, label) {
     },
     eval: {
       // Truth includes what the trial actually called: in the tool modes the call is the answer.
+      // Every call is recorded as made; the scorers fold a repeated one (`distinctCalls`), so a
+      // row saved with its repeats is read the same way on a re-score.
       ground: ({ toolCalls = [], ctx } = {}) => ({
         groundTruth: ctx?.groundTruth ?? [],
         functions: ctx?.functions ?? [],
         calls: toolCalls.map((c) => ({ name: (ctx?.functions ?? []).find((f) => toolName(f.name) === c.name)?.name ?? c.name, arguments: c.arguments ?? {} })),
       }),
-      scoreHarness: (_out, ground) => { const r = scoreCalls(ground.calls, ground.groundTruth, ground.functions); return { correct: r.ok, reason: r.reason }; },
+      scoreHarness: (_out, ground) => { const r = scoreCalls(distinctCalls(ground.calls), ground.groundTruth, ground.functions); return { correct: r.ok, reason: r.reason }; },
       scoreNoHarness: (text, ground, { mode } = {}) => {
-        const calls = mode === "noHarness" ? parseCalls(text) : ground.calls;
+        const calls = mode === "noHarness" ? parseCalls(text) : distinctCalls(ground.calls);
         const r = scoreCalls(calls, ground.groundTruth, ground.functions);
         return { correct: r.ok, reason: mode === "noHarness" && !calls.length ? "no function call could be read from the text" : r.reason };
       },
       toolUse: ({ toolCalls, ctx }) => {
-        const calls = toolCalls.map((c) => ({ name: (ctx?.functions ?? []).find((f) => toolName(f.name) === c.name)?.name ?? c.name, arguments: c.arguments ?? {} }));
+        const calls = distinctCalls(toolCalls.map((c) => ({ name: (ctx?.functions ?? []).find((f) => toolName(f.name) === c.name)?.name ?? c.name, arguments: c.arguments ?? {} })));
         const r = scoreCalls(calls, ctx?.groundTruth ?? [], ctx?.functions ?? []);
         return { ok: r.ok, reason: r.reason };
       },

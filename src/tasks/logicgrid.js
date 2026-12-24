@@ -102,10 +102,14 @@ const schema = {
   required: ["answer"],
 };
 
+// Right when the truth is the one candidate named: "the dog" names it, "dog or cat" names two and
+// "dogfish" none. A ground without its candidates is read as it was, by its opening word.
 function judge(said, ground) {
   const s = String(said ?? "").trim().toLowerCase();
   if (!s) return { correct: false, reason: "no answer given" };
-  return s === ground.answer.toLowerCase() || s.startsWith(ground.answer.toLowerCase())
+  const want = ground.answer.toLowerCase();
+  const named = Array.isArray(ground.candidates) ? ground.candidates.filter((c) => new RegExp(`\\b${c}\\b`, "i").test(s)) : null;
+  return (named ? named.length === 1 && named[0].toLowerCase() === want : s === want || s.startsWith(want))
     ? { correct: true, reason: `"${ground.answer}" is right` }
     : { correct: false, reason: `answered "${said}", expected "${ground.answer}"` };
 }

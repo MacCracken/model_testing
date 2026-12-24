@@ -5,7 +5,8 @@
 // client — synthetic or real-harness arm — so the skill reaches the model one of two ways:
 //   preload  — appended to the system prompt (synthetic) or the goal prompt (arms) before the run;
 //   ondemand — offered as a `load_skill` tool the model may call; the row records whether it did.
-//              Where no tool loop runs (free-form modes, arms) it falls back to preload.
+//              Where no tool loop of the bench's runs (free-form modes, an arm that brings its
+//              own tools) it falls back to preload; an arm on the bench's tools gets the tool.
 //   native   — through the harness's own mechanism: Claude Code and Pi take it as an appended
 //              system prompt, Codex reads it as the AGENTS.md of its working directory; Thoth and
 //              the synthetic client have no separate channel and get preload. The response's
@@ -62,9 +63,11 @@ export function withSkill(client, how = "preload") {
       if (!skill) return tag(await client.chat(messages, tools, opts), how, null, false);
       const msgs = [...messages];
       const i = msgs.findIndex((m) => m.role === "system");
-      if (i >= 0) msgs[i] = { ...msgs[i], content: preloadText(msgs[i].content, skill) };
-      else msgs.unshift({ role: "system", content: preloadText("", skill) });
-      return tag(await client.chat(msgs, tools, opts), how, skill, "preload");
+      const sys = preloadText(i >= 0 ? msgs[i].content : "", skill);
+      if (i >= 0) msgs[i] = { ...msgs[i], content: sys };
+      else msgs.unshift({ role: "system", content: sys });
+      // The row shows the system prompt the model saw, as it does on the tool path.
+      return { ...tag(await client.chat(msgs, tools, opts), how, skill, "preload"), effectiveSystem: sys };
     },
 
     async runWithTools(prompt, tools, system, opts = {}) {
@@ -83,7 +86,9 @@ export function withSkill(client, how = "preload") {
           impl: async () => { loaded += 1; return skill.text; },
         };
         const sys = `${system ? `${system}\n\n` : ""}A load_skill tool holds a playbook for this job. Read it before you act.`;
-        const resp = await client.runWithTools(prompt, [...(tools ?? []), loadSkill], sys, passed);
+        // The playbook is the tool and nothing else: an arm builds its goal from the skill it is
+        // handed, and a copy there would preload what `loaded: 0` says the model never read.
+        const resp = await client.runWithTools(prompt, [...(tools ?? []), loadSkill], sys, { ...opts, skill: null });
         return { ...tag(resp, how, skill, "ondemand", loaded), effectiveSystem: sys };
       }
       if (how === "native" && client.structuredOnly) {

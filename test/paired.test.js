@@ -47,7 +47,10 @@ test("sample-size guidance reproduces the textbook figure and describes itself",
   assert.equal(sampleSizeFor({ baselinePct: 50, deltaPp: 20 }), 93);
   assert.ok(sampleSizeFor({ baselinePct: 50, deltaPp: 5 }) > 1000);
   assert.equal(sampleSizeFor({ baselinePct: 50, deltaPp: 0 }), Infinity);
-  assert.match(describePower({ noHarnessPct: 50, deltaPp: 20, significant: false }), /20 pp gap from 50% at 80% power, run about 93 per side/);
+  // The printed figure carries the continuity correction (93 → 103): that is the count at which
+  // Fisher's exact test, the one the bench runs, has the 80 % the line names.
+  assert.match(describePower({ noHarnessPct: 50, deltaPp: 20, significant: false }), /20 pp gap from 50% up to 70% at 80% power, run about 103 per side/);
+  assert.match(describePower({ noHarnessPct: 50, deltaPp: -20 }), /20 pp gap from 50% down to 30% at 80% power, run about 103 per side/);
   assert.match(describePower({ noHarnessPct: 50, deltaPp: 1 }), /10 pp gap/);
 });
 

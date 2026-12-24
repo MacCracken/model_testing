@@ -13,6 +13,8 @@
 // A real-harness arm gets `opts.agents` and decides for itself (Claude Code allows its Agent tool);
 // an arm without a channel leaves `applied` false, so the row says the treatment did not happen.
 
+import { addUsage } from "./usage.js";
+
 const CHILD_SYSTEM =
   "You are a sub-agent working one piece of a larger job. Use the tools to complete exactly the goal below, " +
   "then reply with a concise final answer stating the concrete results (ids, tickets, numbers). " +
@@ -42,16 +44,6 @@ export function parseAgentsSuffix(spec) {
   const how = m[2] ?? "available";
   if (!AGENT_MODES.includes(how)) throw new Error(`unknown sub-agent mode "${how}" in "${spec}" — use @agents:available or @agents:required`);
   return { base: m[1], how };
-}
-
-function addUsage(a, b) {
-  if (!b) return a;
-  if (!a) return { ...b };
-  return {
-    prompt_tokens: (a.prompt_tokens ?? 0) + (b.prompt_tokens ?? 0),
-    completion_tokens: (a.completion_tokens ?? 0) + (b.completion_tokens ?? 0),
-    total_tokens: (a.total_tokens ?? 0) + (b.total_tokens ?? 0),
-  };
 }
 
 export function withDelegation(client, how = "available", { maxChildren = MAX_CHILDREN } = {}) {

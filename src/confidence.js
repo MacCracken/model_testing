@@ -16,6 +16,13 @@ export const NOTES = {
   free: 'End your reply with a line of the form "confidence: <number from 0 to 1>" — your probability that the answer is correct (0.5 is a coin flip; 1 means certain).',
 };
 
+// In a scripted dialogue the request goes on the opening turn and the number is read from the last
+// answer, so the note says which answer it is about — as the constraints variant words its block.
+const FINAL_NOTES = {
+  structured: 'In your final report, at the end of this conversation, state your confidence that it is correct as a probability from 0 to 1 in a "confidence" field after the answer (0.5 is a coin flip; 1 means certain).',
+  free: 'End your final report, at the end of this conversation, with a line of the form "confidence: <number from 0 to 1>" — your probability that the report is correct (0.5 is a coin flip; 1 means certain).',
+};
+
 export function parseConfidenceSuffix(spec) {
   const m = String(spec).match(/^(.*)@confidence$/);
   return m ? { base: m[1], how: "asked" } : { base: spec, how: null };
@@ -24,35 +31,70 @@ export function parseConfidenceSuffix(spec) {
 // The spec with the request added: an object schema gains the field (not required, so validity is
 // unchanged), every mode's prompt gains the note. An array schema cannot take a field, so a
 // structured mode over one asks for nothing (`applied` false) — the free-form modes still do.
-export function applyConfidence(spec, { structured = true } = {}) {
+// `forFinal` words the note for the last answer of a scripted dialogue.
+export function applyConfidence(spec, { structured = true, forFinal = false } = {}) {
+  const notes = forFinal ? FINAL_NOTES : NOTES;
   if (structured) {
     const schema = spec?.schema;
     const isObject = schema && typeof schema === "object" && (schema.type === "object" || (schema.type === undefined && schema.properties && typeof schema.properties === "object"));
     if (!isObject) return { spec, applied: false };
-    return { spec: { ...spec, schema: { ...schema, properties: { ...schema.properties, confidence: CONFIDENCE_FIELD } }, prompt: `${spec.prompt}\n\n${NOTES.structured}` }, applied: true };
+    return { spec: { ...spec, schema: { ...schema, properties: { ...schema.properties, confidence: CONFIDENCE_FIELD } }, prompt: `${spec.prompt}\n\n${notes.structured}` }, applied: true };
   }
-  return { spec: { ...spec, prompt: `${spec.prompt}\n\n${NOTES.free}` }, applied: true };
+  return { spec: { ...spec, prompt: `${spec.prompt}\n\n${notes.free}` }, applied: true };
 }
 
 // A number in 0–1 from what the model wrote: a probability, a percentage ("80%", 80 on a 0–100
-// scale), or nothing.
+// scale), a fraction ("9/10"), a decimal comma ("0,9"), or nothing. Only a number or a string
+// states one — an empty string is not 0 and a list holding 0.9 is not 0.9 — because a wrong value
+// is worse than none: a row without a value leaves the calibration, a 0 on a right answer is in it.
 export function toProbability(v) {
-  if (v === null || v === undefined) return null;
-  let n = typeof v === "number" ? v : Number(String(v).trim().replace(/%$/, ""));
+  if (typeof v !== "number" && typeof v !== "string") return null;
+  let n = v;
+  let percent = false;
+  if (typeof v === "string") {
+    let t = v.trim();
+    if (!t) return null;
+    percent = /%$/.test(t);
+    t = t.replace(/\s*%$/, "");
+    const num = (x) => (x ? Number(/^[0-9]*,[0-9]+$/.test(x) ? x.replace(",", ".") : x) : NaN);
+    const frac = t.match(/^([^/]+)\/([^/]+)$/);
+    if (frac) {
+      const p = num(frac[1].trim()) / num(frac[2].trim());
+      return Number.isFinite(p) && p >= 0 && p <= 1 ? p : null;
+    }
+    n = num(t);
+  }
   if (!Number.isFinite(n)) return null;
   // "80%" and a bare 80 are percentages; 1.7 is neither a probability nor a percentage.
-  if (typeof v === "string" && /%$/.test(v.trim())) n /= 100;
+  if (percent) n /= 100;
   else if (n >= 2 && n <= 100) n /= 100;
   return n >= 0 && n <= 1 ? n : null;
 }
 
+// The line as models write it: the label bare, in markdown or in JSON quotes ("**Confidence**:",
+// `"confidence":` in an answer that failed to parse), "Confidence level:", a full-width colon, and
+// the value behind the note's own angle brackets or a tilde.
+const LABEL = String.raw`confidence[*_\`"']*(?:\s+(?:level|score))?[*_\`"']*\s*[:=：]\s*[*_\`"'<\[(~≈]*\s*`;
+const NUMBER = String.raw`[0-9]*[.,]?[0-9]+(?:e[-+]?[0-9]+)?(?:\s*%|\s*\/\s*[0-9]*\.?[0-9]+)?`;
+const CONFIDENCE_RE = new RegExp(`${LABEL}(${NUMBER})`, "gi");
+const CONFIDENCE_LINE_RE = new RegExp(String.raw`^[\s>*_\`#-]*${LABEL}${NUMBER}[*_\`"'>\])\s.]*$`, "i");
+
 export function readConfidence(structured, text) {
   if (structured && typeof structured === "object" && !Array.isArray(structured) && "confidence" in structured) return toProbability(structured.confidence);
-  const t = String(text ?? "");
-  const lines = t.match(/confidence\s*[:=]\s*\**\s*([0-9]*\.?[0-9]+\s*%?)/gi);
-  if (!lines) return null;
-  const last = lines[lines.length - 1].match(/([0-9]*\.?[0-9]+\s*%?)$/)[1].replace(/\s+/g, "");
-  return toProbability(last);
+  const all = [...String(text ?? "").matchAll(CONFIDENCE_RE)];
+  return all.length ? toProbability(all.at(-1)[1].replace(/\s+/g, "")) : null;
+}
+
+// A free-form reply without the confidence line the note asked it to end with: that line is the
+// bench's request, not the answer, and a scorer that falls back to the last number in the text
+// would take it for one. Only a last line that is the form and nothing else is dropped —
+// "Confidence is high; answer: 42" and a confidence stated before the answer are the answer's own
+// text. The same pattern `readConfidence` reads, so what is read as the number is what is dropped.
+export function stripConfidence(text) {
+  if (typeof text !== "string") return text;
+  const body = text.trimEnd();
+  const at = body.lastIndexOf("\n") + 1;
+  return CONFIDENCE_LINE_RE.test(body.slice(at)) ? body.slice(0, at).trimEnd() : text;
 }
 
 export function withConfidence(client) {

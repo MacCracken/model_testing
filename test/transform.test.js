@@ -41,3 +41,20 @@ test("transform tool use: every name must be passed to hello", () => {
   assert.equal(t.eval.toolUse({ toolCalls: [{ name: "hello", arguments: { name: "alice, bob, carol" } }] }).ok, true);
   assert.equal(t.eval.toolUse({ toolCalls: [{ name: "hello", arguments: { name: "alice" } }] }).ok, false);
 });
+
+// A list marker in front of the name is layout. "* " was already read (the star is stripped with
+// the other markdown); "- ", "1. ", "2) " and "• " said "no per-name lines found".
+test("transform free-form scorer reads the lines of a bulleted or numbered list", () => {
+  const t = getTask("transform");
+  const ground = t.eval.ground({ toolResults: [result(["alice", "bob", "carol"])] });
+  const line = (n) => `${n}: ${IDS[n].slice(0, 8)} HELLO, ${n.toUpperCase()}!`;
+  for (const marker of [(i) => "- ", (i) => "* ", (i) => "• ", (i) => `${i + 1}. `, (i) => `${i + 1}) `, (i) => `(${i + 1}) `, () => "  - "]) {
+    const text = Object.keys(IDS).map((n, i) => marker(i) + line(n)).join("\n");
+    const r = t.eval.scoreNoHarness(text, ground);
+    assert.equal(r.correct, true, `${JSON.stringify(marker(0))}: ${r.reason}`);
+  }
+  // The marker is all that is skipped: a wrong prefix behind it is still wrong.
+  const wrong = t.eval.scoreNoHarness(`- alice: 12345678 HELLO, ALICE!\n- ${line("bob")}\n- ${line("carol")}`, ground);
+  assert.equal(wrong.correct, false);
+  assert.match(wrong.reason, /alice: idPrefix wrong/);
+});

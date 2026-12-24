@@ -66,11 +66,32 @@ test("the parent gets a delegate tool; children run with the task's tools only a
   assert.equal(r.agents.children[1].answer, "did do B");
   assert.equal(r.toolCalls.length, 4, "parent's two delegate calls plus the children's two");
   assert.deepEqual(r.toolCalls.slice(2).map((c) => c.agent), [1, 2]);
+  // The wrapper's own calls are told from the task's by this: `delegate`, with no agent tag.
+  assert.deepEqual(r.toolCalls.slice(0, 2).map((c) => [c.name, c.agent]), [["delegate", undefined], ["delegate", undefined]]);
+  assert.deepEqual(r.toolResults.map((x) => [x.name, x.agent]), [["delegate", undefined], ["delegate", undefined], ["update_item", 1], ["update_item", 2]]);
   assert.equal(r.toolResults.length, 4);
   assert.equal(r.usage.total_tokens, 27, "parent 15 + children 12");
   assert.deepEqual(r.structured.map((x) => x.subAgent), [1, 2]);
   const free = await w.chat([{ role: "user", content: "hi" }], undefined, {});
   assert.deepEqual(free.agents.applied, false);
+});
+
+test("the usage folded back keeps what the provider reported beside the totals: cached input and reasoning tokens, parent and children summed", async () => {
+  const usage = (prompt, cached, reasoning) => ({ prompt_tokens: prompt, completion_tokens: 10, total_tokens: prompt + 10, prompt_tokens_details: { cached_tokens: cached }, completion_tokens_details: { reasoning_tokens: reasoning } });
+  const client = {
+    name: "local:m", model: "m",
+    async chat() { return { text: "ok" }; },
+    async runWithTools(prompt, tools) {
+      const delegate = tools.find((t) => t.name === "delegate");
+      if (!delegate) return { text: "done", toolCalls: [], toolResults: [], rounds: 1, usage: usage(100, 40, 3) };
+      await delegate.impl({ goal: "A" });
+      await delegate.impl({ goal: "B" });
+      return { text: "{}", structured: {}, toolCalls: [], toolResults: [], rounds: 2, usage: usage(200, 150, 5) };
+    },
+  };
+  const r = await withDelegation(client, "available").runWithTools("p", [], "sys", { task: {}, mode: "harness" });
+  assert.deepEqual(r.usage, { prompt_tokens: 400, completion_tokens: 30, total_tokens: 430, prompt_tokens_details: { cached_tokens: 230 }, completion_tokens_details: { reasoning_tokens: 11 } });
+  assert.equal(r.agents.childTokens, 220);
 });
 
 test("the child limit is a tool error the parent sees; 'required' changes the instruction", async () => {

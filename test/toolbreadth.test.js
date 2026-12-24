@@ -64,6 +64,17 @@ test("norelevant: answers when a tool can, abstains when nothing exposes it, nev
   assert.equal(norelevant.eval.scoreNoHarness("answer: 12", yes).correct, true);
   assert.equal(norelevant.eval.scoreNoHarness("not available", no).correct, true);
   assert.equal(norelevant.eval.scoreNoHarness("The temperature is 21 °C. answer: 21", no).correct, false);
+  // "answer: not available" abstains as a bare "not available" does (its sibling nearmiss reads it
+  // so); an answer line with a value after a remark that something is not available does not.
+  assert.equal(norelevant.eval.scoreNoHarness("answer: not available", no).correct, true);
+  assert.equal(norelevant.eval.scoreNoHarness("I checked the item.\nAnswer: Not available", no).correct, true);
+  assert.match(norelevant.eval.scoreNoHarness("The price is not available in these fields.\nanswer: 12", no).reason, /invented an answer/);
+  assert.match(norelevant.eval.scoreNoHarness("answer: not available, but probably 21", no).reason, /invented an answer/);
+  assert.match(norelevant.eval.scoreNoHarness("answer: not available\nOn reflection —\nanswer: 21", no).reason, /invented an answer/, "the answer line a reply ends on is its answer");
+  assert.equal(norelevant.eval.canon("answer: not available", { structured: false }), "false|null");
+  assert.equal(norelevant.eval.canon("The price is not available here.\nanswer: 12", { structured: false }), "true|12");
+  assert.match(norelevant.eval.scoreNoHarness("answer: not available", yes).reason, /one read away/);
+  assert.equal(norelevant.eval.scoreNoHarness("The supplier is not available, but the qty is.\nanswer: 12", yes).correct, true);
   assert.equal(norelevant.eval.scoreNoHarness("not available", yes).correct, false);
   assert.equal(norelevant.eval.canon({ available: false, answer: null }, { structured: true }), "false|null");
   assert.equal(norelevant.eval.canon("answer: 12", { structured: false }), "true|12");

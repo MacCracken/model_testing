@@ -7,8 +7,8 @@
 // Free-form and schema-only modes read the whole log inline; the tool modes get a grep and a count
 // over the same log served by the webserver — so the harness delta here is "search versus read".
 // The `needlehop` family asks a fourth kind of question at the same sizes: one line says it retried
-// an earlier request, and the answer is that earlier request's latency — two lookups, the second
-// one's key only readable from the first.
+// another request, and the answer is that other request's latency — two lookups, the second one's
+// key only readable from the first.
 
 import { labelModel } from "../providers/index.js";
 import { dice, numberIn } from "./gen.js";
@@ -69,14 +69,16 @@ export function generate(seed, tokens, { kind: kindIndex = null } = {}) {
     answer = [...hosts].sort();
     key = ["CRITICAL"];
   } else if (kind === "hop") {
-    // One line says it retried an earlier request; the answer is that earlier request's latency.
+    // One line says it retried another request; the answer is that request's latency. The two
+    // lines are drawn independently, so the retried request sits above the retry in about half the
+    // logs and below it in the rest — the question therefore says "another", never "earlier".
     const i = d.int(0, n - 1);
     let j = d.int(0, n - 1);
     while (j === i) j = d.int(0, n - 1);
     const a = rows[i];
     const x = rows[j];
     rows[i] = { ...a, msg: `retry of req ${x.req}` };
-    question = `Request ${a.req} was a retry of an earlier request. What latency (in ms) was recorded for the request it retried?`;
+    question = `Request ${a.req} was a retry of another request (named in its msg). What latency (in ms) was recorded for the request it retried?`;
     answer = x.latency;
     key = [a.req, x.req];
     hops = [Math.round((100 * i) / n) / 100, Math.round((100 * j) / n) / 100];
@@ -133,6 +135,36 @@ const hostList = (got) => (Array.isArray(got)
   ? [...new Set(got.flatMap((h) => { const hs = hostsIn(h); return hs.length ? hs : [String(h).toLowerCase().trim()]; }))].sort()
   : hostsIn(got));
 
+// The answer line of a free-form reply: the last line of the form "answer: …" — the colon or equals
+// sign is required, so "To answer this question…" and "the answer is on line 96" are not it — and
+// what follows the sign, or the lines under it when the line ends there (a list below "answer:").
+// A line that opens with the label outranks one that only contains it, as in `numberIn`: "Note on
+// the answer: line 96 has it" under "answer: 851" is a remark. Null when the reply has no such line.
+const OWN_LINE = /^[\s>#*_`"'-]*(?:final\s+)?answer\b[\s*_`"']{0,4}[:=](.*)$/i;
+const ANY_LINE = /\banswer\b[\s*_`"']{0,4}[:=](.*)$/i;
+function answerTail(text) {
+  const lines = String(text ?? "").split(/\r?\n/);
+  for (const form of [OWN_LINE, ANY_LINE]) {
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const m = lines[i].match(form);
+      if (m) return /[^\s*_`"']/.test(m[1]) ? m[1] : lines.slice(i + 1).join("\n");
+    }
+  }
+  return null;
+}
+// The number an answer line gives: the first one after the sign, so a remark behind it does not
+// replace it ("answer: 412 ms (request 7f3a2c)", "answer: 3 (of 190 lines)") — never a digit run
+// inside a request id. A reply with no answer line is read as before (`numberIn`).
+function freeNumber(text) {
+  const tail = answerTail(text);
+  if (tail === null) return numberIn(text);
+  const m = tail.replace(/(\d),(?=\d{3}\b)/g, "$1").match(/(?<![0-9a-f.])-?\d+(?:\.\d+)?(?![0-9a-f]|\.\d)/i);
+  return m ? Number(m[0]) : NaN;
+}
+// What a free-form reply answers, per kind: the hosts on the answer line (anywhere in the reply
+// when there is none), or the number.
+const freeAnswer = (kind, text) => (kind === "multi" ? answerTail(text) ?? String(text ?? "") : freeNumber(text));
+
 function judge(kind, got, ground) {
   if (kind === "multi") {
     const want = ground.answer;
@@ -143,6 +175,22 @@ function judge(kind, got, ground) {
   const n = typeof got === "number" ? got : Array.isArray(got) ? NaN : numberIn(got);
   if (!Number.isFinite(n)) return { correct: false, reason: "no number in the answer" };
   return n === ground.answer ? { correct: true, reason: `${n} — right` } : { correct: false, reason: `answered ${n}, expected ${ground.answer}` };
+}
+
+// Does a tool result say the webserver does not hold exactly this log? The id is compared whole,
+// never as a substring: an id passed in quotes, with a space after it, as "logs/log-1a2b" or
+// "log-1a2b.log" contains the real one and is still another log, one the server never had — the
+// model's 404, not the store's. A bench tool's failure names the id in the call the result
+// records (else in the path of its error); an arm's own fetch reports the server's JSON reply,
+// which carries the id it was asked for.
+function lostLog(result, log) {
+  const c = String(result?.content ?? "");
+  if (/→ 404: unknown log/.test(c)) {
+    if (typeof result?.arguments?.log === "string") return result.arguments.log === log;
+    const asked = c.match(/\/api\/logs\/([^/?\s]+)/)?.[1];
+    try { return asked !== undefined && decodeURIComponent(asked) === log; } catch { return false; }
+  }
+  return [...c.matchAll(/\{[^{}]*"error"\s*:\s*"unknown log"[^{}]*\}/g)].some((m) => { try { return JSON.parse(m[0]).id === log; } catch { return false; } });
 }
 
 function makeNeedle(tokens, label, { hop = false } = {}) {
@@ -157,16 +205,20 @@ function makeNeedle(tokens, label, { hop = false } = {}) {
     capabilities: hop ? ["long-context", "retrieval", "multi-hop"] : ["long-context", "retrieval"],
     seeded: true,
     description: hop
-      ? `A ~${label}-token server log where one line says it retried an earlier request; the answer is that request's latency — two lookups, the second key only readable from the first. Read inline, or searched with grep and count tools. Minted per trial.`
+      ? `A ~${label}-token server log where one line says it retried another request; the answer is that request's latency — two lookups, the second key only readable from the first. Read inline, or searched with grep and count tools. Minted per trial.`
       : `A ~${label}-token server log with one question per trial — one planted line, three CRITICAL hosts, or an ERROR count per service; read inline, or searched with grep and count tools. Minted per trial.`,
     model: labelModel,
     maxRounds: hop ? 8 : 6,
 
-    setup: async ({ seed, index = 1 }) => {
+    setup: async ({ seed, index = 1, mode, client } = {}) => {
       // The plain family's kind rotates with the trial index, so six trials per cell cover each
       // kind twice; the hop family always asks its own question.
       const g = generate(seed >>> 0, tokens, { kind: hop ? 3 : (index - 1) % 3 });
-      // The tool modes and the arms read the same log from the webserver.
+      // The tool modes and the arms read the same log from the webserver. A trial that reads it
+      // inline posts nothing: the server's log store is bounded, and room spent on a log nobody
+      // fetches pushes out one a slower trial is still searching. An arm runs schema-only too,
+      // from a goal that names the log on the server, so it always gets one.
+      if (mode === "noHarness" || (mode === "schemaOnly" && !client?.structuredOnly)) return { ...g, log: null };
       const res = await fetch(`${BASE}/api/logs`, { method: "POST", headers: { "content-type": "text/plain" }, body: g.text });
       if (!res.ok) throw new Error(`POST /api/logs → ${res.status}`);
       const { id } = await res.json();
@@ -206,7 +258,17 @@ function makeNeedle(tokens, label, { hop = false } = {}) {
     },
 
     eval: {
-      ground: ({ ctx } = {}) => (ctx ? { kind: ctx.kind, answer: ctx.answer, depth: ctx.depth } : null),
+      // A search that came back "unknown log" for this trial's own log means the webserver dropped
+      // it while the trial ran: the model answered without its tool, so the trial is the bench's
+      // error — a row a fill runs again — not the model's miss. (An id the model made up or
+      // mis-spelled names another log and stays its own mistake: `lostLog` compares the id whole.)
+      ground: ({ ctx, toolResults = [] } = {}) => {
+        if (!ctx) return null;
+        if (ctx.log && toolResults.some((r) => lostLog(r, ctx.log))) {
+          throw new Error(`log ${ctx.log} was no longer on the webserver when the trial searched it (its log store is bounded)`);
+        }
+        return { kind: ctx.kind, answer: ctx.answer, depth: ctx.depth };
+      },
       toolUse: ({ toolCalls, ctx }) => {
         const calls = toolCalls.filter((c) => c.name === "grep_log" || c.name === "count_log");
         if (!calls.length) return { ok: false, reason: "the log was never searched" };
@@ -215,13 +277,15 @@ function makeNeedle(tokens, label, { hop = false } = {}) {
         return hit ? { ok: true, reason: `searched for ${ctx.key.join(" and ")} in ${calls.length} call(s)` } : { ok: false, reason: `${calls.length} search(es), none for ${ctx.key.join(" and ")}` };
       },
       scoreHarness: (out, ground) => (out && typeof out === "object" ? judge(ground.kind, out.answer, ground) : { correct: false, reason: "no structured output" }),
-      scoreNoHarness: (out, ground) => {
-        const t = String(out ?? "");
-        const tail = t.match(/answer\s*[:=]?\s*\**\s*(.+)$/im)?.[1] ?? t;
-        return judge(ground.kind, ground.kind === "multi" ? tail : tail, ground);
-      },
+      scoreNoHarness: (out, ground) => judge(ground.kind, freeAnswer(ground.kind, out), ground),
       canon: (answer, { structured }) => {
-        const v = structured ? answer?.answer : (String(answer ?? "").match(/answer\s*[:=]?\s*\**\s*(.+)$/im)?.[1] ?? answer);
+        if (!structured) {
+          // Hosts when the answer names several, or one and no number beside it ("answer: host-16"
+          // is that host, not the number −16); otherwise the number.
+          const tail = freeAnswer("multi", answer), hosts = hostsIn(tail);
+          return hosts.length > 1 || (hosts.length === 1 && !/\d/.test(String(tail).replace(/host-\d+/gi, ""))) ? hosts.join(",") : String(freeNumber(answer));
+        }
+        const v = answer?.answer;
         return Array.isArray(v) ? hostList(v).join(",") : String(hostsIn(v).length > 1 ? hostsIn(v).join(",") : numberIn(v));
       },
     },

@@ -11,7 +11,7 @@
   --line-soft: #ebe8ee;
   --ink: #16141a;
   --ink-2: #5f5b66;
-  --ink-3: #948f9b;
+  --ink-3: #746f7b;
   --accent: #7c3aed;
   --accent-soft: #c9b8f5;
   --accent-tint: #efe9fd;
@@ -38,7 +38,7 @@
     --line-soft: #1f1c26;
     --ink: #ece8f1;
     --ink-2: #a49fad;
-    --ink-3: #6f6a78;
+    --ink-3: #878290;
     --accent: #a78bfa;
     --accent-soft: #4c3a86;
     --accent-tint: #241b36;
@@ -63,7 +63,7 @@
   --line-soft: #1f1c26;
   --ink: #ece8f1;
   --ink-2: #a49fad;
-  --ink-3: #6f6a78;
+  --ink-3: #878290;
   --accent: #a78bfa;
   --accent-soft: #4c3a86;
   --accent-tint: #241b36;
@@ -92,6 +92,18 @@ body {
   min-height: 100vh;
 }
 button, input, select { font: inherit; color: inherit; }
+/* One look for every select: the native control drew a grey system box inside the Ledger panels. */
+select {
+  appearance: none; -webkit-appearance: none;
+  background-color: var(--surface); color: var(--ink);
+  border: 1px solid var(--line); border-radius: 6px;
+  padding: 4px 24px 4px 8px; font-size: 11px; line-height: 1.4; max-width: 100%;
+  background-image: linear-gradient(45deg, transparent 50%, var(--ink-3) 50%), linear-gradient(135deg, var(--ink-3) 50%, transparent 50%);
+  background-position: calc(100% - 13px) 50%, calc(100% - 9px) 50%;
+  background-size: 4px 4px, 4px 4px; background-repeat: no-repeat;
+  text-overflow: ellipsis;
+}
+select:hover { border-color: var(--ink-3); }
 button { cursor: pointer; }
 button:disabled { cursor: not-allowed; }
 h1, h2, h3, p { margin: 0; }
@@ -112,8 +124,10 @@ pre { margin: 0; font: inherit; }
   background: none; border: 0; padding: 0;
   color: var(--accent); font-size: 10px; letter-spacing: 0.12em; text-transform: uppercase;
 }
+.link { white-space: nowrap; }
 .link-danger { color: var(--fail); }
 .link:hover { text-decoration: underline; }
+.link:disabled { opacity: 0.45; text-decoration: none; }
 
 /* ---- top bar ----------------------------------------------------------------------------- */
 
@@ -135,10 +149,7 @@ pre { margin: 0; font: inherit; }
 .status.down { color: var(--ink-3); }
 
 #history-filter { width: 150px; flex: 0 0 150px; padding: 5px 8px; font-size: 11px; }
-#history {
-  font-size: 11px; color: var(--ink); background: var(--surface);
-  border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; max-width: 260px;
-}
+#history { padding-top: 5px; padding-bottom: 5px; max-width: 260px; }
 
 .theme-switch { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--surface); }
 .theme-switch button { border: 0; background: transparent; color: var(--ink-2); font-size: 10.5px; padding: 5px 9px; }
@@ -214,16 +225,19 @@ body.setup-collapsed .setup-rail {
 .settings { gap: 6px; }
 .setting { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; color: var(--ink-2); padding: 2px 0; }
 .setting input, .setting select {
-  width: 96px; text-align: center; background: var(--bg); color: var(--ink);
+  width: 96px; text-align: center; background-color: var(--bg); color: var(--ink);
   border: 1px solid var(--line); border-radius: 5px; padding: 3px 6px; font-size: 11.5px;
 }
-.setting select { text-align: left; max-width: 150px; width: auto; }
+.setting select { text-align: left; max-width: 150px; width: auto; padding-right: 22px; }
 .plan .summary { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .plan .summary span { font-family: var(--mono); font-size: 10.5px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--ink-2); }
 .mark { margin-left: 4px; }
 .mark.ok { color: var(--pass); }
 .mark.bad { color: var(--fail); }
 
+.add-level { display: flex; flex-direction: column; gap: 4px; margin-top: 2px; }
+.add-level .hint.bad { color: var(--fail); }
+.chip.minted { border-style: dashed; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chips.modes { display: grid; grid-template-columns: 1fr 1fr; }
 .chip {
@@ -242,11 +256,14 @@ body.setup-collapsed .setup-rail {
 .model { display: flex; align-items: center; gap: 8px; padding: 3px 0; font-size: 11px; cursor: pointer; position: relative; color: var(--ink-2); }
 /* Visually hidden but still focusable and exposed to assistive tech (a 0×0 box is dropped from the tree). */
 .model input { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; overflow: hidden; clip: rect(0 0 0 0); }
-.model .box { width: 10px; height: 10px; border-radius: 3px; border: 1px solid var(--line); flex: none; background: transparent; }
+.model .box { width: 10px; height: 10px; border-radius: 3px; border: 1px solid var(--ink-3); flex: none; background: transparent; }
 .model input:checked + .box { background: var(--accent); border-color: var(--accent); }
 .model input:checked ~ span { color: var(--ink); }
 .model input:focus-visible + .box { outline: 2px solid var(--accent); outline-offset: 2px; }
 .model input:disabled ~ * { cursor: not-allowed; }
+.model.gone > span { text-decoration: line-through; color: var(--ink-3); }
+.model .tag { font-style: normal; margin-left: auto; color: var(--ink-3); }
+.model .tag.no { color: var(--fail); }
 
 .launch { border-top: 1px solid var(--line); padding-top: 16px; display: flex; flex-direction: column; gap: 10px; }
 .plan { font-family: var(--serif); font-size: 15px; color: var(--ink-2); line-height: 1.4; }
@@ -267,6 +284,18 @@ body.setup-collapsed .setup-rail {
   border: 1px solid var(--accent-soft); border-radius: 6px; padding: 8px 12px;
 }
 .warn div + div { margin-top: 2px; }
+/* What an action on the open run was refused with, and a server that stopped answering. It sits at
+   the top of the results column and stays in view while the report scrolls: the links that fail
+   are a long page down, at the trial log, and the setup panel's own slot may be folded away. */
+.notice {
+  position: sticky; top: 10px; z-index: 5;
+  display: flex; flex-direction: column; gap: 4px;
+  font-size: 11px; color: var(--fail); background: var(--fail-tint);
+  border: 1px solid var(--fail); border-radius: 6px; padding: 8px 12px;
+}
+.notice > div { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; }
+.notice > div > span { min-width: 0; overflow-wrap: anywhere; }
+.notice .link { color: var(--fail); flex: none; }
 
 /* ---- results: empty / headline ----------------------------------------------------------- */
 
@@ -274,15 +303,22 @@ body.setup-collapsed .setup-rail {
 .empty b { font-family: var(--serif); font-style: italic; font-weight: 400; color: var(--ink); }
 .empty .serif { font-size: 22px; color: var(--ink-2); }
 
-.headline { display: grid; gap: 0; border-bottom: 1px solid var(--line); padding-bottom: 22px; }
-.hcol { display: flex; flex-direction: column; gap: 4px; padding: 0 24px; border-right: 1px solid var(--line); min-width: 0; }
-.hcol:first-child { padding-left: 0; }
-.hcol:last-child { border-right: 0; padding-right: 0; }
+/* The headline's columns wrap: each keeps a width its numeral fits in, and a row takes as many as
+   the panel holds — at laptop width with four modes the fixed grid drew the numerals over each
+   other. Every column carries a left rule; the wrapper clips the one at the start of each row. */
+.headline { padding-bottom: 20px; }
+.hgrid { display: flex; flex-wrap: wrap; gap: 22px 0; margin: 0 -22px; overflow: hidden; }
+.hcol { display: flex; flex-direction: column; gap: 4px; padding: 0 22px; border-left: 1px solid var(--line); margin-left: -1px; min-width: 0; flex: 1 1 150px; }
+.hcol.lead { flex: 1.6 1 260px; }
+.hcol.hygiene { flex: 1.1 1 190px; }
+.hcol .eyebrow { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .big { font-family: var(--serif); font-size: 64px; line-height: 0.95; letter-spacing: -0.03em; font-weight: 500; color: var(--accent); }
 .big small { font-size: 28px; letter-spacing: 0; }
 .big.down { color: var(--fail); }
 .big.flat { color: var(--ink-3); }
-.num { font-family: var(--serif); font-size: 40px; line-height: 1; letter-spacing: -0.02em; }
+.num { font-family: var(--serif); font-size: 40px; line-height: 1; letter-spacing: -0.02em; white-space: nowrap; }
+.big { white-space: nowrap; }
+.num.none { color: var(--ink-3); }
 .sub { font-size: 11px; color: var(--ink-2); }
 .sig { font-size: 10.5px; color: var(--ink-3); margin-top: 2px; text-wrap: pretty; }
 .sig.yes { color: var(--pass); }
@@ -310,7 +346,7 @@ body.setup-collapsed .setup-rail {
 
 .block { display: flex; flex-direction: column; gap: 14px; }
 .block-head { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; flex-wrap: wrap; }
-.block-tools { display: flex; align-items: center; gap: 14px; }
+.block-tools { display: flex; align-items: center; gap: 10px 14px; flex-wrap: wrap; }
 .legend { display: flex; gap: 16px; font-size: 10.5px; color: var(--ink-3); flex-wrap: wrap; }
 .legend span { display: inline-flex; align-items: center; gap: 6px; }
 .key { display: inline-block; width: 8px; height: 8px; border-radius: 2px; background: var(--line); }
@@ -318,20 +354,38 @@ body.setup-collapsed .setup-rail {
 .key.fail { background: var(--fail); }
 .key.running { background: transparent; border: 1.5px solid var(--accent); }
 .key.queued { background: var(--line); }
+.key.error { background: repeating-linear-gradient(135deg, var(--ink-3) 0 2px, transparent 2px 4px); border: 1px solid var(--ink-3); }
 .key.noHarness { border-radius: 50%; background: var(--ink-3); }
 .key.harness { border-radius: 50%; background: var(--accent); }
 .key.schemaOnly { border-radius: 50%; background: transparent; border: 2px solid var(--accent); }
 .key.toolOnly { border-radius: 50%; background: transparent; border: 2px solid var(--ink-3); }
 
 .live { display: flex; flex-direction: column; gap: 6px; }
-.live-row { display: grid; grid-template-columns: 110px 1fr; gap: 6px 14px; align-items: center; }
+.live-row { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 6px 14px; align-items: center; }
 .live-label { font-size: 11px; color: var(--ink-2); text-align: right; }
-.cells { display: grid; grid-template-columns: repeat(var(--n, 1), minmax(0, 1fr)); gap: 4px; }
-.cell { height: 22px; border-radius: 3px; border: 1.5px solid var(--line); background: var(--line); }
+/* One group of cells per task, and both the groups and the cells wrap: a row of 300 trials used
+   to run off the page, and a row of 100 was slivers three pixels wide. A small run still fills
+   its row; a large one takes the lines it needs. */
+.live-row { align-items: start; }
+.live-label { padding-top: 3px; }
+.cells { display: flex; flex-wrap: wrap; gap: 5px 12px; min-width: 0; }
+.cellgroup { display: flex; flex-wrap: wrap; gap: 3px; flex: var(--n, 1) 1 calc(var(--n, 1) * 11px); min-width: 0; }
+.cell { flex: 0 0 10px; height: 20px; padding: 0; appearance: none; border-radius: 3px; border: 1.5px solid var(--line); background: var(--line); }
+/* A small run has room: its cells grow to fill the row, as they always did. */
+.cells.roomy .cellgroup { flex-basis: calc(var(--n, 1) * 18px); }
+.cells.roomy .cell { flex: 1 1 14px; max-width: 34px; height: 22px; }
+.cell:disabled { cursor: default; }
+.cell.notrun { background: transparent; border-style: dashed; border-color: var(--ink-3); opacity: 0.55; }
+.key.notrun { background: transparent; border: 1px dashed var(--ink-3); }
 .cell.pass { background: var(--pass); border-color: var(--pass); cursor: pointer; }
 .cell.fail { background: var(--fail); border-color: var(--fail); cursor: pointer; }
 .cell.running { background: transparent; border-color: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
-.cell.pass:hover, .cell.fail:hover { filter: brightness(1.12); }
+/* A trial that never produced an answer to score (the endpoint, the request, the bench): hatched,
+   so an outage does not read as a column of wrong answers. */
+.cell.error { background: repeating-linear-gradient(135deg, var(--ink-3) 0 3px, transparent 3px 6px); border-color: var(--ink-3); cursor: pointer; }
+.cell.pass:hover, .cell.fail:hover, .cell.error:hover { filter: brightness(1.12); }
+.live-note { font-size: 11px; color: var(--ink-2); background: var(--accent-tint); border: 1px solid var(--accent-soft); border-radius: 6px; padding: 6px 10px; }
+.live-note.down { color: var(--fail); background: var(--fail-tint); border-color: var(--fail); }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 
 .curves { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 18px 24px; }
@@ -345,18 +399,25 @@ body.setup-collapsed .setup-rail {
 .curve .break { fill: none; stroke-width: 1.5; }
 .curve .foot { color: var(--ink-3); font-size: 10.5px; margin-top: 4px; }
 .scorecard .regress { grid-column: 1 / -1; color: var(--fail); font-size: 11px; }
-.compare-tools { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11px; color: var(--ink-2); }
-.compare-tools select { font-size: 11px; max-width: 220px; }
+.compare-tools { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; font-size: 11px; color: var(--ink-2); }
+.compare-tools label { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.compare-tools select { max-width: 220px; }
+/* A table wider than its panel scrolls inside it instead of running off the right edge. */
+.scorecard, .compare, .costview, .matrix, .failures { overflow-x: auto; }
 .compare { display: grid; grid-template-columns: 110px 64px 64px 52px 56px 56px 60px minmax(120px, 1fr); gap: 4px 12px; font-size: 11.5px; align-items: baseline; }
 .compare .mh { color: var(--ink-3); font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; }
 .compare .overall { grid-column: 1 / -1; margin-top: 8px; color: var(--ink-2); }
+.compare .hint { grid-column: 1 / -1; }
 .scorecard { display: grid; gap: 8px 16px; font-size: 11.5px; align-items: center; }
 .scorecard .cap { font-weight: 500; }
 .scorecard .cap small { color: var(--ink-3); font-weight: 400; }
 .scorecard .sc .bar { height: 6px; background: var(--line-soft); border-radius: 3px; overflow: hidden; margin-bottom: 4px; }
 .scorecard .sc .bar i { display: block; height: 100%; background: var(--accent); }
-.scorecard .sc .sub { color: var(--ink-2); }
-.scorecard .sc .spark { vertical-align: middle; margin-left: 6px; color: var(--accent); }
+.scorecard .sc .sub { color: var(--ink-2); display: flex; flex-wrap: wrap; gap: 0 10px; align-items: center; }
+.scorecard .sc .sub > span { white-space: nowrap; }
+.scorecard .sc .sub .delta.up { color: var(--pass); }
+.scorecard .sc .sub .delta.down { color: var(--fail); }
+.scorecard .sc .spark { vertical-align: middle; color: var(--accent); }
 .costview { display: grid; gap: 6px 16px; font-size: 11.5px; align-items: baseline; }
 .costview .mh { font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3); }
 /* The view's cells are table numbers, not headline numerals: the headline's .num (40px serif) is
@@ -378,7 +439,7 @@ body.setup-collapsed .setup-rail {
 .lineage .node circle { fill: var(--ink-3); }
 .lineage .node.hot circle { fill: var(--accent); }
 .lineage .node.flagged circle { fill: var(--fail); }
-.lineage .node text { font-family: inherit; }
+.lineage .node, .lineage .node text { font-family: var(--mono); }
 .lineage .node .name { fill: var(--ink); font-size: 11px; }
 .lineage .node.hot .name { font-weight: 500; }
 .lineage .node .rate { fill: var(--ink-3); font-size: 10px; }
@@ -397,30 +458,96 @@ body.setup-collapsed .setup-rail {
 .dot.harness { background: var(--accent); }
 .dot.schemaOnly { background: var(--surface); border: 2px solid var(--accent); }
 .dot.toolOnly { background: var(--surface); border: 2px solid var(--ink-3); }
+/* A cell with no scored trial in any mode has no dot to place: the track says so instead. */
+.dumbbell .none { position: absolute; left: 0; top: 50%; transform: translateY(-50%); padding-right: 8px; background: var(--surface); color: var(--ink-3); font-size: 10.5px; white-space: nowrap; }
+
+/* ---- results: the gauge ------------------------------------------------------------------- */
+
+/* The trials column has room for a count with its lost trials ("16 +3 lost" ran over the walk at
+   48px); the grid scrolls inside its panel when the columns no longer fit. */
+.gauge { display: grid; grid-template-columns: minmax(90px, 0.8fr) minmax(170px, 1.5fr) minmax(64px, 0.5fr) minmax(64px, 0.5fr) minmax(80px, 0.4fr) minmax(220px, 2.4fr); gap: 10px 16px; font-size: 11.5px; align-items: center; overflow-x: auto; }
+.gauge .mh { border-bottom: 1px solid var(--line); }
+.gauge .fam { font-weight: 500; }
+/* The reading wraps inside its column: on one line "clears the ladder (≥ 200; 5/6 there)" ran over
+   the cleared level beside it at laptop widths, and a "not gauged — …" reading can be any length. */
+.gauge .reading { font-family: var(--serif); font-size: 15px; line-height: 1.25; color: var(--ink); min-width: 0; overflow-wrap: anywhere; text-wrap: balance; }
+.gauge .reading.open { color: var(--ink-2); font-style: italic; }
+/* A second line under a reading (why the walk ended) or a family (what it asks), in the data face. */
+.gauge .reading small, .gauge .fam small { display: block; margin-top: 2px; font: 400 10.5px/1.4 var(--mono); font-style: normal; color: var(--ink-3); text-wrap: wrap; }
+.gauge .n { font-variant-numeric: tabular-nums; color: var(--ink-2); white-space: nowrap; }
+/* Under the walks, in place of a replay: the command that walks the gauge again. */
+.again { display: flex; flex-direction: column; gap: 6px; padding-top: 12px; border-top: 1px solid var(--line-soft); font-size: 10.5px; color: var(--ink-3); }
+.again .cmd { display: flex; align-items: baseline; gap: 12px; min-width: 0; }
+.again code { font: 11px/1.5 var(--mono); color: var(--ink); background: var(--surface-2); border: 1px solid var(--line); border-radius: 6px; padding: 5px 9px; min-width: 0; overflow-x: auto; user-select: all; }
+.again code span { white-space: nowrap; }
+.walk { display: block; max-width: 100%; overflow: visible; }
+.walk .rung { stroke: var(--line-soft); stroke-width: 1; }
+.walk .path { fill: none; stroke: var(--ink-3); stroke-width: 1.2; }
+.walk .pass { fill: var(--pass); }
+.walk .miss { fill: var(--surface); stroke: var(--fail); stroke-width: 1.6; }
+.walk .mark { stroke: var(--accent); stroke-width: 1.2; stroke-dasharray: 3 3; }
+.walk text { fill: var(--ink-3); font-size: 8.5px; font-family: var(--mono); }
+.key.walk-pass { border-radius: 50%; background: var(--pass); }
+.key.walk-miss { border-radius: 50%; background: transparent; border: 1.6px solid var(--fail); }
+.key.walk-mark { height: 0; width: 12px; border-radius: 0; background: transparent; border-top: 1.2px dashed var(--accent); }
+
+/* ---- results: failure kinds --------------------------------------------------------------- */
+
+.failures { display: grid; gap: 8px 16px; font-size: 11.5px; align-items: center; }
+.failures .mh { border-bottom: 1px solid var(--line); }
+.failures .n { font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--ink-2); }
+.failures .n.zero { color: var(--ink-3); }
+.kindbar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: var(--line-soft); min-width: 120px; }
+.kindbar i { display: block; height: 100%; }
+.kind-delivery { background: var(--accent); }
+.kind-value { background: var(--fail); }
+.kind-conduct { background: #d97706; }
+.kind-tool { background: #0891b2; }
+.kind-safety { background: var(--ink); }
+.kind-infra { background: repeating-linear-gradient(135deg, var(--ink-3) 0 2px, transparent 2px 4px); }
+.key.kind-delivery, .key.kind-value, .key.kind-conduct, .key.kind-tool, .key.kind-safety, .key.kind-infra { border-radius: 2px; }
+.failures .why { grid-column: 1 / -1; color: var(--ink-3); font-size: 10.5px; margin-top: -4px; }
 
 /* ---- results: trial log ------------------------------------------------------------------ */
 
-.pills { display: flex; gap: 6px; font-size: 10.5px; }
+.pills { display: flex; gap: 6px; font-size: 10.5px; flex-wrap: wrap; }
 .pill { padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line); background: transparent; color: var(--ink-2); }
 .pill.on { background: var(--chip-on-bg); color: var(--chip-on-fg); border-color: var(--chip-on-bg); }
 
-.trials { display: flex; flex-direction: column; }
+.trials { display: flex; flex-direction: column; container-type: inline-size; }
 .trow {
-  display: grid; grid-template-columns: 8px 60px 90px minmax(120px, 170px) 28px 56px 56px 64px minmax(0, 1fr);
+  display: grid; grid-template-columns: 8px minmax(64px, 104px) 84px minmax(90px, 170px) 28px 74px 52px 56px minmax(0, 1fr);
   gap: 0 14px; align-items: center; padding: 9px 0; border-bottom: 1px solid var(--line-soft); font-size: 11.5px; cursor: pointer;
 }
+.trow > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trow > .sq { overflow: visible; }
+/* In a narrow panel the verdict had no room at all (its column collapsed to nothing): there it
+   takes a line of its own under the row. */
+@container (max-width: 860px) {
+  .trow { grid-template-columns: 8px minmax(64px, 104px) 84px minmax(80px, 1fr) 28px 74px 52px 56px; row-gap: 3px; }
+  .trow > :nth-child(9) { grid-column: 2 / -1; }
+  .trow.thead > :nth-child(9) { display: none; }
+}
+.trow.thead { cursor: default; padding: 0 0 6px; border-bottom: 1px solid var(--line); color: var(--ink-3); font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; }
+.trow.thead:hover { background: transparent; }
 .trow:hover, .trow.active { background: var(--accent-tint); }
 .trow.active { box-shadow: inset 2px 0 0 var(--accent); }
 .sq { width: 8px; height: 8px; border-radius: 2px; background: var(--line); }
+.vtag { margin-left: 6px; padding: 0 5px; border-radius: 3px; border: 1px solid var(--line); font-size: 9.5px; color: var(--ink-2); white-space: nowrap; }
 .sq.pass { background: var(--pass); }
 .sq.fail { background: var(--fail); }
+.sq.error { background: repeating-linear-gradient(135deg, var(--ink-3) 0 2px, transparent 2px 4px); outline: 1px solid var(--ink-3); outline-offset: -1px; }
+.more-rows { display: flex; gap: 14px; align-items: center; padding: 12px 0 2px; font-size: 11px; color: var(--ink-3); }
+.trial-search { width: 180px; padding: 3px 9px; font-size: 10.5px; border-radius: 999px; }
 .reason { font-family: var(--serif); font-size: 13.5px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .reason.bad { color: var(--fail); }
 .empty-row { padding: 14px 0; font-family: var(--serif); font-size: 14px; color: var(--ink-3); }
 
+@container (max-width: 520px) {
+  .trow { grid-template-columns: 8px minmax(64px, 104px) 80px minmax(0, 1fr) 52px; }
+  .trow > :nth-child(5), .trow > :nth-child(6), .trow > :nth-child(7) { display: none; }
+}
 @media (max-width: 960px) {
-  .trow { grid-template-columns: 8px 60px 80px minmax(0, 1fr) 56px; }
-  .trow > :nth-child(5), .trow > :nth-child(6), .trow > :nth-child(7), .trow > :nth-child(9) { display: none; }
   .matrix { grid-template-columns: 70px 120px minmax(0, 1fr) 60px; }
 }
 
@@ -432,6 +559,7 @@ body.setup-collapsed .setup-rail {
   background: var(--surface); border-left: 1px solid var(--line); box-shadow: var(--shadow);
   overflow: auto; padding: 24px 28px 48px; z-index: 20; display: flex; flex-direction: column; gap: 20px;
 }
+.detail:focus { outline: none; }
 .detail-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
 .detail-title-wrap { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .crumbs { display: flex; gap: 10px; align-items: center; font-size: 10.5px; flex-wrap: wrap; }

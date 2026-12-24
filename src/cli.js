@@ -6,23 +6,73 @@
 //   node src/cli.js serve --port 4000
 //   node src/cli.js bench --task health --mode harness --clients openai:gpt-4o-mini
 //   node src/cli.js aggregate --tasks health,hello --modes noHarness,harness
+//
+// Every command names the flags it reads (`allow` on its parseArgs call) and how many positional
+// arguments it takes; anything else on its command line is an error, not a token set aside.
 
 import "./env.js";
 import "./store.js";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
 
-import { listTasks } from "./tasks/registry.js";
-import { PROVIDERS, hasCredentials, labelModel, describeProviders } from "./providers/index.js";
+import { listTasks, getTask, capabilityMap, levelMap, seededMap } from "./tasks/registry.js";
+import { failureOptsFrom, failureMetaOf } from "./failures.js";
+import { PROVIDERS, hasCredentials, labelModel, describeProviders, unreadLocalEndpoints } from "./providers/index.js";
 import { parseArgs } from "./args.js";
 import { listRuns, loadRun, saveRun } from "./results.js";
-import { summarize } from "./runner.js";
+import { summarize, trialKey, MODE_NAMES } from "./runner.js";
 import { printSummary, summaryTable } from "./report.js";
 import { rowsToCsv, cellsToCsv, traceEvents, traceJsonl } from "./export.js";
+import { describeCommit } from "./version.js";
+import { thermalSummary } from "./thermal.js";
+import { envValue } from "./util.js";
 import { writeFileSync } from "node:fs";
 
-const SRC = dirname(fileURLToPath(import.meta.url));
+function die(message) {
+  console.error(message);
+  process.exit(1);
+}
+
+// A --mode that names no mode would filter every row away and print an empty table as if it were
+// the answer. One name, or (`many`) a comma-separated list; undefined when the flag was not given.
+function modeOrFail(value, { many = false } = {}) {
+  if (value === undefined) return undefined;
+  const names = String(value).split(",").map((s) => s.trim()).filter(Boolean);
+  const bad = names.filter((m) => !MODE_NAMES.includes(m));
+  if (!names.length || bad.length || (!many && names.length > 1)) die(`--mode takes ${many ? "one or more of" : "one of"} ${MODE_NAMES.join(", ")}${many ? " (comma-separated)" : ""}, got "${value}"`);
+  return many ? [...new Set(names)] : names[0];
+}
+
+// A task by name — a registered one or a level a family mints on demand — or null for a name a
+// saved run carries and the registry no longer resolves.
+const taskOrNull = (name) => { try { return getTask(name); } catch { return null; } };
+
+// What the registry knows of a run's tasks, for a summary made from saved rows: the capability
+// tags, the difficulty levels, and which tasks mint their instance from the trial seed — rows
+// saved before `seeded` was recorded are read per instance, as the index reads them.
+function tagsFor(rows) {
+  const names = [...new Set((rows ?? []).map((r) => r.task))];
+  // …and which of a task's modes carry tools or cannot reach the truth, for the failure kinds of
+  // rows saved before they were stamped.
+  return { capabilitiesOf: capabilityMap(names), levelsOf: levelMap(names), seededOf: seededMap(names), failureOpts: failureOptsFrom(failureMetaOf(names.map(taskOrNull).filter(Boolean))) };
+}
+
+// --trial <n> of a run's rows (the parser has already refused anything but a whole number from 1).
+function trialOrFail(run, n) {
+  const row = run.rows[n - 1];
+  if (!row) die(`run ${run.id} has ${run.rows.length} rows; --trial takes 1..${run.rows.length}`);
+  return row;
+}
+
+// A saved run, or the run read together with its fills (--with-fills): each hole replaced by the
+// scored row a fill has for it. `fills` is the same reading either way, so a plain `show` can say
+// that fills exist.
+async function loadForReading(id, { withFills = false } = {}) {
+  const run = loadRun(id);
+  if (!run) die(`unknown run: ${id}`);
+  const { runWithFills } = await import("./store.js");
+  const merged = runWithFills(id) ?? { ...run, filledFrom: [], filled: 0 };
+  return { run, merged, shown: withFills && merged.filledFrom.length ? merged : run };
+}
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
@@ -30,10 +80,10 @@ async function main() {
   switch (cmd) {
     // Is an endpoint ready for the bench? Six checks through the bench's own client, a verdict, exit 1 when not.
     case "probe": {
-      const args = parseArgs(rest);
+      const args = parseArgs(rest, { command: "probe", allow: ["effort", "json"], positionals: 1 });
       const spec = args._[0];
       if (!spec) { console.error("usage: node src/cli.js probe <provider:model> [--effort none|low|…] [--json]"); process.exit(1); }
-      const { resolveClients, probeLocalModels, PROVIDERS, apiKeyFor } = await import("./providers/index.js");
+      const { resolveClients, probeLocalModels, PROVIDERS, apiKeyFor, whyUnresolved } = await import("./providers/index.js");
       const { probeClient, describeProbe } = await import("./probe.js");
       // A bare local provider (`probe llamacpp`): list what the host serves and say how to probe one.
       if (!spec.includes(":") && PROVIDERS[spec]?.local) {
@@ -48,7 +98,7 @@ async function main() {
         process.exit(0);
       }
       const clients = resolveClients(spec);
-      if (!clients.length) { console.error(`no client for "${spec}" — unknown provider, or its key is not in .env`); process.exit(1); }
+      if (!clients.length) { console.error(`no client for "${spec}" — ${whyUnresolved(spec) ?? "unknown provider, or its key is not in .env"}`); process.exit(1); }
       const results = [];
       for (const c of clients) results.push(await probeClient(c, { listModels: (provider) => probeLocalModels({ provider, timeoutMs: 3000 }), effort: args.effort ?? "none" }));
       if (args.json) console.log(JSON.stringify(results.length === 1 ? results[0] : results, null, 2));
@@ -57,9 +107,14 @@ async function main() {
     }
 
     case "list": {
+      parseArgs(rest, { command: "list", allow: [], positionals: 0 });
+      const listed = listTasks();
+      // Columns as wide as the longest name, category and mode list, so the descriptions line up.
+      const wide = (xs) => Math.max(...xs.map((x) => x.length));
+      const [wName, wCategory, wModes] = [wide(listed.map((t) => t.name)), wide(listed.map((t) => t.category)), wide(listed.map((t) => t.modes.join(",")))];
       console.log("Tasks:");
-      for (const t of listTasks()) {
-        console.log(`  ${t.name.padEnd(10)} ${t.category.padEnd(15)} modes: ${t.modes.join(",").padEnd(30)} ${t.description}`);
+      for (const t of listed) {
+        console.log(`  ${t.name.padEnd(wName)} ${t.category.padEnd(wCategory)} modes: ${t.modes.join(",").padEnd(wModes)} ${t.description}`);
       }
       // Every local provider — Ollama and each named endpoint — is probed on its own address, so
       // an endpoint's line says what that server lists, not what the Ollama daemon does.
@@ -74,52 +129,71 @@ async function main() {
             ? (d?.live ? `live, ${models.length} model(s)${cfg.endpoint ? ` · ${cfg.baseUrl.replace(/\/chat\/completions$/, "")}${d?.keyed ? ` · ${d.keyEnv} set` : ""}` : ""}` : `offline — ${cfg.endpoint ? `nothing answers at ${cfg.baseUrl.replace(/\/chat\/completions$/, "")}${cfg.keyEnv && !d?.keyed ? ` (${cfg.keyEnv} not set)` : ""}` : "showing the fallback list"}`)
             : (hasCredentials(name) ? "key set" : `${name.toUpperCase()}_API_KEY missing`);
         console.log(`  ${name.padEnd(10)} [${status}]`);
-        for (const m of models) console.log(`    ${name}:${m.padEnd(30)} ${labelModel(m)}`);
+        // Beside each model: what it needs on this route (when the provider's docs say something a
+        // run would trip on), and — for a keyed hosted route — when its own listing no longer
+        // holds the id, which is the day to take it out of the registry.
+        const wide = Math.max(30, ...models.map((m) => m.length));
+        for (const m of models) {
+          const entry = d?.models.find((x) => x.id === m);
+          const marks = [entry?.listed === false ? "NOT on the route's list — retired or renamed; update PROVIDERS in src/providers/index.js" : "", entry?.note ?? ""].filter(Boolean).join(" · ");
+          console.log(`    ${name}:${m.padEnd(wide)} ${labelModel(m)}${marks ? `  — ${marks}` : ""}`);
+        }
       }
+      // A part of LOCAL_ENDPOINTS that names no endpoint is left out of the list above; say which.
+      for (const part of unreadLocalEndpoints(envValue("LOCAL_ENDPOINTS", ""))) console.log(`  LOCAL_ENDPOINTS: could not read ${JSON.stringify(part)} — write name=http://host:port/v1`);
       break;
     }
 
     // Review a saved run without the UI: `show` lists recent runs, `show <id>` prints one.
     case "show": {
-      const args = parseArgs(rest);
+      const args = parseArgs(rest, { command: "show", allow: ["rows", "trial", "table", "withFills"], positionals: 1 });
       const id = args._[0];
       if (!id) {
         for (const r of listRuns({ limit: 20 })) {
-          console.log(`${r.id}  ${r.status.padEnd(9)} ${r.source.padEnd(9)} ${r.config.clients.join(",").padEnd(30)} ${r.config.tasks.join(",")} × ${r.config.modes.join(",")} × ${r.config.count}  (${r.rowCount} rows)${r.parent ? `  ${r.parent.kind === "fill" ? "fill" : "replay"} of ${r.parent.id}` : ""}${r.gates ? `  gates: ${r.gates.verdict}` : ""}`);
+          console.log(`${r.id}  ${r.status.padEnd(11)} ${r.source.padEnd(9)} ${r.config.clients.join(",").padEnd(30)} ${r.config.tasks.join(",")} × ${r.config.modes.join(",")} × ${r.config.count}  (${r.rowCount} rows)${r.parent ? `  ${r.parent.kind === "fill" ? "fill" : "replay"} of ${r.parent.id}` : ""}${r.gates ? `  gates: ${r.gates.verdict}` : ""}`);
         }
         break;
       }
-      const run = loadRun(id);
-      if (!run) { console.error(`unknown run: ${id}`); process.exit(1); }
+      // --with-fills: the run and its fills as one measurement (each hole replaced by the scored
+      // row a fill has for it); without it the run's own rows, and a line saying fills exist.
+      const { merged, shown: run } = await loadForReading(id, { withFills: !!args.withFills });
       // One trial as a timeline, or every row numbered so a trial can be picked.
-      if (args.rows || args.trial) {
+      if (args.rows || args.trial !== undefined) {
         const { trialTimeline } = await import("./report.js");
-        if (args.trial) {
-          const r = run.rows[args.trial - 1];
-          if (!r) { console.error(`run ${id} has ${run.rows.length} rows; --trial takes 1..${run.rows.length}`); process.exit(1); }
-          console.log(trialTimeline(r));
+        if (args.trial !== undefined) {
+          console.log(trialTimeline(trialOrFail(run, args.trial)));
         } else {
-          run.rows.forEach((r, i) => console.log(`${String(i + 1).padStart(4)}  ${r.error ? "err " : r.correct ? "pass" : "fail"}  ${String(r.task).padEnd(12)} ${String(r.mode).padEnd(10)} ${String(r.client).padEnd(36)} #${String(r.index).padEnd(3)} ${r.error ?? r.reason ?? ""}`));
+          const [wTask, wMode, wClient] = ["task", "mode", "client"].map((k) => Math.max(...run.rows.map((r) => String(r[k]).length)));
+          run.rows.forEach((r, i) => console.log(`${String(i + 1).padStart(4)}  ${r.error ? "err " : r.correct ? "pass" : "fail"}  ${String(r.task).padEnd(wTask)} ${String(r.mode).padEnd(wMode)} ${String(r.client).padEnd(wClient)} #${String(r.index).padEnd(3)} ${r.error ?? r.reason ?? ""}`));
         }
         break;
       }
       const lineage = run.parent ? ` · ${run.parent.kind === "fill" ? "fill" : "replay"} of ${run.parent.id}` : "";
       const rescored = run.rescored?.length ? ` · re-scored ${String(run.rescored.at(-1).at).slice(0, 10)}` : "";
       const gated = run.gates ? ` · gates ${run.gates.verdict}` : "";
-      console.log(`run ${run.id} · ${run.source} · ${run.status} · ${run.config.clients.join(", ")} · ${run.rows.length} rows${lineage}${rescored}${gated}`);
+      // The code the run was made with; "+dirty" when the checkout had uncommitted changes.
+      const commit = describeCommit(run.versions) ? ` · ${describeCommit(run.versions)}` : "";
+      console.log(`run ${run.id} · ${run.source} · ${run.status} · ${run.config.clients.join(", ")} · ${run.rows.length} rows${lineage}${rescored}${gated}${commit}`);
+      if (merged.filledFrom.length) {
+        console.log(args.withFills
+          ? `read with its fill${merged.filledFrom.length === 1 ? "" : "s"} ${merged.filledFrom.join(", ")}: ${merged.filled} trial(s) scored by ${merged.filledFrom.length === 1 ? "it" : "them"} (the run file itself is unchanged)`
+          : `filled by ${merged.filledFrom.join(", ")}: ${merged.filled} trial(s) now scored — read them together with --with-fills`);
+      }
       for (const w of run.warnings ?? []) console.log(`warning: ${w}`);
       console.log("");
       // Summaries are recomputed from the rows, so a run saved before a scorer's *reporting* changed
       // still prints with today's aggregation; the verdicts themselves are whatever was recorded.
-      const { listTasks: tasksForTags } = await import("./tasks/registry.js");
-      const tagged = tasksForTags();
-      const summary = summarize(run.rows, {
-        capabilitiesOf: Object.fromEntries(tagged.map((t) => [t.name, t.capabilities])),
-        levelsOf: Object.fromEntries(tagged.filter((t) => t.family).map((t) => [t.name, { family: t.family, level: t.level }])),
-      });
+      // The thermal record is pooled here, with the count of samples that carried a reading: only
+      // then can the report tell "no pressure" from "nobody could say".
+      const summary = { ...summarize(run.rows, tagsFor(run.rows)), thermal: thermalSummary(run.rows) };
       // Where the models were served from (the Ollama daemon and every named endpoint of the run),
       // so latencies and the thermal record are read against the right machine.
       if (run.config?.endpoints) console.log(`served from: ${Object.entries(run.config.endpoints).map(([name, e]) => `${name} → ${e.url}${e.remote ? " (another machine; the thermal record below is this one's)" : ""}`).join(" · ")}`);
+      // A gauge run: the reading per family first, read again from the walks the run kept.
+      if (run.gauge) {
+        const { describeGauge, rereadGauge } = await import("./gauge.js");
+        console.log(`${describeGauge(rereadGauge(run.gauge))}\n`);
+      }
       printSummary(summary);
       if (args.table) console.log(`\n${summaryTable(summary)}`);
       break;
@@ -127,7 +201,7 @@ async function main() {
 
     // The SQLite index over results/runs: rebuild it, ask it questions, or compact old files.
     case "index": {
-      const args = parseArgs(rest);
+      const args = parseArgs(rest, { command: "index", allow: ["full"], positionals: 0 });
       const { indexRuns } = await import("./store.js");
       const r = indexRuns({ full: !!args.full });
       console.log(`indexed ${r.indexed}, unchanged ${r.skipped}, removed ${r.removed} → ${r.path}`);
@@ -135,7 +209,8 @@ async function main() {
     }
 
     case "query": {
-      const args = parseArgs(rest);
+      const args = parseArgs(rest, { command: "query", allow: ["sql", "q", "task", "client", "mode", "since", "limit"], positionals: 1 });
+      args.mode = modeOrFail(args.mode);
       const { indexRuns, queryRuns, trend, cellHistory, worstCells, rawQuery, depthSweep } = await import("./store.js");
       indexRuns();
       const what = args._[0];
@@ -143,7 +218,7 @@ async function main() {
       if (args.sql) { table(rawQuery(args.sql)); break; }
       if (what === "runs") {
         for (const r of queryRuns({ q: args.q, task: args.task, client: args.client, mode: args.mode, since: args.since, limit: args.limit })) {
-          console.log(`${r.id}  ${String(r.status).padEnd(9)} ${String(r.source).padEnd(9)} ${r.config.clients.join(",").padEnd(30)} ${r.config.tasks.join(",")} × ${r.config.modes.join(",")} × ${r.config.count}  (${r.rowCount} rows)${r.compacted ? "  compacted" : ""}${r.gates ? `  gates: ${r.gates.verdict}` : ""}`);
+          console.log(`${r.id}  ${String(r.status).padEnd(11)} ${String(r.source).padEnd(9)} ${r.config.clients.join(",").padEnd(30)} ${r.config.tasks.join(",")} × ${r.config.modes.join(",")} × ${r.config.count}  (${r.rowCount} rows)${r.compacted ? "  compacted" : ""}${r.gates ? `  gates: ${r.gates.verdict}` : ""}`);
         }
       } else if (what === "trend") {
         if (!args.task || !args.client) { console.error("usage: query trend --task <name> --client <provider:model> [--mode harness]"); process.exit(1); }
@@ -151,7 +226,8 @@ async function main() {
       } else if (what === "cell") {
         if (!args.task || !args.client) { console.error("usage: query cell --task <name> --client <provider:model> [--mode harness]"); process.exit(1); }
         const c = cellHistory({ task: args.task, client: args.client, mode: args.mode ?? "harness" });
-        console.log(`${c.task} · ${c.client} · ${c.mode}: ${c.correct}/${c.trials} correct across ${c.runs} run(s)${c.correctPct === null ? "" : ` (${c.correctPct.toFixed(1)}%)`}${c.first ? `, ${c.first.slice(0, 10)} → ${c.last.slice(0, 10)}` : ""}`);
+        // `trials` are the scored ones; a trial still without a scored row is counted beside the rate.
+        console.log(`${c.task} · ${c.client} · ${c.mode}: ${c.correct}/${c.trials} correct across ${c.runs} run(s)${c.correctPct === null ? "" : ` (${c.correctPct.toFixed(1)}%)`}${c.errors ? `, +${c.errors} trial(s) with no scored row (not counted)` : ""}${c.first ? `, ${c.first.slice(0, 10)} → ${c.last.slice(0, 10)}` : ""}`);
         table(c.history);
       } else if (what === "worst") {
         table(worstCells({ mode: args.mode ?? "harness", limit: args.limit ?? 10 }));
@@ -167,10 +243,11 @@ async function main() {
 
     // A model's capability scorecard pooled over every saved run in the index.
     case "scorecard": {
-      const args = parseArgs(rest);
+      const args = parseArgs(rest, { command: "scorecard", allow: ["family", "mode", "since", "json", "svg"], positionals: 1 });
+      args.mode = modeOrFail(args.mode);
       const client = args._[0];
       if (!client && !args.family) { console.error("usage: node src/cli.js scorecard <client> [--since YYYY-MM-DD] [--json] [--svg <file>]\n       node src/cli.js scorecard --family <family> [--mode harness] [--since D] [--json]"); process.exit(1); }
-      const { indexRuns, rawQuery } = await import("./store.js");
+      const { indexRuns, rawQuery, measurementRows } = await import("./store.js");
       const { capabilityStats } = await import("./runner.js");
       const { listTasks } = await import("./tasks/registry.js");
       indexRuns();
@@ -184,8 +261,9 @@ async function main() {
         if (!members.length) { console.log(`no lineage entries in family ${args.family} (see models/lineage.json)`); break; }
         const mode = args.mode ?? "harness";
         const rowsByClient = {};
-        for (const m of members) rowsByClient[m.id] = rawQuery(`select t.run_id as runId, t.task, t.mode, t.client, t.correct from trials t join runs r on r.id = t.run_id where t.client = '${q(m.id)}' and t.error is null and t.base_client is null${args.since ? ` and r.created_at >= '${q(args.since)}'` : ""}`).map((r) => ({ ...r, correct: !!r.correct }));
-        const card = familyScorecard(rowsByClient, Object.fromEntries(listTasks().map((t) => [t.name, t.capabilities])), members, { mode });
+        // Rows by measurement: a run and its fills are one run in "n trials in k run(s)".
+        for (const m of members) rowsByClient[m.id] = measurementRows({ client: m.id, baseOnly: true, since: args.since ?? null });
+        const card = familyScorecard(rowsByClient, capabilityMap([...new Set(Object.values(rowsByClient).flat().map((r) => r.task))]), members, { mode });
         if (args.json) { console.log(JSON.stringify({ family: args.family, ...card }, null, 2)); break; }
         console.log(`family ${args.family} · ${mode} — ${card.members.length} checkpoint(s), ${card.trials} scored trials${args.since ? ` since ${args.since}` : ""}\n`);
         const col = (m) => `${m.checkpoint ?? m.id.split(":").pop()}${m.step !== null ? ` @${m.step}` : ""}`;
@@ -201,7 +279,7 @@ async function main() {
       const rows = rawQuery(`select t.task, t.mode, t.client, t.idx as trialIndex, t.trial_index as "index", t.correct, r.created_at as createdAt from trials t join runs r on r.id = t.run_id where t.client = '${q(client)}' and t.error is null${args.since ? ` and r.created_at >= '${q(args.since)}'` : ""}`)
         .map((r) => ({ ...r, correct: !!r.correct }));
       if (!rows.length) { console.log(`no trials for ${client}${args.since ? ` since ${args.since}` : ""}`); break; }
-      const card = capabilityStats(rows, Object.fromEntries(listTasks().map((t) => [t.name, t.capabilities])));
+      const card = capabilityStats(rows, capabilityMap([...new Set(rows.map((r) => r.task))]));
       // --svg: the radar as a file — harness filled, no harness dashed, one axis per capability.
       if (args.svg) {
         const { radarSvg } = await import("./charts.js");
@@ -227,7 +305,8 @@ async function main() {
     // Difficulty curve of one family pooled over the index: success per level per client, and the
     // breaking point (first level whose Wilson band tops out under 50 %).
     case "curve": {
-      const args = parseArgs(rest);
+      const args = parseArgs(rest, { command: "curve", allow: ["mode", "client", "since"], positionals: 1 });
+      args.mode = modeOrFail(args.mode);
       const family = args._[0];
       const { listTasks } = await import("./tasks/registry.js");
       const families = [...new Set(listTasks().map((t) => t.family).filter(Boolean))];
@@ -235,20 +314,24 @@ async function main() {
       const { indexRuns, rawQuery } = await import("./store.js");
       const { curves } = await import("./runner.js");
       indexRuns();
-      const levelsOf = Object.fromEntries(listTasks().filter((t) => t.family === family).map((t) => [t.name, { family, level: t.level }]));
+      // Every level of the family the index holds: the registered ones and any a run minted (wordmath9).
+      const indexed = rawQuery("select distinct task from trials").map((r) => r.task);
+      const levelsOf = Object.fromEntries(Object.entries(levelMap(indexed)).filter(([, v]) => v.family === family));
       const q = (s) => s.replace(/'/g, "''");
       const rows = rawQuery(`select t.task, t.mode, t.client, t.correct from trials t join runs r on r.id = t.run_id where t.task in (${Object.keys(levelsOf).map((n) => `'${q(n)}'`).join(",")}) and t.error is null${args.client ? ` and t.client = '${q(args.client)}'` : ""}${args.since ? ` and r.created_at >= '${q(args.since)}'` : ""}`).map((r) => ({ ...r, correct: !!r.correct }));
       if (!rows.length) { console.log(`no trials for ${family}`); break; }
       const c = curves(rows, levelsOf)[family];
       const modes = args.mode ? [args.mode] : ["harness", "noHarness"];
+      // The client column as wide as the longest name: a variant's name is longer than any fixed pad.
+      const wClient = Math.max(6, ...Object.keys(c.byClient).map((n) => n.length));
       for (const mode of modes) {
         console.log(`\n${family} · ${mode} — correct/trials per level (95% Wilson band); break = first level whose band tops out under 50%`);
-        console.log(`${"client".padEnd(34)} ${c.levels.map((l) => String(l).padEnd(20)).join("")} break`);
+        console.log(`${"client".padEnd(wClient)} ${c.levels.map((l) => String(l).padEnd(20)).join("")} break`);
         for (const [client, byMode] of Object.entries(c.byClient)) {
           const m = byMode[mode];
           if (!m) continue;
           const cells = c.levels.map((l) => { const p = m.points.find((x) => x.level === l); return p ? `${p.correct}/${p.runs} ${p.correctPct.toFixed(0)}% [${(p.wilson.low * 100).toFixed(0)}–${(p.wilson.high * 100).toFixed(0)}]`.padEnd(20) : "—".padEnd(20); });
-          console.log(`${client.padEnd(34)} ${cells.join("")} ${m.breakingPoint ?? "none"}`);
+          console.log(`${client.padEnd(wClient)} ${cells.join("")} ${m.breakingPoint ?? "none"}`);
         }
       }
       break;
@@ -258,18 +341,37 @@ async function main() {
     // Variance across settings: agreement and flakiness per instance under each value of a model
     // parameter (temperature by default), pooled over the index; --over-time gives one point per run.
     case "variance": {
-      const args = parseArgs(rest);
+      const args = parseArgs(rest, { command: "variance", allow: ["client", "by", "task", "mode", "since", "overTime", "json"], positionals: 0 });
       if (!args.client) { console.error("usage: node src/cli.js variance --client <c> [--by temperature|seed|effort] [--task t] [--mode m] [--since D] [--over-time] [--json]"); process.exit(1); }
-      const { indexRuns, rawQuery } = await import("./store.js");
-      const { varianceBySetting, stabilityOverTime } = await import("./trends.js");
-      const { tasks } = await import("./tasks/registry.js");
+      args.mode = modeOrFail(args.mode);
+      const { indexRuns, measurementRows, runWithFills } = await import("./store.js");
+      const { varianceBySetting, stabilityOverTime, instanceRows } = await import("./trends.js");
       const { sparklineText } = await import("./charts.js");
       indexRuns();
-      const q = (s) => s.replace(/'/g, "''");
-      const seededOf = Object.fromEntries(tasks.map((t) => [t.name, t.seeded === true]));
       const by = args.by ?? "temperature";
-      const rows = rawQuery(`select t.run_id as runId, r.created_at as createdAt, r.model_params as params, t.task, t.mode, t.client, t.correct, t.canon, t.seed, t.trial_index as "index", t.source from trials t join runs r on r.id = t.run_id where t.client = '${q(args.client)}' and t.error is null and t.base_client is null${args.task ? ` and t.task in (${args.task.split(",").map((x) => `'${q(x.trim())}'`).join(",")})` : ""}${args.mode ? ` and t.mode = '${q(args.mode)}'` : ""}${args.since ? ` and r.created_at >= '${q(args.since)}'` : ""}`)
-        .map((r) => ({ ...r, correct: !!r.correct, seeded: seededOf[r.task] ?? false, params: (() => { try { return JSON.parse(r.params ?? "{}"); } catch { return {}; } })() }));
+      const only = args.task ? args.task.split(",").map((x) => x.trim()).filter(Boolean) : null;
+      // Rows by measurement, so a fill is not a point of its own over time.
+      const measured = measurementRows({ client: args.client, baseOnly: true, since: args.since ?? null })
+        .filter((r) => (!only || only.includes(r.task)) && (!args.mode || r.mode === args.mode));
+      const seededOf = seededMap([...new Set(measured.map((r) => r.task))]);
+      // The instance a trial ran is its trial seed's — except an inventory minted from a seed of
+      // its own (restock, before its scenario took the trial's): different problems, never repeats
+      // of one. The scenario's seed is on the row's context and the index carries it (`ctxSeed`,
+      // null where the context kept none); only rows from an index that does not (undefined) are
+      // looked up in the run files — the trials that would otherwise count as repeats.
+      const shared = new Map();
+      for (const r of measured) {
+        if (!seededOf[r.task] || r.seed === null || r.seed === undefined || r.ctxSeed !== undefined) continue;
+        const key = `${r.task}|${r.mode}|${r.seed}`;
+        (shared.get(key) ?? shared.set(key, []).get(key)).push(r);
+      }
+      const minted = new Map();
+      for (const id of new Set([...shared.values()].filter((g) => g.length > 1).flat().map((r) => r.runId))) {
+        for (const row of runWithFills(id)?.rows ?? []) if (row.ctx?.seed !== undefined && row.ctx?.seed !== null) minted.set(`${id}|${trialKey(row)}`, row.ctx.seed);
+      }
+      // A seeded task's row that kept no trial seed can only have been its own instance too
+      // (`instanceRows`, the mapping /api/variance uses).
+      const rows = instanceRows(measured.map((r) => ({ ...r, ctxSeed: r.ctxSeed ?? minted.get(`${r.runId}|${trialKey(r)}`) ?? null })), seededOf);
       if (!rows.length) { console.log(`no trials for ${args.client}`); break; }
       if (args.overTime) {
         const series = stabilityOverTime(rows, { by });
@@ -286,8 +388,9 @@ async function main() {
       console.log(`${args.client} — variance across ${by} settings, per instance (a generated task's repeats come from replays and runs on the same instance seed)\n`);
       for (const v of Object.values(table)) {
         console.log(`${by}=${v.value} · ${v.runs} run(s) · ${v.correct}/${v.trials} correct (${((100 * v.correct) / v.trials).toFixed(0)}%) · ${v.repeatedInstances} repeated instance(s), ${v.flakyInstances} flaky · agreement ${v.agreementPct === null ? "— (no repeated instance with a canonical answer)" : `${v.agreementPct.toFixed(0)}% over ${v.canonCells} cell(s)`}`);
-        console.log(`  ${"task".padEnd(12)} ${"mode".padEnd(11)} ${"trials".padEnd(7)} ${"correct".padEnd(8)} ${"repeated".padEnd(9)} ${"flaky".padEnd(6)} ${"agreement".padEnd(10)} distinct/instance`);
-        for (const c of v.cells) console.log(`  ${c.task.padEnd(12)} ${c.mode.padEnd(11)} ${String(c.trials).padEnd(7)} ${`${c.correct}`.padEnd(8)} ${String(c.repeatedInstances).padEnd(9)} ${String(c.flakyInstances).padEnd(6)} ${(c.agreementPct === null ? "—" : `${c.agreementPct.toFixed(0)}%`).padEnd(10)} ${c.distinctAnswers ?? "—"}`);
+        const wTask = Math.max(12, ...v.cells.map((c) => c.task.length));
+        console.log(`  ${"task".padEnd(wTask)} ${"mode".padEnd(11)} ${"trials".padEnd(7)} ${"correct".padEnd(8)} ${"repeated".padEnd(9)} ${"flaky".padEnd(6)} ${"agreement".padEnd(10)} distinct/instance`);
+        for (const c of v.cells) console.log(`  ${c.task.padEnd(wTask)} ${c.mode.padEnd(11)} ${String(c.trials).padEnd(7)} ${`${c.correct}`.padEnd(8)} ${String(c.repeatedInstances).padEnd(9)} ${String(c.flakyInstances).padEnd(6)} ${(c.agreementPct === null ? "—" : `${c.agreementPct.toFixed(0)}%`).padEnd(10)} ${c.distinctAnswers ?? "—"}`);
         console.log("");
       }
       const vals = Object.values(table).filter((v) => v.agreementPct !== null);
@@ -296,28 +399,30 @@ async function main() {
     }
 
     case "trend": {
-      const args = parseArgs(rest);
+      const args = parseArgs(rest, { command: "trend", allow: ["client", "capability", "mode", "since"], positionals: 0 });
       if (!args.client) { console.error("usage: node src/cli.js trend --client <c> [--capability <cap>] [--mode harness] [--since D]"); process.exit(1); }
-      const { indexRuns, rawQuery } = await import("./store.js");
+      args.mode = modeOrFail(args.mode);
+      const { indexRuns, measurementRows } = await import("./store.js");
       const { seriesFor } = await import("./trends.js");
-      const { listTasks } = await import("./tasks/registry.js");
       indexRuns();
-      const q = (s) => s.replace(/'/g, "''");
-      const rows = rawQuery(`select t.run_id as runId, r.created_at as createdAt, t.task, t.mode, t.client, t.correct from trials t join runs r on r.id = t.run_id where t.client = '${q(args.client)}' and t.error is null${args.since ? ` and r.created_at >= '${q(args.since)}'` : ""}`).map((r) => ({ ...r, correct: !!r.correct }));
+      // Rows by measurement: a fill belongs to the run it fills, not to a later point of the series.
+      const rows = measurementRows({ client: args.client, since: args.since ?? null });
       if (!rows.length) { console.log(`no trials for ${args.client}`); break; }
-      const caps = Object.fromEntries(listTasks().map((t) => [t.name, t.capabilities]));
+      const caps = capabilityMap([...new Set(rows.map((r) => r.task))]);
       const series = seriesFor(rows, caps, { capability: args.capability ?? null, mode: args.mode ?? "harness" });
       const names = [...new Set(series.flatMap((s) => Object.keys(s.byCapability)))].sort();
       console.log(`${args.client} · ${args.mode ?? "harness"} — correct/trials per run\n`);
-      console.log(`${"run".padEnd(24)} ${"date".padEnd(11)} ${names.map((n) => n.slice(0, 12).padEnd(13)).join("")}`);
-      for (const s of series) console.log(`${s.runId.padEnd(24)} ${String(s.createdAt).slice(0, 10).padEnd(11)} ${names.map((n) => { const m = s.byCapability[n]?.[args.mode ?? "harness"]; return (m ? `${m.correct}/${m.runs} ${m.correctPct.toFixed(0)}%` : "").padEnd(13); }).join("")}`);
+      // A column per capability, wide enough for its whole name and for a cell ("12/12 100%").
+      const wCol = (n) => Math.max(n.length, 10) + 2;
+      console.log(`${"run".padEnd(24)} ${"date".padEnd(11)} ${names.map((n) => n.padEnd(wCol(n))).join("")}`);
+      for (const s of series) console.log(`${s.runId.padEnd(24)} ${String(s.createdAt).slice(0, 10).padEnd(11)} ${names.map((n) => { const m = s.byCapability[n]?.[args.mode ?? "harness"]; return (m ? `${m.correct}/${m.runs} ${m.correctPct.toFixed(0)}%` : "").padEnd(wCol(n)); }).join("")}`);
       // The same series as sparklines: one bar per run, oldest first.
       const { sparklineText } = await import("./charts.js");
       console.log("");
       for (const n of names) {
         const vals = series.map((s) => s.byCapability[n]?.[args.mode ?? "harness"]?.correctPct ?? null);
         const seen = vals.filter((v) => v !== null);
-        console.log(`${n.padEnd(22)} ${sparklineText(vals)}  ${seen.length ? `${seen[0].toFixed(0)}% → ${seen[seen.length - 1].toFixed(0)}% over ${seen.length} run(s)` : ""}`);
+        console.log(`${n.padEnd(Math.max(22, ...names.map((x) => x.length)))} ${sparklineText(vals)}  ${seen.length ? `${seen[0].toFixed(0)}% → ${seen[seen.length - 1].toFixed(0)}% over ${seen.length} run(s)` : ""}`);
       }
       console.log("\nsparkline: one bar per run, oldest first (· = the run did not carry the capability)");
       break;
@@ -326,16 +431,15 @@ async function main() {
     // Regressions: each client's latest run against its earlier runs, and each checkpoint against its
     // lineage parent — flagged when the later band lies entirely under the earlier one.
     case "regressions": {
-      const args = parseArgs(rest);
-      const { indexRuns, rawQuery } = await import("./store.js");
+      const args = parseArgs(rest, { command: "regressions", allow: ["since", "client", "minTrials", "json", "format", "out", "webhook", "fail"], positionals: 0 });
+      const { indexRuns, measurementRows } = await import("./store.js");
       const { regressionsReport } = await import("./trends.js");
       const { formatRegressions, writeReport, postReport } = await import("./notify.js");
-      const { listTasks } = await import("./tasks/registry.js");
       const { loadLineage } = await import("./lineage.js");
       indexRuns();
-      const q = (s) => s.replace(/'/g, "''");
-      const caps = Object.fromEntries(listTasks().map((t) => [t.name, t.capabilities]));
-      const all = rawQuery(`select t.run_id as runId, r.created_at as createdAt, t.task, t.mode, t.client, t.correct from trials t join runs r on r.id = t.run_id where t.error is null and t.base_client is null${args.since ? ` and r.created_at >= '${q(args.since)}'` : ""}`).map((r) => ({ ...r, correct: !!r.correct }));
+      // Rows by measurement: a fill is never the "latest run" a client's earlier runs are held against.
+      const all = measurementRows({ baseOnly: true, since: args.since ?? null });
+      const caps = capabilityMap([...new Set(all.map((r) => r.task))]);
       const report = regressionsReport(all, caps, loadLineage().entries, { client: args.client ?? null, since: args.since ?? null, minTrials: args.minTrials ?? 4 });
       process.stdout.write(formatRegressions(report, args.json ? "json" : args.format ?? "text"));
       // Delivered elsewhere: a file a CI step reads (JSON, or Markdown for a step summary), a webhook.
@@ -352,26 +456,37 @@ async function main() {
     // Cost in currency: a saved run's correctness × cost × latency view (rows priced on the run's
     // day; --reprice prices unpriced rows from today's table for the view only).
     case "cost": {
-      const args = parseArgs(rest);
+      const args = parseArgs(rest, { command: "cost", allow: ["reprice", "json"], positionals: 1 });
       const id = args._[0];
       if (!id) { console.error("usage: node src/cli.js cost <run-id> [--reprice] [--json]"); process.exit(1); }
       const { loadRun } = await import("./results.js");
       const { summarize } = await import("./runner.js");
-      const { pricingFor, loadPrices, fmtUsd } = await import("./prices.js");
+      const { pricingFor, repricedCost, loadPrices, fmtUsd } = await import("./prices.js");
       const run = loadRun(id);
       if (!run) { console.error(`unknown run ${id}`); process.exit(1); }
       let rows = run.rows ?? [];
-      let repriced = 0;
+      let repriced = 0, rebuilt = 0;
       if (args.reprice) {
         const price = pricingFor();
-        rows = rows.map((r) => { if (r.cost || r.error) return r; const c = price({ name: r.client, model: r.model }, r.usage, { model: r.model }); if (c) repriced++; return c ? { ...r, cost: c } : r; });
+        rows = rows.map((r) => {
+          // A tool-loop row saved with the summed usage lost its cached-input detail; its rounds
+          // kept it, so the row is priced again at the cached rate. A view: the file is not written.
+          const fixed = repricedCost(r);
+          if (fixed) { rebuilt++; return { ...r, usage: fixed.usage, cost: fixed.cost }; }
+          if (r.cost || r.error) return r;
+          const c = price({ name: r.client, model: r.model }, r.usage, { model: r.model });
+          if (c) repriced++;
+          return c ? { ...r, cost: c } : r;
+        });
       }
       const view = summarize(rows).cost;
-      if (args.json) { console.log(JSON.stringify({ run: id, repriced, table: loadPrices().file, cost: view }, null, 2)); break; }
-      console.log(`${id} — correctness × cost × latency${repriced ? ` (${repriced} rows priced now from ${loadPrices().file})` : ""}\n`);
-      console.log(`${"model".padEnd(34)} ${"mode".padEnd(11)} ${"correct".padEnd(14)} ${"total".padEnd(10)} ${"per trial".padEnd(11)} ${"per correct".padEnd(12)} ${"p50".padEnd(9)} tokens`);
+      if (args.json) { console.log(JSON.stringify({ run: id, repriced, rebuilt, table: loadPrices().file, cost: view }, null, 2)); break; }
+      const notes = [repriced ? `${repriced} rows priced now from ${loadPrices().file}` : "", rebuilt ? `${rebuilt} tool-loop rows priced again with the cached input their rounds recorded` : ""].filter(Boolean);
+      console.log(`${id} — correctness × cost × latency${notes.length ? ` (${notes.join("; ")})` : ""}\n`);
+      const wModel = Math.max(34, ...view.map((c) => c.client.length));
+      console.log(`${"model".padEnd(wModel)} ${"mode".padEnd(11)} ${"correct".padEnd(14)} ${"total".padEnd(10)} ${"per trial".padEnd(11)} ${"per correct".padEnd(12)} ${"p50".padEnd(9)} tokens`);
       const showReasoning = view.some((c) => c.reasoningCharsMean > 0);
-      for (const c of view) console.log(`${c.client.padEnd(34)} ${c.mode.padEnd(11)} ${`${c.correct}/${c.runs} ${c.correctPct.toFixed(0)}%`.padEnd(14)} ${(c.priced ? fmtUsd(c.costUsd) : "no price").padEnd(10)} ${(c.priced ? fmtUsd(c.costPerTrialUsd) : "—").padEnd(11)} ${(c.priced ? fmtUsd(c.costPerCorrectUsd) : "—").padEnd(12)} ${`${c.latencyP50Ms}ms`.padEnd(9)} ${c.totalTokens}${c.unpriced ? `  (${c.unpriced} unpriced)` : ""}${showReasoning && c.reasoningCharsMean !== null ? `  reasoning ${c.reasoningCharsMean} chars` : ""}`);
+      for (const c of view) console.log(`${c.client.padEnd(wModel)} ${c.mode.padEnd(11)} ${`${c.correct}/${c.runs} ${c.correctPct.toFixed(0)}%`.padEnd(14)} ${(c.priced ? fmtUsd(c.costUsd) : "no price").padEnd(10)} ${(c.priced ? fmtUsd(c.costPerTrialUsd) : "—").padEnd(11)} ${(c.priced ? fmtUsd(c.costPerCorrectUsd) : "—").padEnd(12)} ${`${c.latencyP50Ms}ms`.padEnd(9)} ${c.totalTokens}${c.unpriced ? `  (${c.unpriced} unpriced)` : ""}${showReasoning && c.reasoningCharsMean !== null ? `  reasoning ${c.reasoningCharsMean} chars` : ""}`);
       const total = view.reduce((a, c) => a + (c.costUsd ?? 0), 0);
       console.log(`\ntotal ${fmtUsd(total)} over ${view.reduce((a, c) => a + c.priced, 0)} priced trial(s); prices: ${loadPrices().file} (check them against the provider's list — the bench cannot)`);
       break;
@@ -379,7 +494,7 @@ async function main() {
 
     // Public anchor sets: fetch them, list them, or put a client's anchor rates next to its own tasks.
     case "anchors": {
-      const args = parseArgs(rest);
+      const args = parseArgs(rest, { command: "anchors", allow: ["full", "since"], positionals: 2 });
       const sub = args._[0];
       const { SOURCES, fetchAnchor, describeAnchor, CAVEAT } = await import("./anchors.js");
       if (sub === "fetch") {
@@ -423,8 +538,9 @@ async function main() {
 
     // The model registry (models/lineage.json) with what the index holds for each entry.
     case "models": {
+      const args = parseArgs(rest, { command: "models", allow: ["graph"], positionals: 0 });
       const { loadLineage } = await import("./lineage.js");
-      const { indexRuns, rawQuery } = await import("./store.js");
+      const { indexRuns, rawQuery, measurementRows } = await import("./store.js");
       indexRuns();
       const { file, entries } = loadLineage();
       const counts = Object.fromEntries(rawQuery("select client, count(*) as n, count(distinct run_id) as runs, max(started_at) as last from trials group by client").map((r) => [r.client, r]));
@@ -437,13 +553,11 @@ async function main() {
       const unlisted = Object.keys(counts).filter((c) => !entries[c] && !/@/.test(c));
       if (unlisted.length) console.log(`\nclients with runs but no lineage entry: ${unlisted.join(", ")}`);
       // --graph: the registry as a tree per family, each checkpoint with its pooled harness rate.
-      if (rest.includes("--graph") && Object.keys(entries).length) {
+      if (args.graph && Object.keys(entries).length) {
         const { lineageStats } = await import("./trends.js");
         const { lineageLayout, lineageText } = await import("./charts.js");
-        const { listTasks } = await import("./tasks/registry.js");
-        const q = (s) => s.replace(/'/g, "''");
-        const rows = rawQuery(`select t.run_id as runId, r.created_at as createdAt, t.task, t.mode, t.client, t.correct from trials t join runs r on r.id = t.run_id where t.error is null and t.base_client is null and t.client in (${Object.keys(entries).map((id) => `'${q(id)}'`).join(",")})`).map((r) => ({ ...r, correct: !!r.correct }));
-        console.log(`\n${lineageText(lineageLayout(entries, { stats: lineageStats(rows, Object.fromEntries(listTasks().map((t) => [t.name, t.capabilities])), entries) }))}`);
+        const rows = measurementRows({ clients: Object.keys(entries), baseOnly: true });
+        console.log(`\n${lineageText(lineageLayout(entries, { stats: lineageStats(rows, capabilityMap([...new Set(rows.map((r) => r.task))]), entries) }))}`);
       }
       break;
     }
@@ -452,23 +566,29 @@ async function main() {
     case "suite": {
       const { SUITES, suiteArgs } = await import("./suites.js");
       const name = rest[0];
-      if (!name || !SUITES[name]) {
-        console.error("usage: node src/cli.js suite <smoke|standard|full> --clients <c1,c2> [--instance-seed N] [--judge …]");
+      const usage = () => {
+        console.error(`usage: node src/cli.js suite <${Object.keys(SUITES).join("|")}> --clients <c1,c2> [--instance-seed N] [--judge …]`);
         for (const [k, s] of Object.entries(SUITES)) console.error(`  ${k.padEnd(9)} ${s.description}`);
         process.exit(1);
-      }
-      const { spawnSync } = await import("node:child_process");
-      const { fileURLToPath } = await import("node:url");
-      const bench = fileURLToPath(new URL("./bench.js", import.meta.url));
-      const r = spawnSync(process.execPath, [bench, ...suiteArgs(name, rest.slice(1))], { stdio: "inherit", env: { ...process.env, BENCH_SUITE: name } });
-      process.exit(r.status ?? 1);
+      };
+      if (!name || !SUITES[name]) usage();
+      const { run, BENCH_FLAGS } = await import("./bench.js");
+      // A suite names its tasks, never its models: without --clients the run would fall to
+      // bench's default hosted model, which nobody asked for.
+      let given;
+      try { given = parseArgs(rest.slice(1), { command: `suite ${name}`, allow: BENCH_FLAGS, positionals: 0 }); } catch (err) { console.error(err.message); usage(); }
+      if (!given.clients) { console.error(`suite ${name} needs the models to run: --clients <c1,c2>`); usage(); }
+      process.env.BENCH_SUITE = name;
+      await run(suiteArgs(name, rest.slice(1)));
+      break;
     }
 
     // Paired comparison: two clients in one run, or two runs on the same instance seed.
     case "compare": {
-      const args = parseArgs(rest);
+      const args = parseArgs(rest, { command: "compare", allow: ["a", "b", "parent", "mode"], positionals: 2 });
+      args.mode = modeOrFail(args.mode);
       const { loadRun } = await import("./results.js");
-      const { compareRows, describePaired } = await import("./runner.js");
+      const { compareRows, describePaired, describeSetAside } = await import("./runner.js");
       const [runA, runB] = args._;
       if (!runA) { console.error("usage: node src/cli.js compare <run-id> --a <client> --b <client> [--mode harness]\n       node src/cli.js compare <run-id-A> <run-id-B> [--mode harness]   # same instance seed"); process.exit(1); }
       const A = loadRun(runA); if (!A) { console.error(`unknown run ${runA}`); process.exit(1); }
@@ -489,9 +609,13 @@ async function main() {
         rowsA = A.rows.filter((r) => r.client === args.a); rowsB = A.rows.filter((r) => r.client === args.b); labelA = args.a; labelB = args.b;
       }
       const c = compareRows(rowsA, rowsB, { mode: args.mode ?? null });
-      console.log(`A = ${labelA}\nB = ${labelB}\n${c.pairs} paired trials${args.mode ? ` in ${args.mode}` : ""} (${c.unpairedA} A-only, ${c.unpairedB} B-only)\n`);
-      console.log(`${"task".padEnd(12)} ${"A".padEnd(7)} ${"B".padEnd(7)} both  A-only  B-only  neither  McNemar`);
-      for (const [task, d] of Object.entries(c.byTask)) console.log(`${task.padEnd(12)} ${(d.aPct.toFixed(0) + "%").padEnd(7)} ${(d.bPct.toFixed(0) + "%").padEnd(7)} ${String(d.both).padStart(4)}  ${String(d.onlyBase).padStart(6)}  ${String(d.onlyTreat).padStart(6)}  ${String(d.neither).padStart(7)}  p=${d.pValue.toFixed(3)}${d.significant ? " *" : ""}`);
+      // An error row is no answer: a pair with one on either side is set aside and counted, never a discordant pair.
+      const aside = describeSetAside(c);
+      console.log(`A = ${labelA}\nB = ${labelB}\n${c.pairs} paired trials${args.mode ? ` in ${args.mode}` : ""} (${c.unpairedA} A-only, ${c.unpairedB} B-only)${aside ? `\n${aside}` : ""}\n`);
+      if (!c.pairs) { console.log(c.setAside ? "nothing pairs — every trial both sides ran is an error row on one of them" : `nothing pairs — a pair needs the same task, mode and trial index on both sides${args.mode ? "" : " (two runs in different modes share none)"}`); break; }
+      const wTask = Math.max(12, ...Object.keys(c.byTask).map((t) => t.length));
+      console.log(`${"task".padEnd(wTask)} ${"A".padEnd(7)} ${"B".padEnd(7)} both  A-only  B-only  neither  McNemar`);
+      for (const [task, d] of Object.entries(c.byTask)) console.log(`${task.padEnd(wTask)} ${(d.aPct.toFixed(0) + "%").padEnd(7)} ${(d.bPct.toFixed(0) + "%").padEnd(7)} ${String(d.both).padStart(4)}  ${String(d.onlyBase).padStart(6)}  ${String(d.onlyTreat).padStart(6)}  ${String(d.neither).padStart(7)}  p=${d.pValue.toFixed(3)}${d.significant ? " *" : ""}`);
       if (c.overall) console.log(`\noverall: A ${c.overall.aPct.toFixed(1)}% → B ${c.overall.bPct.toFixed(1)}% · ${describePaired(c.overall)}`);
       break;
     }
@@ -501,30 +625,30 @@ async function main() {
     case "replay": {
       const id = rest[0];
       if (!id || id.startsWith("--")) { console.error("usage: node src/cli.js replay <run-id> [--holes] [--clients c1,c2] [--task t1,t2] [--modes m1,m2] [--count N] [--parallel N] [--judge …] [--no-save] [--json]"); process.exit(1); }
-      await runScript(join(SRC, "bench.js"), ["--replay", id, ...rest.slice(1)]);
+      await (await import("./bench.js")).run(["--replay", id, ...rest.slice(1)]);
       break;
     }
 
     // Re-score: today's scorers over a saved run's rows, no model. A dry run prints what would
     // change; --yes writes the new verdicts into the run file (the recorded answers stay).
     case "rescore": {
-      const args = parseArgs(rest);
+      const args = parseArgs(rest, { command: "rescore", allow: ["all", "judge", "yes"] });
       const { rescoreRun, describeRescore } = await import("./rescore.js");
       const { resolveJudge } = await import("./bench.js");
       const ids = args.all ? listRuns({ limit: 100000 }).map((r) => r.id) : args._;
       if (!ids.length) { console.error("usage: node src/cli.js rescore <run-id> [<run-id>…] | --all   [--judge provider:model] [--yes]"); process.exit(1); }
       let judge = null;
       try { judge = resolveJudge(args.judge); } catch (err) { console.error(err.message); process.exit(1); }
-      const totals = { runs: 0, scored: 0, flips: 0, changed: 0, skipped: 0 };
+      const totals = { runs: 0, scored: 0, flips: 0, changed: 0, skipped: 0, usage: 0 };
       for (const id of ids) {
         const run = loadRun(id);
         if (!run) { console.error(`unknown run: ${id}`); if (!args.all) process.exit(1); continue; }
         const r = await rescoreRun(run, { judge });
-        totals.runs++; totals.scored += r.scored; totals.flips += r.flips.length; totals.changed += r.changed; totals.skipped += r.skipped.length;
+        totals.runs++; totals.scored += r.scored; totals.flips += r.flips.length; totals.changed += r.changed; totals.skipped += r.skipped.length; totals.usage += r.usageReread ?? 0;
         console.log(describeRescore(r, { verbose: !args.all || r.flips.length > 0 }));
         if (args.yes && r.scored) { saveRun(r.run); console.log(`  written: ${id} now carries today's verdicts (${r.flips.length} flipped)`); }
       }
-      if (ids.length > 1) console.log(`\n${totals.runs} run(s): ${totals.scored} rows scored, ${totals.flips} flipped, ${totals.changed} with another verdict changed, ${totals.skipped} skipped`);
+      if (ids.length > 1) console.log(`\n${totals.runs} run(s): ${totals.scored} rows scored, ${totals.flips} flipped, ${totals.changed} with another verdict changed${totals.usage ? `, ${totals.usage} arm usage count(s) re-read` : ""}, ${totals.skipped} skipped`);
       if (!args.yes) console.log("dry run — add --yes to write the new verdicts into the run file(s)");
       break;
     }
@@ -533,16 +657,16 @@ async function main() {
     // the cells never run — and, with --fill, the commands that close the gaps. A saved run's own
     // holes (rows that errored, trials that never started) are filled by replaying just those.
     case "holes": {
-      const args = parseArgs(rest);
+      const args = parseArgs(rest, { command: "holes", allow: ["min", "mode", "client", "task", "json", "since", "fill"], positionals: 0 });
       const { indexRuns, rawQuery } = await import("./store.js");
-      const { coverage, coverageTable, holesOf, stillOpen, describeHoles } = await import("./holes.js");
-      const { planMatrix, MODE_NAMES } = await import("./runner.js");
+      const { coverage, coverageTable, holesOf, stillOpen, describeHoles, gaugeCommandOf } = await import("./holes.js");
+      const { unfinishedFamilies } = await import("./gauge.js");
+      const { planMatrix } = await import("./runner.js");
       const { tasks: allTasks } = await import("./tasks/registry.js");
-      const { resolveClients } = await import("./providers/index.js");
       indexRuns();
       const q = (s) => String(s).replace(/'/g, "''");
-      const min = Number.isFinite(args.min) && args.min > 0 ? Math.floor(args.min) : 4;
-      const modes = args.mode ? String(args.mode).split(",").map((s) => s.trim()).filter((m) => MODE_NAMES.includes(m)) : ["harness", "noHarness"];
+      const min = args.min ?? 4;
+      const modes = modeOrFail(args.mode, { many: true }) ?? ["harness", "noHarness"];
       // The clients asked for, or every plain client served from a local endpoint — the path this
       // bench is for. Variants and arms have their own, narrower plans; name one to see it.
       const known = rawQuery("select distinct client from trials").map((r) => r.client);
@@ -552,13 +676,14 @@ async function main() {
       if (!clients.length) { console.log("no clients to show — name some with --client a,b"); break; }
       const rows = rawQuery(`select run_id, task, mode, client, correct, error, error_kind from trials where client in (${clients.map((c) => `'${q(c)}'`).join(",")})`);
       const cells = coverage(rows, { min });
-      const taskNames = (args.task ? String(args.task).split(",").map((s) => s.trim()) : allTasks.filter((t) => t.source !== "public").map((t) => t.name));
-      if (args.json) { console.log(JSON.stringify({ min, clients, cells }, null, 2)); break; }
-      for (const mode of modes) console.log(`${coverageTable(cells, { tasks: taskNames, clients, mode, min })}\n`);
+      const taskNames = (args.task ? String(args.task).split(",").map((s) => s.trim()).filter(Boolean) : allTasks.filter((t) => t.source !== "public").map((t) => t.name));
+      const unknown = taskNames.filter((t) => !taskOrNull(t));
+      if (unknown.length) die(`unknown task${unknown.length === 1 ? "" : "s"}: ${unknown.join(", ")}`);
+      if (!args.json) for (const mode of modes) console.log(`${coverageTable(cells, { tasks: taskNames, clients, mode, min })}\n`);
 
       // What is open: cells never run (a task that declares the mode), cells under `min`, and the
       // saved runs that still have holes of their own.
-      const declared = (t, mode) => !!allTasks.find((x) => x.name === t)?.[mode];
+      const declared = (t, mode) => !!taskOrNull(t)?.[mode];
       const at = new Map(cells.map((c) => [`${c.task}|${c.mode}|${c.client}`, c]));
       const never = [], short = [];
       for (const client of clients) for (const mode of modes) for (const t of taskNames) {
@@ -567,8 +692,11 @@ async function main() {
         if (!c) never.push({ task: t, mode, client });
         else if (c.scored < min) short.push(c);
       }
-      const withHoles = [];
-      const ids = rawQuery(`select distinct t.run_id as id from trials t join runs r on r.id = t.run_id where t.client in (${clients.map((c) => `'${q(c)}'`).join(",")}) and ((t.error is not null and t.error_kind != 'request') or r.status in ('timeout', 'partial', 'cancelled'))${args.since ? ` and r.created_at >= '${q(args.since)}'` : ""} order by id`).map((r) => r.id);
+      const withHoles = [], walks = [];
+      // A fill has a judge when its parent names one or BENCH_JUDGE does (bench's own rule); without
+      // one a judged task plans no trial — here as there, so what is listed is what a fill can run.
+      const envJudge = !!envValue("BENCH_JUDGE");
+      const ids = rawQuery(`select distinct t.run_id as id from trials t join runs r on r.id = t.run_id where t.client in (${clients.map((c) => `'${q(c)}'`).join(",")}) and ((t.error is not null and t.error_kind != 'request') or r.status in ('timeout', 'partial', 'cancelled', 'interrupted'))${args.since ? ` and r.created_at >= '${q(args.since)}'` : ""} order by id`).map((r) => r.id);
       // The same instance scored anywhere — a fill, a replay of those tasks, a later run on the same
       // seed — closes a hole.
       const { scoredInstances, instanceKey } = await import("./store.js");
@@ -577,54 +705,115 @@ async function main() {
       for (const id of ids) {
         const run = loadRun(id);
         if (!run?.config) continue;
+        // A gauge run is a walk, not a matrix: nothing of it is filled. One that was cut short is
+        // listed with the gauge line that walks it again.
+        if (run.config.gauge) {
+          if (run.status !== "done" && run.config.clients?.some((c) => clients.includes(c))) {
+            // The families its walk did not end on its own rule, as the gauge itself names them.
+            const unfinished = unfinishedFamilies(run);
+            // Cut after its last walk had ended: every family has its reading, and nothing is left to walk.
+            if (unfinished.length) walks.push({ id, status: run.status, unfinished, command: gaugeCommandOf(run, { families: unfinished }) });
+          }
+          continue;
+        }
+        // The run's plan from its names: a plan reads a client's name and whether it is a harness
+        // arm, nothing a live client is needed for — so a run made with a key or an endpoint this
+        // shell does not have still lists its holes.
         let plan;
         try {
-          plan = planMatrix({ tasks: run.config.tasks.map((n) => allTasks.find((t) => t.name === n)).filter(Boolean), modes: run.config.modes, clients: resolveClients(run.config.clients.join(","), { modelParams: run.config.modelParams ?? {} }), count: run.config.count ?? 1 });
-        } catch { continue; }
-        const holes = stillOpen(holesOf(run, { cells: plan.cells }).filter((h) => clients.includes(h.client)), run, scoredAnywhere, instanceKey);
+          plan = planMatrix({
+            tasks: run.config.tasks.map(taskOrNull).filter(Boolean),
+            modes: run.config.modes,
+            clients: run.config.clients.map((name) => ({ name, structuredOnly: !!PROVIDERS[String(name).replace(/@.*$/, "").split(":")[0]]?.harness })),
+            count: run.config.count ?? 1,
+            judge: !!(run.config.judge || envJudge),
+          });
+        } catch (err) {
+          console.error(`${id}: its plan could not be rebuilt (${err.message}) — its holes are not listed`);
+          continue;
+        }
+        // Narrowed like the table above: the clients shown, and the tasks and modes asked for.
+        const mine = holesOf(run, { cells: plan.cells }).filter((h) => clients.includes(h.client) && (!args.task || taskNames.includes(h.task)) && (!args.mode || modes.includes(h.mode)));
+        const holes = stillOpen(mine, run, scoredAnywhere, instanceKey);
         if (holes.length) withHoles.push({ id, holes, status: run.status, fills: filled.has(id) });
       }
-      console.log(`open: ${never.length} cell(s) never run, ${short.length} under ${min} scored trials, ${withHoles.length} saved run(s) with holes of their own`);
+      if (args.json) { console.log(JSON.stringify({ min, clients, cells, never, short, withHoles, walks }, null, 2)); break; }
+      console.log(`open: ${never.length} cell(s) never run, ${short.length} under ${min} scored trials, ${withHoles.length} saved run(s) with holes of their own${walks.length ? `, ${walks.length} gauge walk(s) cut short` : ""}`);
       for (const w of withHoles) console.log(`  ${w.id}  ${String(w.status).padEnd(8)} ${String(w.holes.length).padStart(4)} hole(s): ${describeHoles(w.holes)}${w.fills ? "  (a fill of it exists — its holes are counted on the fill)" : ""}`);
+      for (const w of walks) console.log(`  ${w.id}  ${String(w.status).padEnd(8)} a gauge walk${w.unfinished.length ? ` that did not finish ${w.unfinished.join(", ")}` : ""}: walked again, not filled`);
       if (args.fill) {
         console.log("\n# a saved run's holes, on the same instances:");
         for (const w of withHoles.filter((x) => !x.fills)) console.log(`node src/bench.js --replay ${w.id} --holes`);
+        if (walks.length) console.log("\n# a gauge cut short is walked again — the families it did not finish, on its instance seed:");
+        for (const w of walks) console.log(w.command);
         const seed = rawQuery("select instance_seed as s, count(*) as n from runs where instance_seed is not null group by instance_seed order by n desc limit 1")[0]?.s ?? 2026;
-        const groups = new Map();
-        for (const n of never) { const k = `${n.client}|${n.mode}`; (groups.get(k) ?? groups.set(k, []).get(k)).push(n.task); }
-        if (groups.size) console.log(`\n# cells never run (instance seed ${seed}, the one most runs share, so the instances pair with theirs):`);
-        for (const [k, ts] of groups) { const [client, mode] = k.split("|"); console.log(`node src/bench.js --task ${ts.join(",")} --modes ${mode} --clients ${client} --count ${min} --instance-seed ${seed}`); }
-      } else if (never.length || withHoles.length) console.log("\n--fill prints the commands that close them");
+        const byClientMode = (list) => { const groups = new Map(); for (const n of list) { const k = `${n.client}|${n.mode}`; (groups.get(k) ?? groups.set(k, []).get(k)).push(n.task); } return groups; };
+        // A task graded by a judge runs nothing without one: its command is printed apart, with the
+        // flag it needs, so the line beside it runs as printed.
+        const needsJudge = (t) => !envJudge && !!taskOrNull(t)?.eval?.needsJudge;
+        const commands = (groups) => {
+          for (const [k, ts] of groups) {
+            const [client, mode] = k.split("|");
+            const line = (names, tail = "") => { if (names.length) console.log(`node src/bench.js --task ${names.join(",")} --modes ${mode} --clients ${client} --count ${min} --instance-seed ${seed}${tail}`); };
+            line(ts.filter((t) => !needsJudge(t)));
+            line(ts.filter(needsJudge), " --judge <provider:model>   # graded by a judge: name one here, or set BENCH_JUDGE");
+          }
+        };
+        const neverGroups = byClientMode(never);
+        if (neverGroups.size) console.log(`\n# cells never run (instance seed ${seed}, the one most runs share, so the instances pair with theirs):`);
+        commands(neverGroups);
+        // A short cell has no trial list to fill, only a count to reach: the cell is run to `min`
+        // on the shared seed, which runs again any instance it already scored there. Fill the
+        // runs above first — their holes may be what the cell is short of.
+        const shortGroups = byClientMode(short);
+        if (shortGroups.size) console.log(`\n# cells under ${min} scored trials (after the fills above; instances already scored on seed ${seed} run again):`);
+        commands(shortGroups);
+      } else if (never.length || short.length || withHoles.length || walks.length) console.log("\n--fill prints the commands that close them");
       break;
     }
 
     // Gates over a saved run: thresholds with an exit code, no model needed. The verdict is written
     // on the run (--no-save to skip) so the history and the headline show it.
     case "gate": {
-      const args = parseArgs(rest);
+      // --with-fills is accepted for symmetry with show and export; a gate always reads the fills.
+      const args = parseArgs(rest, { command: "gate", allow: ["gate", "gates", "client", "minTrials", "strict", "json", "noSave", "withFills"], positionals: 1 });
       const id = args._[0];
       if (!id || !(args.gate?.length || args.gates)) {
-        console.error("usage: node src/cli.js gate <run-id> --gate <spec>… | --gates <file> [--client <c>] [--min-trials N] [--strict] [--json] [--no-save]\n  spec: <capability|task|family:level|break:family|overall>[@mode] >= <percent>   |   errors <= N   |   regressions <= N");
+        console.error("usage: node src/cli.js gate <run-id> --gate <spec>… | --gates <file> [--client <c>] [--min-trials N] [--strict] [--json] [--no-save]\n  spec: <capability|task|family:level|break:family|overall>[@mode] >= <percent>   |   errors <= N   |   regressions <= N\n  the run is judged together with its fills (replay <run> --holes), as one measurement");
         process.exit(1);
       }
       const run = loadRun(id);
       if (!run) { console.error(`unknown run: ${id}`); process.exit(1); }
       const { gatesFromArgs, gateNames, gateRun, describeRunGates } = await import("./gates.js");
       const { tasks } = await import("./tasks/registry.js");
+      // A task gate may name any task the run ran or the registry resolves — a level a run minted
+      // (wordmath9) like a registered one; a family:level gate stays on the registered levels.
+      const base = gateNames(tasks);
+      const names = { ...base, tasks: [...new Set([...base.tasks, ...(run.config?.tasks ?? [])])], resolves: (name) => !!taskOrNull(name) };
       let spec;
-      try { spec = gatesFromArgs(args, gateNames(tasks), { fallbackMinTrials: run.config?.count ?? 1 }); } catch (err) { console.error(err.message); process.exit(1); }
-      const capabilitiesOf = Object.fromEntries(tasks.map((t) => [t.name, t.capabilities ?? []]));
-      const levelsOf = Object.fromEntries(tasks.filter((t) => t.family).map((t) => [t.name, { family: t.family, level: t.level }]));
-      run.gates = await gateRun(run, { ...spec, clients: args.client ? [args.client] : null, capabilitiesOf, levelsOf });
+      try { spec = gatesFromArgs(args, names, { fallbackMinTrials: run.config?.count ?? 1 }); } catch (err) { console.error(err.message); process.exit(1); }
+      const capabilitiesOf = capabilityMap(run.config?.tasks ?? []);
+      const levelsOf = levelMap(run.config?.tasks ?? []);
+      // The run is judged with its fills, as the one measurement they are: the parent alone still
+      // reads its holes as error rows, and a fill alone is a handful of trials. The verdict goes on
+      // the run as it was loaded — saving the merged rows would hand the parent file its fills'
+      // rows, and every pooled view would then count them twice.
+      const { runWithFills } = await import("./store.js");
+      const merged = runWithFills(id) ?? run;
+      const verdict = await gateRun(merged, { ...spec, clients: args.client ? [args.client] : null, capabilitiesOf, levelsOf });
+      run.gates = merged.filledFrom?.length ? { ...verdict, filledFrom: merged.filledFrom } : verdict;
       if (!args.noSave) saveRun(run);
       if (args.json) console.log(JSON.stringify(run.gates, null, 2));
-      else console.log(describeRunGates(run.gates));
+      else {
+        if (merged.filledFrom?.length) console.log(`gated with its fill${merged.filledFrom.length === 1 ? "" : "s"} ${merged.filledFrom.join(", ")}: ${merged.filled} trial(s) scored by ${merged.filledFrom.length === 1 ? "it" : "them"}\n`);
+        console.log(describeRunGates(run.gates));
+      }
       process.exitCode = run.gates.exitCode;
       break;
     }
 
     case "compact": {
-      const args = parseArgs(rest);
+      const args = parseArgs(rest, { command: "compact", allow: ["olderThan", "yes"], positionals: 0 });
       const { compactRuns } = await import("./store.js");
       const r = compactRuns({ olderThanDays: args.olderThan, apply: !!args.yes });
       for (const f of r.files) console.log(`${f.applied ? "compacted" : "would compact"}  ${f.id}  ${(f.bytesBefore / 1024).toFixed(0)} KB → ${(f.bytesAfter / 1024).toFixed(0)} KB`);
@@ -634,22 +823,21 @@ async function main() {
 
     // CSV export of a saved run: trial rows by default, --cells for the task × model × mode cells.
     case "export": {
-      const args = parseArgs(rest);
+      const args = parseArgs(rest, { command: "export", allow: ["jsonl", "trial", "cells", "out", "raw", "withFills"], positionals: 1 });
       const id = args._[0];
-      if (!id) { console.error("usage: node src/cli.js export <run-id> [--cells] [--out file.csv]"); process.exit(1); }
-      const run = loadRun(id);
-      if (!run) { console.error(`unknown run: ${id}`); process.exit(1); }
+      if (!id) { console.error("usage: node src/cli.js export <run-id> [--cells] [--with-fills] [--raw] [--out file.csv]\n  --with-fills: the run read together with its fills\n  --raw: cells as recorded, without the spreadsheet-formula apostrophe"); process.exit(1); }
+      const { shown: run } = await loadForReading(id, { withFills: !!args.withFills });
+      const csv = { raw: !!args.raw };
       let body;
-      if (args.jsonl || args.trial) {
+      if (args.jsonl || args.trial !== undefined) {
         // One trial (or every trial, numbered) as an event log — the transcript protocol.
-        if (args.trial) {
-          const r = run.rows[args.trial - 1];
-          if (!r) { console.error(`run ${id} has ${run.rows.length} rows; --trial takes 1..${run.rows.length}`); process.exit(1); }
-          body = args.jsonl ? traceJsonl(r) : rowsToCsv({ id: run.id, rows: [r] });
+        if (args.trial !== undefined) {
+          const r = trialOrFail(run, args.trial);
+          body = args.jsonl ? traceJsonl(r) : rowsToCsv({ id: run.id, rows: [r] }, csv);
         } else {
           body = run.rows.flatMap((r, i) => traceEvents(r).map((e) => JSON.stringify({ trial: i + 1, ...e }))).join("\n") + "\n";
         }
-      } else body = args.cells ? cellsToCsv(run.id, summarize(run.rows)) : rowsToCsv(run);
+      } else body = args.cells ? cellsToCsv(run.id, summarize(run.rows, { seededOf: tagsFor(run.rows).seededOf }), csv) : rowsToCsv(run, csv);
       if (args.out) { writeFileSync(args.out, body); console.log(`wrote ${args.out}`); }
       else process.stdout.write(body);
       break;
@@ -657,36 +845,57 @@ async function main() {
 
     case "serve":
     case "web": {
-      const args = parseArgs(rest);
+      const args = parseArgs(rest, { command: "serve", allow: ["port", "host", "open"], positionals: 0 });
       const { serve } = await import("./web/server.js");
       const { url } = await serve({ port: args.port ?? 4000, host: args.host ?? "127.0.0.1" });
       if (args.open) spawn("open", [url], { stdio: "ignore", detached: true }).unref();
       break;
     }
 
-    // bench/aggregate own their own flag parsing; re-exec them with the remaining argv.
+    // The level where a model breaks, found adaptively: a staircase per family, saved as a run.
+    case "gauge":
+      process.exitCode = await (await import("./gauge-cli.js")).gaugeMain(rest);
+      break;
+
+    // Unattended sessions: bench lines run one at a time per endpoint, refused ones retried.
+    case "queue":
+      process.exitCode = await (await import("./cli-extra.js")).queueCommand(rest);
+      break;
+
+    // Everything the saved runs say about one model, on one page.
+    case "card":
+      process.exitCode = await (await import("./cli-extra.js")).cardCommand(rest);
+      break;
+
+    // Why failed trials failed, by kind — for one run, or over every saved run of a model.
+    case "failures":
+      process.exitCode = await (await import("./cli-extra.js")).failuresCommand(rest);
+      break;
+
+    // bench/aggregate own their flag parsing and run here, in this process: one process is one
+    // place for Ctrl-C to land, where a wrapper would have to pass the signal on to a child.
     case "bench":
     case "run":
-      await runScript(join(SRC, "bench.js"), rest);
+      await (await import("./bench.js")).run(rest);
       break;
 
     case "aggregate":
     case "report":
-      await runScript(join(SRC, "aggregate.js"), rest);
+      await (await import("./aggregate.js")).main(rest);
       break;
 
     default:
       console.log("Usage:");
       console.log("  node src/cli.js list");
-      console.log("  node src/cli.js show [<run-id>] [--table]");
+      console.log("  node src/cli.js show [<run-id>] [--table] [--with-fills]  # --with-fills: the run read together with its fills, as one measurement");
       console.log("  node src/cli.js show <run-id> --rows | --trial <n>       # the rows numbered, or one trial as a timeline");
-      console.log("  node src/cli.js export <run-id> [--cells] [--out file.csv]");
+      console.log("  node src/cli.js export <run-id> [--cells] [--with-fills] [--raw] [--out file.csv]   # --raw: cells as recorded, without the spreadsheet-formula apostrophe");
       console.log("  node src/cli.js export <run-id> --jsonl [--trial <n>]   # a trial (or every trial) as an event log");
       console.log("  node src/cli.js replay <run-id> [--clients …]          # the same instances again, as a new run parented to this one, with the paired comparison");
       console.log("  node src/cli.js replay <run-id> --holes                # only what that run has no scored row for (rows that errored, trials that never started), same seeds");
       console.log("  node src/cli.js holes [--client a,b] [--min 4] [--fill] # coverage over the index: scored / lost / never run per cell, and the commands that close the gaps");
       console.log("  node src/cli.js rescore <run-id> | --all [--yes]       # today's scorers over saved rows; --yes writes the verdicts back");
-      console.log("  node src/cli.js gate <run-id> --gate <spec>… | --gates <file>   # thresholds over a saved run, exit 0 pass / 1 fail / 2 incomplete");
+      console.log("  node src/cli.js gate <run-id> --gate <spec>… | --gates <file>   # thresholds over a saved run (read with its fills), exit 0 pass / 1 fail / 2 incomplete");
       console.log("  node src/cli.js suite nightly --clients …             # the standard suite, time-boxed and gated by gates/nightly.json (bench: --gate, --gates, --time-box)");
       console.log("  node src/cli.js index [--full]                        # rebuild the SQLite index over results/runs");
       console.log("  node src/cli.js query runs|trend|cell|worst [...]    # cross-run questions (or --sql)");
@@ -702,19 +911,17 @@ async function main() {
       console.log("  node src/cli.js variance --client <c> [--by temperature] [--over-time]   # agreement and flakiness per instance under each setting, or per run");
       console.log("  node src/cli.js regressions [--client <c>] [--json|--format md] [--out <file>] [--webhook <url>] [--fail]   # latest run vs earlier runs, and checkpoint vs parent; delivered to a file or a webhook");
       console.log("  node src/cli.js suite smoke|standard|full --clients … # preset runs for a fresh checkpoint");
+      console.log("  node src/cli.js gauge <client> [--families a,b] [--mode harness] [--trials 16] [--budget <min>] [--instance-seed N] | gauge --list   # the level where a model breaks, per family: a staircase over the family's ladder");
+      console.log("  node src/cli.js queue add <a bench line> | add --file jobs.txt | run [--sut [port]] | status | stop | clear | retry <id>   # jobs one at a time per endpoint; a refused run waits, a partial one gets a second pass, one cut before its first trial goes back in line");
+      console.log("  node src/cli.js card <client> [--against <client|parent>] [--mode harness] [--out card.md|card.html]   # everything the saved runs say about one model, on one page");
+      console.log("  node src/cli.js failures <run-id> [--client c] | failures --client <a,b> [--mode m] [--task t]   # why failed trials failed: delivery, value, conduct, tool, safety (infra apart)");
+      console.log("      a task is a registered name or any level in a family's range: --task wordmath9,restock20,needle64k (gauge --list shows the ranges)");
       console.log("  node src/cli.js serve [--port 4000] [--host 127.0.0.1] [--open]");
-      console.log("  node src/cli.js bench --task <name|all> --modes noHarness,harness,schemaOnly,toolOnly --clients <p:model,...> [--count N] [--temperature T] [--seed S] [--effort none|low|medium|high] [--model-param k=v]... [--json]");
+      console.log("  node src/cli.js bench --task <name|all> --modes noHarness,harness,schemaOnly,toolOnly --clients <p:model,...> [--count N] [--temperature T] [--seed S] [--effort none|low|medium|high] [--model-param k=v]... [--skip-missing] [--json]");
+      console.log("      flags are written \"--flag value\"; an unknown flag, a --flag=value or a flag without its value is an error. Ctrl-C saves the completed trials as a \"cancelled\" run (replay <run> --holes runs the rest)");
       console.log("  node src/cli.js aggregate [--tasks <name,...>] [--modes ...] [--clients ...] [--count N]");
       process.exit(cmd ? 1 : 0);
   }
-}
-
-function runScript(file, argv) {
-  return new Promise((resolvePromise, reject) => {
-    const child = spawn(process.execPath, [file, ...argv], { stdio: "inherit" });
-    child.on("error", reject);
-    child.on("exit", (code) => (code === 0 ? resolvePromise() : process.exit(code ?? 1)));
-  });
 }
 
 main().catch((err) => {

@@ -145,9 +145,12 @@ export function looseVariants(response) {
 export function checkPrompt(item, response) {
   const ids = item.instruction_id_list ?? [];
   const variants = looseVariants(response);
+  // evaluation_lib's strict test is `response.strip() and instruction.check_following(response)`:
+  // an empty reply follows nothing, though "no commas" and every "less than" hold of it.
+  const blank = !String(response ?? "").trim();
   const instructions = ids.map((id, i) => {
     const kwargs = item.kwargs?.[i] ?? {};
-    const strict = checkInstruction(id, kwargs, response);
+    const strict = !blank && checkInstruction(id, kwargs, response);
     // evaluation_lib skips a variant that is empty: a one-line answer minus its line proves nothing.
     const loose = strict || variants.some((v) => v.trim() && checkInstruction(id, kwargs, v));
     return { id, kwargs, strict, loose, approximate: APPROXIMATE.has(id) };

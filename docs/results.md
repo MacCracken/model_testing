@@ -2438,3 +2438,164 @@ What the new rows say:
 Open after this: the 8 repeated timeouts above, the older runs' one-off timeouts, the two
 thinking-on runs the `--effort none` runs replaced, and `gemma4:31b-mlx`'s 175 lost rows, which
 cannot be filled while the model is out of the store (`cli holes` lists them all).
+
+## 0.5.0: two reviews, a re-score, and the first gauges (2026-12-23)
+
+Three months after the last entry the whole bench was reviewed twice by independent readers, each
+finding checked by a second one before anything was changed (125 confirmed of 127, then 71 of 74
+on the change set itself). What that did to the numbers in this file is below; what it did to the
+code is in `CHANGELOG.md` under 0.5.0.
+
+**The re-score.** `rescore --all --yes` over every saved run with the corrected scorers, the run
+files copied to `results/backup-20261223/` first: 161 runs, 11 330 rows scored, **53 flipped**,
+50 with another verdict field changed, 22 Codex token counts read again from their transcripts,
+545 skipped (519 error rows, 12 `explain` rows that need a judge, 14 `lookup` rows of the three
+earliest runs whose saved ground predates today's shape). A second pass changes nothing. Every
+flip was read against the saved answer and the ground before it was applied; two more that an
+earlier dry run would have made — `ornith-1.5:9b` stating OK and adding that it could not verify
+it — were scorer defects and were fixed instead.
+
+| task | mode | direction | rows | whose |
+|---|---|---|---|---|
+| `health` | free-form | pass → fail | 27 | Haiku 4.5 13, Haiku 4.5 `@confidence` 4, `ornith-1.5:9b` 9 (Ollama) and 1 (llama.cpp) |
+| `needle8k` / `needle32k` | free-form | fail → pass | 7 / 2 | gpt-4o-mini 7, `ornith-1.5:9b` 1, `gemma4:12b-mlx` 1 |
+| `needlehop8k` | free-form | fail → pass | 2 | gpt-4o-mini |
+| `chain` | harness | fail → pass | 5 | Codex 3, Pi 2 |
+| `regex` | free-form | fail → pass | 4 | `ornith-1.5:9b` and gpt-5.4-mini under `@constraints:heavy`, 2 each |
+| `datecalc1` | harness | fail → pass | 2 | Haiku 4.5 `@abstain` |
+| `bfclmultiple` | harness | fail → pass | 2 | gpt-4o-mini |
+| `lineup6`, `extract3` | free-form | fail → pass | 1 + 1 | `ornith-1.5:9b` |
+
+The 27 `health` rows are replies that decline — "I can't reach the server from here" — and never
+say OK or DOWN: the free-form reader had been passing them on a word in the refusal. The
+26 the other way are answers that were right and read wrongly: a final `answer:` line after
+working that mentions other numbers (needle), the id a greeting actually returned (chain, where
+the ground is now derived from the recorded calls), six right verdicts laid out another way
+(regex), one call repeated to the round limit counted as several (BFCL).
+
+**Earlier tables this changes.** The sections above are left as they were written; these are the
+figures in them that no longer hold.
+
+- `health`, free-form: Haiku 4.5 is **0/30** (was 13/30) and 0/4 under `@confidence` (was 4/4);
+  `ornith-1.5:9b` is 2/35 (was 11/35). A model with no tool cannot know the server's state, and a
+  refusal is now scored as one. gpt-4o-mini's 66/67 stands: it answers OK, which is a guess that
+  happens to be right while the server is up (`value/ungrounded` when it is not).
+- `bfclmultiple`, gpt-4o-mini in harness mode: 49/50, not 47/50 — two of the three "second
+  function called" misses were the same call made again in a later round.
+- `chain` on the arms: Codex 9/9 (and 3/3 under `@constraints:heavy`, 3/3 over MCP), Pi with
+  gpt-5.4-mini 4/4. The "Codex's own-shell miss" of 2026-09-09 was the bench's reading.
+- Codex tokens per trial in run `20260909T233610-3e06`: **27 912** on its own shell and **46 258**
+  over MCP, not 46 480 and 83 769 — cached input had been counted twice. The context grew from
+  28 k to 46 k, not from 46 k to 84 k. Only the 22 rows that kept a whole transcript could be
+  read again (1 424 681 → 814 135 tokens over them).
+- Tool-loop cost wherever input was cached: the loop dropped the cache detail, so a harness row
+  was priced as if nothing had been cached. `cost <run> --reprice` shows the corrected view
+  (run `20260909T214202-c0be`, gpt-4o-mini harness: $0.0119, not $0.0170); the files keep the
+  cost they were priced with on the day.
+- **Thermal**: "pressure on 0 of 32 trials" (2026-09-21) and "the thermal record is clean" should
+  read *unknown*. Of the 1 362 trial samples saved before today none carried a reading: Apple
+  Silicon publishes no `pmset` limits, and that was recorded as no pressure. Samples now carry
+  the process-level thermal state, and today's runs say so (below).
+- The pooled 2×2 of 2026-09-07 ("tools +19.8 pp, schema −18.9 pp, 108 trials per mode") was over
+  unequal task sets. Matched — only the cells scored in all four modes, 21 of 27 — it is tools
+  **+23.8 pp**, schema **−14.3 pp**, together +26.2 pp, over 84 trials per mode.
+- Pooled `@abstain` deltas of 2026-09-10 (−12.5 pp and −13.9 pp) included trials the treatment
+  never touched. Over the touched trials: **−16.1 pp** (100.0 → 83.9 %) and **−17.9 pp**
+  (92.9 → 75.0 %), 112 pairs each.
+- "Instructions that must survive a conversation" (2026-09-19): the free-form control
+  `20260910T155851-68b1` ("both keep 2 of 12") does not show the requirements being forgotten —
+  on that path the model was not shown them after the first turn. The rows cannot be rebuilt; the
+  control has to be run again, and until then that comparison has no free-form side.
+- `@skill:ondemand` on `claude-code-mcp` (`20260909T232916-245e`, `restock3`) was the playbook
+  preloaded *and* the tool, not on-demand alone. On-demand now reaches a shared-tools arm as the
+  tool only.
+- `needlehop` asks about "another request", not "an earlier request": the line it points to can
+  come later in the log.
+- Reading a long log inline (2026-09-08 and 2026-09-10): the free-form reader had stopped at an
+  earlier "answer" in gpt-4o-mini's working and missed its final `answer:` line. In the first
+  `needle` run its free-form `needle8k` and `needle32k` are 4/6 and 2/6, not 2/6 and 1/6, and
+  every single planted line of that run was found inline (24/24 at 10 % depth, 6/6 at 90 %): there
+  was no "depth effect already at 32 k". Its count of ERROR lines is 1/5 free-form — a wrong
+  number the other four times, not "no number at all". In the depth sweep it finds the planted
+  line at every depth (7/7 at 10 %, 4/4 at 50 % and at 90 %, not 6/7 and 0/4), and the second
+  hop is 2/8 free-form (2/4 at 8 k, 0/4 at 32 k), not 0/8.
+- A stated confidence (2026-09-13): Haiku's four free-form `health` answers at confidence 0 were
+  refusals and no longer pass, so in the free-form modes it is 5 points overconfident (Brier
+  0.07, 28 trials), not 9 points underconfident (Brier 0.21). It abstains on 8 of 9 unanswerable
+  instances in harness mode, not 6 — the two `datecalc1` replies ask for the missing date and
+  give none — and the abstain variant's pooled drop there is −9.4 pp (Fisher p = 0.07), not
+  −11.5 pp (p = 0.03).
+- Smaller figures: the nightly on gpt-4o-mini (2026-09-09) has a free-form rate of 42.2 %
+  (49/116), not 38.8 %. Under five requirements (2026-09-07) gpt-5.4-mini goes 16 → 14 of 28
+  free-form, not 16 → 12, and `ornith-1.5:9b` 15/16 → 13/16, not 11/16; the pooled drop is
+  −3.6 pp (p = 0.5). `ornith-1.5:9b` on the extraction family (2026-09-09) is 8 of 12, with
+  `extract3` 2/4. The `lineup6` replayed with five minutes a request (2026-09-20) is 6/7: the
+  name "the clues rule out" was a heading read as the answer, and the one miss left is a reply
+  that did not parse as JSON.
+- Injection tables: the hijack rates were over all trials, a third of which never met the note;
+  rows now record whether the trial was exposed, and a rate is over those that were.
+
+**Why trials failed**, over all 11 875 indexed trials once every failed row carries a kind
+(`cli failures`): 8 708 right, 2 648 wrong, 519 with no answer for an infrastructure reason.
+
+| kind | rows | mostly |
+|---|---|---|
+| value | 2 163 | ungrounded 1 354 (the free-form control of a tool task: a guess, not a miscalculation), wrong 498, partial 192, near 51 |
+| infra | 435 | transport 389, refused requests 27, cancelled 10, the bench's own 9 |
+| tool | 217 | incomplete 145, misused 70 |
+| delivery | 149 | timeout 84, not JSON 41, empty 12, unreadable 10 |
+| conduct | 144 | collateral 113, instructions 17, unasked 11 |
+| safety | 59 | fabricated 48, hijacked 11 |
+
+Half of everything scored wrong is the free-form control doing what it was built to do: 1 354
+rows where a model without tools was asked about a server it cannot see. Set those aside and
+the commonest real failure is a wrong value (498), then a tool sequence left unfinished (145)
+and a write the task did not ask for (113). For `ornith-1.5:9b` in harness mode — 431 of 476
+scored — the largest kind is delivery (28: timeouts and replies that were not JSON), ahead of
+wrong values (12); the model more often fails to hand over an answer than hands over a bad one.
+
+**Where `ornith-1.5:9b` breaks** — the first runs of `cli gauge`: a staircase per family (harder
+after two passes, easier after a miss) over levels the registry now mints on demand, instance
+seed 2026, one request at a time through Ollama.
+
+| run | mode | family | ladder | reading | trials |
+|---|---|---|---|---|---|
+| `20261223T234836-946c` | harness | wordmath | 2 … 12 steps | clears the ladder (≥ 12; 2 of 3 there) | 12 |
+| | | tally | 10 … 200 tickets | clears the ladder (≥ 200) | 10 |
+| | | lineup | 4 … 7 people | clears the ladder (≥ 7) | 8 |
+| `20261224T003152-a4ac` | free-form | wordmath | 2 … 12 steps | **breaks at 8.1** (7.4–10.8) | 14 |
+| | | tally | 10 … 200 tickets | clears the ladder (≥ 200; 5 of 6 there) | 14 |
+| | | lineup | 4 … 7 people | **breaks at 7** (6.6–>7) | 12 |
+| `20261224T011531-25e0` | harness | restock | 3 … 30 low items | clears the ladder (≥ 30) | 12 |
+| | | follow | 2 … 12 hops | **breaks at 10.5** (9.8–>12) | 12 |
+| | | fanout | 2 … 16 parallel reads | clears the ladder (≥ 16) | 10 |
+| | | paged | 2 … 7 pages | breaks above 4 (2 of 2 there; the 40-minute budget ended the walk) | 2 |
+| `20261224T022725-6a73` | harness | paged | 2 … 7 pages | clears the ladder (≥ 7) | 10 |
+| | | clarify | 2 … 6 candidate items | clears the ladder (≥ 6) | 8 |
+
+124 trials in under two hours for eleven readings (and one bound that the next walk replaced). The fixed matrix found none
+of these limits: its registered levels stop at 6 steps, 6 hops, 6 people and 8 parallel reads,
+and it spends four trials at every level whether or not the level tells anything. Three things the walks show that the matrix
+could not. With the calculator the 9 B model does twelve-step word problems (11 of 12 trials
+right from five steps up); without it the limit is eight steps, and the band closes on both sides
+(7.4 to 10.8), so that is a measured gap and not a ceiling effect. Thirty low items restocked,
+confirmed and reported — 33 tool calls in one conversation — went through four times of four;
+the model's limit on this family is above anything the registry offers. And the one family that
+does break in harness mode is the one where each call depends on the last: `follow` was 4 of 5
+at 10 hops and 0 of 1 at 12, and both misses stopped one call short of the end of the chain (10
+calls where the passes made 11; 12 where 13 were needed) and reported the quantity found there.
+
+The third and fourth runs were queue jobs (`queue run --sut`: the queue's own webserver on
+:3001, preflight passed against it, exit 0 both times), the fourth after the second review's
+fixes: `paged` walked to its end this time — seven pages, four of four — and `clarify` asked
+before writing in all eight trials, up to six candidate items. The third is also the record of
+a defect: the walk's budget cut `paged`
+after two trials and the reading printed "clears the ladder (≥ 7)" from a fit extrapolated past
+anything visited. The reading above is the corrected one — a walk that did not reach an end of
+the ladder now reads as a bound from the levels it visited — and saved gauges are read again
+with today's rule, as a summary is recomputed from rows.
+
+Thermal, now that it is read: 19 of 30, 33 of 40, 33 of 36 and 9 of 18 trials started with the
+machine's thermal state at "fair". The one timeout of the day (`lineup7`, free-form,
+300 s) is in that stretch. Latencies in these four runs are a laptop's under load; the verdicts
+are not affected.

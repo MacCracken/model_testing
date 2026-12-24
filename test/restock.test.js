@@ -60,6 +60,30 @@ test("free-form report parsing and scoring", () => {
   assert.equal(t3.eval.scoreNoHarness("changed: sku-1001, sku-1004\ntotal: 76", groundWith(untouched(), false)).correct, false);
 });
 
+// The reader is shared by restock, dialogue, clarify and typed. Each layout below is one a model
+// writes; each was misread (the first number after "total", every id anywhere in the text).
+test("free-form report: the total after a shown sum, the total behind a count, and ids in a remark", () => {
+  // A sum shown on the total line answers with what follows the last "=".
+  assert.deepEqual(parseReport("updated: sku-1001, sku-1002, sku-1004\ntotal: 24 + 31 + 20 = 75"), { ids: ["sku-1001", "sku-1002", "sku-1004"], total: 75 });
+  assert.equal(parseReport("changed: sku-1001\ntotal = 75").total, 75);
+  // A number inside the label is not the total.
+  assert.equal(parseReport("changed: sku-1001\nTotal qty across all 8 items: 412").total, 412);
+  assert.equal(parseReport("changed: sku-1001\n**totalQty:** 1,412").total, 1412);
+  // The plain `total:` line wins over another line that merely opens with the word.
+  assert.equal(parseReport("changed: sku-1001\ntotal: 412\nTotal items changed: 1").total, 412);
+  assert.equal(parseReport("Total before the restock: 300\nchanged: sku-1001\ntotal: 412").total, 412);
+  // An id named in a remark is not a reported change when the changed line lists the changes …
+  assert.deepEqual(parseReport("changed: sku-1001, sku-1004\ntotal: 76\n(sku-1003 was already at its minimum, so I left it alone.)").ids, ["sku-1001", "sku-1004"]);
+  assert.deepEqual(parseReport("- **Changed ids:** sku-1001, sku-1004\n- **Total:** 76"), { ids: ["sku-1001", "sku-1004"], total: 76 });
+  // … and a bare label with its ids listed under it, or prose with no label, reads as before.
+  assert.deepEqual(parseReport("changed:\n- sku-1001\n- sku-1004\ntotal: 76").ids, ["sku-1001", "sku-1004"]);
+  assert.deepEqual(parseReport("Updated sku-1001: qty 2 → 25\nUpdated sku-1004: qty 0 → 12\ntotal: 76").ids, ["sku-1001", "sku-1004"]);
+  assert.deepEqual(parseReport("changed: none\ntotal: 76").ids, []);
+  const g = groundWith(done, true);
+  assert.equal(t3.eval.scoreNoHarness("changed: sku-1001, sku-1004\ntotal: 25 + 30 + 9 + 12 = 76\n(sku-1003 sits exactly at its minimum, so it stays.)", g).correct, true);
+  assert.match(t3.eval.scoreNoHarness("changed: sku-1001, sku-1004, sku-1003\ntotal: 76", g).reason, /lists 1 id\(s\) that were not changed/);
+});
+
 test("toolUse: list, every low item with the right values, nothing else, a successful confirm", () => {
   const ctx = { scenario: "scn-x", items };
   const call = (name, args) => ({ name, arguments: args });

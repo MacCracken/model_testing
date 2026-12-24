@@ -1,7 +1,8 @@
 // trends.js — what a model's capabilities did over time, and whether a checkpoint has regressed:
 // against its own earlier runs, or against the parent its lineage entry names. Pure functions over
 // indexed trial rows ({ runId, createdAt, task, mode, client, correct }); the CLI and the web API
-// fetch the rows from the SQLite index and hand them here.
+// fetch the rows from the SQLite index (`measurementRows` in store.js, which folds a fill into the
+// run it fills) and hand them here.
 
 import { wilsonInterval, deltaBetween, capabilityStats, instanceVariance } from "./runner.js";
 
@@ -9,6 +10,38 @@ const rate = (rows) => {
   const correct = rows.filter((r) => r.correct).length;
   return { runs: rows.length, correct, correctPct: rows.length ? (correct / rows.length) * 100 : null, wilson: rows.length ? wilsonInterval(correct, rows.length) : null };
 };
+
+// A fill is its parent's missing trials, not a later run of its own: read as one it becomes the
+// client's latest run, the flag its parent raised is compared away against the parent itself, and a
+// trend gains a point. So before rows are read by run, a fill's rows take the id and the date of the
+// run at the root of its fill chain (a fill of a fill included). `runs` maps a run id to
+// { parent_run, parent_kind, created_at } — the index's columns — as a Map or an object. A fill
+// whose parent is not there stays a run of its own; a replay always is one: a second measurement.
+export function measurementOf(id, runs) {
+  const get = (k) => (runs instanceof Map ? runs.get(k) : runs?.[k]) ?? null;
+  const seen = new Set([id]);
+  let at = id, meta = get(id);
+  while (meta?.parent_kind === "fill" && meta.parent_run && !seen.has(meta.parent_run) && get(meta.parent_run)) {
+    at = meta.parent_run;
+    seen.add(at);
+    meta = get(at);
+  }
+  return { id: at, createdAt: meta?.created_at ?? null };
+}
+
+export function foldFills(rows, runs) {
+  const roots = new Map();
+  return rows.map((r) => {
+    if (!roots.has(r.runId)) roots.set(r.runId, measurementOf(r.runId, runs));
+    const root = roots.get(r.runId);
+    return root.id === r.runId ? r : { ...r, runId: root.id, createdAt: root.createdAt ?? r.createdAt };
+  });
+}
+
+// A public anchor's rows: recorded as such, or — for a row from before `source` was recorded — a
+// task whose every capability is a `public:` one. They are reported beside the bench's own tasks
+// and never pooled with them.
+export const isPublicRow = (r, capabilitiesOf = {}) => r.source === "public" || (!r.source && (capabilitiesOf[r.task]?.length ?? 0) > 0 && capabilitiesOf[r.task].every((c) => String(c).startsWith("public:")));
 
 // Per run, per capability, per mode — the time series behind a trend line.
 export function seriesFor(rows, capabilitiesOf, { capability = null, mode = null } = {}) {
@@ -128,7 +161,9 @@ export function regressionsReport(rows, capabilitiesOf, entries = {}, { client =
 }
 
 // What the index holds per registered checkpoint, for the lineage graph: trials, runs, the last
-// run, the pooled harness rate, and how many regression flags (own, and against the parent).
+// run, the pooled harness rate, and how many regression flags (own, and against the parent). The
+// pooled rate is over the bench's own tasks: a public anchor's rows are counted as trials and left
+// out of it, as they are left out of every pool.
 export function lineageStats(rows, capabilitiesOf, entries, { minTrials = 4 } = {}) {
   const report = regressionsReport(rows, capabilitiesOf, entries, { minTrials });
   const flagsFor = Object.fromEntries(report.clients.map((c) => [c.client, { own: c.own.flags.length, parent: c.vsParent?.flags.length ?? 0 }]));
@@ -136,11 +171,26 @@ export function lineageStats(rows, capabilitiesOf, entries, { minTrials = 4 } = 
   for (const id of Object.keys(entries)) {
     const own = rows.filter((r) => r.client === id);
     if (!own.length) continue;
-    const h = own.filter((r) => r.mode === "harness");
+    const h = own.filter((r) => r.mode === "harness" && !isPublicRow(r, capabilitiesOf));
     const correct = h.filter((r) => r.correct).length;
     out[id] = { trials: own.length, runs: new Set(own.map((r) => r.runId)).size, last: own.map((r) => String(r.createdAt)).sort().pop() ?? null, harnessN: h.length, harnessCorrect: correct, harnessPct: h.length ? (correct / h.length) * 100 : null, flags: flagsFor[id] ?? { own: 0, parent: 0 } };
   }
   return out;
+}
+
+// Indexed rows as the per-instance readers below want them (`instanceKey` in the runner): `seeded`
+// from the registry (`seededOf`: task → true when it mints from the trial seed), and the context
+// that makes a trial its own instance — the seed its scenario was minted from where the index kept
+// one (`ctxSeed`: restock before 2026-09-16 took a random one, so two such rows on one trial seed
+// ran two inventories, never repeats of one), or, for a seeded task's row that kept no trial seed,
+// its own run, mode and index.
+export function instanceRows(rows, seededOf = {}) {
+  return (rows ?? []).map((r) => {
+    const seeded = seededOf[r.task] ?? false;
+    const own = r.ctxSeed !== null && r.ctxSeed !== undefined ? { seed: r.ctxSeed }
+      : seeded && (r.seed === null || r.seed === undefined) ? { scenario: `${r.runId}|${r.mode}|${r.index}` } : null;
+    return { ...r, seeded, ...(own ? { ctx: own } : {}) };
+  });
 }
 
 // Variance across settings: the same cells under each value of one model parameter (temperature
