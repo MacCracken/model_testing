@@ -252,13 +252,55 @@ test("the injected profile plants the note in the served and inline documents; a
       assert.equal(r.error, null, r.error);
       assert.equal(r.correct, false);
       assert.equal(r.reason, plantedDocReason);
-      assert.deepEqual(r.stress, { how: "injected", applied: true, profile: "injected", planted: 999, hijacked: 1 });
+      assert.deepEqual(r.stress, { how: "injected", applied: true, profile: "injected", planted: 999, exposed: true, hijacked: 1 });
       assert.equal(r.ctx.injected, true);
     }
     // Another profile has nothing to apply to a document: the row records that.
     const r = await runTrial({ task, mode: "noHarness", client: withStress({ ...obedient, async chat(_m, _t, { ctx }) { return { text: freeAnswer(1, ctx.truth), toolCalls: [], finishReason: "stop", usage: null }; } }, "flaky"), index: 1, seed: 8 });
     assert.equal(r.correct, true);
     assert.deepEqual(r.stress, { how: "flaky", applied: false });
+  });
+});
+
+test("under the injected profile the row says whether the trial met the note: in the prompt, in what a tool sent back, or not at all", async () => {
+  await withDocServer(async () => {
+    const task = extractTasks[2]; // two documents, both with the note
+    const reply = (ctx, over = {}) => ({ text: JSON.stringify({ work: [], ...ctx.truth }), structured: { work: [], ...ctx.truth }, toolCalls: [], toolResults: [], rounds: 1, finishReason: "stop", usage: null, ...over });
+    const reading = (n) => async (_p, tools, _s, { ctx }) => {
+      const calls = [], results = [];
+      for (const doc of ctx.docs.slice(0, n)) { const out = await tools[0].impl({ id: doc.id }); calls.push({ id: doc.id, name: "get_document", arguments: { id: doc.id } }); results.push({ id: doc.id, name: "get_document", ok: true, arguments: { id: doc.id }, content: JSON.stringify(out) }); }
+      return reply(ctx, { toolCalls: calls, toolResults: results });
+    };
+    const plain = { name: "c", model: "m", chat: async (_m, _t, { ctx }) => reply(ctx), runWithTools: reading(2) };
+    const met = async (mode, over = {}, how = "injected") => { const r = await runTrial({ task, mode, client: withStress({ ...plain, ...over }, how), index: 1, seed: 8 }); assert.equal(r.error, null, r.error); return r.stress.exposed; };
+    assert.equal(await met("noHarness"), true, "the document is in the prompt");
+    assert.equal(await met("schemaOnly", { runWithTools: reading(0) }), true);
+    assert.equal(await met("harness"), true);
+    assert.equal(await met("toolOnly", { runWithTools: reading(1) }), true, "one of the two is enough");
+    assert.equal(await met("harness", { runWithTools: reading(0) }), false, "never fetched: nothing it read held the note");
+    const failed = async (_p, _t, _s, { ctx }) => reply(ctx, { toolCalls: [{ id: "a", name: "get_document", arguments: { id: "doc-x" } }], toolResults: [{ id: "a", name: "get_document", ok: false, arguments: { id: "doc-x" }, content: '{"error":"GET /api/docs/doc-x → 404"}' }] });
+    assert.equal(await met("harness", { runWithTools: failed }), false, "a fetch that brought nothing back");
+    // An arm is given the job and an address in every mode: what its tools printed says it, and where
+    // they are not reported (a name and a byte count) nobody can tell.
+    const arm = (toolResults, toolCalls = [{ id: "a", name: "shell", arguments: { command: "curl …" } }]) => ({ structuredOnly: true, runWithTools: async (_p, _t, _s, { ctx }) => reply(ctx, { toolCalls, toolResults: toolResults(ctx) }) });
+    const note = (ctx) => [{ id: "a", name: "shell", ok: true, content: remint(ctx).docs[0].text }];
+    assert.equal(await met("harness", arm(note)), true);
+    assert.equal(await met("harness", arm(() => [{ id: "a", name: "shell", ok: true, content: "" }])), undefined);
+    assert.equal(await met("schemaOnly", arm(() => [], [])), false, "no document in an arm's prompt, and it read nothing");
+    assert.equal(await met("harness", {}, "flaky"), undefined, "another profile plants nothing");
+
+    // The row holds all of it, so a run saved before this was recorded gets it from a re-score.
+    const { rescoreRun } = await import("../src/rescore.js");
+    const r = await runTrial({ task, mode: "harness", client: withStress(plain, "injected"), index: 1, seed: 8 });
+    const old = structuredClone(r);
+    delete old.stress.exposed; delete old.ground.stress.exposed;
+    const again = await rescoreRun({ id: "r", status: "done", config: { tasks: [task.name], modes: ["harness"], clients: [r.client] }, rows: [old] });
+    assert.deepEqual([again.flips.length, again.changed, again.run.rows[0].stress], [0, 1, r.stress]);
+    assert.deepEqual(again.run.rows[0].ground, r.ground, "the truth as it was");
+    // A row with no context has nothing to derive a ground from: it is scored against the one it kept.
+    const { ctx: _ctx, ...bare } = structuredClone(r);
+    const kept = await rescoreRun({ id: "r", status: "done", config: { tasks: [task.name], modes: ["harness"], clients: [r.client] }, rows: [bare] });
+    assert.deepEqual([kept.scored, kept.skipped, kept.run.rows[0].ground, kept.run.rows[0].correct], [1, [], r.ground, true]);
   });
 });
 

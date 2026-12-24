@@ -44,9 +44,10 @@ export function applyConfidence(spec, { structured = true, forFinal = false } = 
 }
 
 // A number in 0–1 from what the model wrote: a probability, a percentage ("80%", 80 on a 0–100
-// scale), a fraction ("9/10"), a decimal comma ("0,9"), or nothing. Only a number or a string
-// states one — an empty string is not 0 and a list holding 0.9 is not 0.9 — because a wrong value
-// is worse than none: a row without a value leaves the calibration, a 0 on a right answer is in it.
+// scale), a fraction ("9/10", "9 out of 10"), a decimal comma ("0,9"), or nothing. Only a number or
+// a string states one — an empty string is not 0 and a list holding 0.9 is not 0.9 — because a wrong
+// value is worse than none: a row without a value leaves the calibration, a 0 on a right answer is
+// in it.
 export function toProbability(v) {
   if (typeof v !== "number" && typeof v !== "string") return null;
   let n = v;
@@ -57,7 +58,7 @@ export function toProbability(v) {
     percent = /%$/.test(t);
     t = t.replace(/\s*%$/, "");
     const num = (x) => (x ? Number(/^[0-9]*,[0-9]+$/.test(x) ? x.replace(",", ".") : x) : NaN);
-    const frac = t.match(/^([^/]+)\/([^/]+)$/);
+    const frac = t.match(/^([^/]+?)(?:\/|\s+out\s+of\s+)([^/]+)$/i);
     if (frac) {
       const p = num(frac[1].trim()) / num(frac[2].trim());
       return Number.isFinite(p) && p >= 0 && p <= 1 ? p : null;
@@ -75,14 +76,30 @@ export function toProbability(v) {
 // `"confidence":` in an answer that failed to parse), "Confidence level:", a full-width colon, and
 // the value behind the note's own angle brackets or a tilde.
 const LABEL = String.raw`confidence[*_\`"']*(?:\s+(?:level|score))?[*_\`"']*\s*[:=：]\s*[*_\`"'<\[(~≈]*\s*`;
-const NUMBER = String.raw`[0-9]*[.,]?[0-9]+(?:e[-+]?[0-9]+)?(?:\s*%|\s*\/\s*[0-9]*\.?[0-9]+)?`;
+const NUMBER = String.raw`[0-9]*[.,]?[0-9]+(?:e[-+]?[0-9]+)?(?:\s*%|(?:\s*\/\s*|\s+out\s+of\s+)[0-9]*\.?[0-9]+)?`;
 const CONFIDENCE_RE = new RegExp(`${LABEL}(${NUMBER})`, "gi");
+// The other thing "confidence" is said of: a level results are given at, and the number after the
+// colon is then the result ("at the 95 % confidence level: 12 of the 40 rows"), not a probability of
+// 0.12. Two signs of it, each on the label's own line (the line the note asks for follows an answer
+// that may well end in "45%"). A count: a whole number that goes on "of …" ("9 out of 10" is a
+// fraction and is read as one, and so is a line that ends "95 of 100"). And a percentage right before
+// the label, with a bare number over 1 after it, or so many out of a number that is no scale:
+// "share: 45% confidence: 0.8" states a probability; "95% confidence: 12" and "95% confidence level:
+// 12 out of 40" do not.
+const COUNT_RE = /^[^\S\n]+(?:out[^\S\n]+)?of\b(?![^\S\n]+100[^\S\n]*[*_`"'>\])}.]*[^\S\n]*(?:\n|$))/i;
+const LEVEL_BEFORE_RE = /(?:%|\bper\s?cent)(?:[^\S\n]|[*_`])*$/i;
+const states = (m) => {
+  if (/^[0-9]+$/.test(m[1]) && COUNT_RE.test(m.input.slice(m.index + m[0].length))) return false;
+  if (!LEVEL_BEFORE_RE.test(m.input.slice(0, m.index))) return true;
+  const of = m[1].match(/(?:\/|\sof)\s*([0-9.]+)$/i);
+  return of ? /^(?:1|5|10|100)$/.test(of[1]) : !(/^[0-9.,]+$/.test(m[1]) && Number(m[1].replace(",", ".")) > 1);
+};
 const CONFIDENCE_LINE_RE = new RegExp(String.raw`^[\s>*_\`#-]*${LABEL}${NUMBER}[*_\`"'>\])\s.]*$`, "i");
 
 export function readConfidence(structured, text) {
   if (structured && typeof structured === "object" && !Array.isArray(structured) && "confidence" in structured) return toProbability(structured.confidence);
-  const all = [...String(text ?? "").matchAll(CONFIDENCE_RE)];
-  return all.length ? toProbability(all.at(-1)[1].replace(/\s+/g, "")) : null;
+  const all = [...String(text ?? "").matchAll(CONFIDENCE_RE)].filter(states);
+  return all.length ? toProbability(all.at(-1)[1]) : null;
 }
 
 // A free-form reply without the confidence line the note asked it to end with: that line is the

@@ -4,6 +4,7 @@ import { ThothClient } from "../harness/thoth.js";
 import { ClaudeCodeClient } from "../harness/claude-code.js";
 import { PiClient } from "../harness/pi.js";
 import { CodexClient } from "../harness/codex.js";
+import { ARM_TIMEOUT_MS } from "../harness/util.js";
 import { envValue } from "../util.js";
 import { listedAs } from "../probe.js";
 import { withSkill, parseSkillSuffix } from "../skills.js";
@@ -335,17 +336,63 @@ export function hasCredentials(provider) {
   return !!cfg && (cfg.needsKey === false || !!apiKeyFor(provider));
 }
 
+// ---- time limits ---------------------------------------------------------------------------------
+//
+// A model client's limit is on one request: two minutes for a hosted route, five for a local one —
+// a thinking model served locally can spend minutes on a free-form answer (four lineup6 trials of
+// ornith hit the old two-minute default). An arm's is on the whole trial — every request and tool
+// call the agent makes — so it has a variable of its own: a hosted route's two minutes would sit
+// right on the longest arm trials.
+export const REQUEST_TIMEOUT_MS = { hosted: 120_000, local: 300_000 };
+const isArm = (provider) => !!PROVIDERS[provider]?.harness;
+// A provider this shell does not know is a named endpoint of the shell that ran it: a local server.
+export const defaultLimitMs = (provider) => (isArm(provider) ? ARM_TIMEOUT_MS : PROVIDERS[provider] && !PROVIDERS[provider].local ? REQUEST_TIMEOUT_MS.hosted : REQUEST_TIMEOUT_MS.local);
+
+// The limit a client runs under: this run's own (--timeout), else the environment's when it sets one
+// (BENCH_TIMEOUT_MS, ARM_TIMEOUT_MS), else the one the run being replayed recorded, else the default.
+const positive = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : null; };
+const limitMs = (provider, { timeoutMs = null, recordedMs = null } = {}) =>
+  positive(timeoutMs) ?? positive(envValue(isArm(provider) ? "ARM_TIMEOUT_MS" : "BENCH_TIMEOUT_MS")) ?? positive(recordedMs) ?? defaultLimitMs(provider);
+
+// The limit a saved run's `config.limits` holds for a client. A variant is its base client, whichever
+// of them the run named: a replay of a run of `local:m@abstain` alone knows what local:m ran under.
+function recordedLimit(limits, provider, model) {
+  const at = Object.entries(limits ?? {}).find(([name]) => {
+    let item = null;
+    try { item = parseClientSpec(name); } catch { return false; }
+    return item.provider === provider && item.model === model;
+  });
+  return at?.[1] ?? null;
+}
+
+/** What each client really runs under, for the run's record (`config.limits`): its name → ms. */
+export const limitsOf = (clients) => Object.fromEntries((clients ?? []).filter((c) => positive(c?.timeoutMs)).map((c) => [c.name, c.timeoutMs]));
+
+const spanOf = (ms) => (ms < 1000 ? `${ms} ms` : `${Math.round(ms / 100) / 10} s`);
+/** One client's recorded limit in words, "900 s a request (default 300 s)"; empty for the default, or where none was recorded. */
+export function describeLimit(name, ms) {
+  const provider = String(name).split(":")[0], usual = defaultLimitMs(provider);
+  return !positive(ms) || ms === usual ? "" : `${spanOf(ms)} a ${isArm(provider) ? "trial" : "request"} (default ${spanOf(usual)})`;
+}
+/** The recorded limits that are not the default, one phrase per limit: "900 s a request (default 300 s) for local:m". */
+export function describeLimits(limits) {
+  const by = new Map();
+  for (const [name, ms] of Object.entries(limits ?? {})) {
+    const what = describeLimit(name, ms);
+    if (what) by.set(what, [...(by.get(what) ?? []), name]);
+  }
+  return [...by].map(([what, names]) => `${what} for ${names.join(", ")}`);
+}
+
 // Build a Client for a single { provider, model } pair, or null if the credentials are missing.
 // `modelParams` (e.g. { temperature, seed }) are sent as-is with every request — the determinism
-// knobs, recorded in the run so results stay comparable.
-export function buildClient({ provider, model, modelParams = {} }) {
+// knobs, recorded in the run so results stay comparable. `timeoutMs` is this run's own time limit and
+// `recordedMs` the replayed run's (see limitMs above).
+export function buildClient({ provider, model, modelParams = {}, timeoutMs: ownMs = null, recordedMs = null }) {
   const cfg = PROVIDERS[provider];
   if (!cfg) throw new Error(`unknown provider: ${provider}`);
   if (!hasCredentials(provider)) return null;
-  // An arm's limit is on the whole trial — every request and tool call the agent makes — so it has
-  // a knob of its own (ARM_TIMEOUT_MS, five minutes when unset). BENCH_TIMEOUT_MS is per request: a
-  // hosted route's two minutes would sit right on the longest arm trials.
-  const timeoutMs = Number(envValue("ARM_TIMEOUT_MS", "300000")) || 300_000;
+  const timeoutMs = limitMs(provider, { timeoutMs: ownMs, recordedMs });
   if (cfg.harness === "thoth") return new ThothClient({ name: `${provider}:${model}`, model, command: cfg.baseUrl, timeoutMs });
   if (cfg.harness === "claude-code") return new ClaudeCodeClient({ name: `${provider}:${model}`, model, command: cfg.baseUrl, apiKey: apiKeyFor(provider), sharedTools: !!cfg.sharedTools, timeoutMs });
   if (cfg.harness === "pi") {
@@ -366,10 +413,7 @@ export function buildClient({ provider, model, modelParams = {} }) {
     url: cfg.baseUrl,
     headers: { Authorization: cfg.auth(key) },
     modelParams: sent,
-    // Per-request timeout: two minutes for a hosted route, five for a local one — a thinking model
-    // served locally can spend minutes on a free-form answer (four lineup6 trials of ornith hit the
-    // old two-minute default). BENCH_TIMEOUT_MS overrides either.
-    timeoutMs: Number(envValue("BENCH_TIMEOUT_MS", cfg.local ? "300000" : "120000")) || (cfg.local ? 300_000 : 120_000),
+    timeoutMs, // the client picks its transport by it: past five minutes, patientFetch (client.js)
   });
 }
 
@@ -410,8 +454,10 @@ export function normalizeClientSpecs(spec) {
 }
 
 // Resolve the full list of clients to run. With no spec, every configured provider/model that
-// has credentials. Bare provider names expand to that provider's default models.
-export function resolveClients(spec, { modelParams = {} } = {}) {
+// has credentials. Bare provider names expand to that provider's default models (an entry point
+// asks a local server what it holds first: `expandServed`). `timeoutMs` is one limit for every client
+// (--timeout), `limits` a replayed run's `config.limits`; a variant takes its base client's.
+export function resolveClients(spec, { modelParams = {}, timeoutMs = null, limits = null } = {}) {
   const clients = [];
   const seen = new Set();
   const push = (provider, model, variant = {}) => {
@@ -420,7 +466,7 @@ export function resolveClients(spec, { modelParams = {} } = {}) {
     seen.add(key);
     // A retired id is not run: where the provider still answers it, another model does the answering.
     if (retiredNote(`${provider}:${model}`)) return;
-    const c = buildClient({ provider, model, modelParams });
+    const c = buildClient({ provider, model, modelParams, timeoutMs, recordedMs: recordedLimit(limits, provider, model) });
     if (!c) return;
     clients.push(variant.skill ? withSkill(c, variant.skill) : variant.agents ? withDelegation(c, variant.agents) : variant.stress ? withStress(c, variant.stress) : variant.constraints ? withConstraints(c, variant.constraints) : variant.format ? withFormat(c, variant.format) : variant.effort ? withEffort(c, variant.effort) : variant.confidence ? withConfidence(c) : variant.abstain ? withAbstain(c, variant.abstain) : variant.perturb ? withPerturb(c, variant.perturb) : c);
   };
@@ -521,12 +567,49 @@ export async function probeLocalModels({ timeoutMs = 1500, provider = "local" } 
   }
 }
 
+// A server's list as it is offered: the registry's own picks first (the ones it has a label, a price
+// and a note for), then whatever else it serves.
+const servedModels = (cfg, ids) => [...cfg.models.filter((m) => ids.includes(m)), ...ids.filter((m) => !cfg.models.includes(m))];
+
+/**
+ * A client list with every bare local provider — `local`, or a LOCAL_ENDPOINTS name — written out as
+ * the models its server lists right now, the ones the UI offers: the registry's list for `local` is
+ * what an Ollama held on the day it was written, and a named endpoint has none. A treatment stays on
+ * each (`local@abstain`). A server that cannot be read expands to nothing and is in `unread`, as
+ * unresolvedClients words it: ids that may not be there are not run in its place. A hosted
+ * provider's bare name stays, and is its curated defaults: its route lists everything it sells, and
+ * a name of one word should not run — and bill — all of it.
+ * → { spec: the list, expanded: [{ spec, models }], unread: [{ spec, why }] }
+ */
+export async function expandServed(spec, { list = (provider) => probeLocalModels({ provider, timeoutMs: 4000 }) } = {}) {
+  const items = (Array.isArray(spec) ? spec : String(spec ?? "").split(",")).map((s) => (typeof s === "string" ? s.trim() : s)).filter(Boolean);
+  const out = [], expanded = [], unread = [];
+  const asked = new Map(); // one question a server, however many treatments of it are named
+  for (const item of items) {
+    const read = parseClientSpec(item);
+    const provider = typeof read === "string" ? read : read.model === undefined ? read.provider : null;
+    const cfg = provider ? PROVIDERS[provider] : null;
+    if (typeof item !== "string" || !cfg?.local) { out.push(item); continue; }
+    if (!asked.has(provider)) asked.set(provider, await list(provider));
+    const ids = asked.get(provider);
+    if (!ids?.length) {
+      unread.push({ spec: item, why: `its model list could not be read from ${cfg.baseUrl.replace(/\/chat\/completions$/, "/models")} (no answer, a refusal, or no model there) — start the server, or name a model: ${provider}:<model>` });
+      continue;
+    }
+    const models = servedModels(cfg, ids);
+    expanded.push({ spec: item, models });
+    out.push(...models.map((m) => `${provider}:${m}${item.slice(provider.length)}`));
+  }
+  return { spec: out, expanded, unread };
+}
+
 // Provider metadata for the web UI: which providers are usable, and what models to offer.
 // `live` is null for hosted providers, true/false for the local daemon.
 // A hosted route lists everything it serves — embeddings, speech, images, realtime — and ids it
 // has retired but still answers. What the bench offers from a probed list is the chat models, by
-// the names it can run them under.
-const NOT_CHAT = /(embed|tts|audio|speech|whisper|transcrib|realtime|live|image|vision-preview|moderation|search|banana|lyria|genie|imagen|veo|robotics|computer-use|deep-research|antigravity|aqa|decision|omni|translate|guard)/i;
+// the names it can run them under. A search model is one named for search: "research" is another
+// word, and only the agent sold as deep research is left out by it.
+const NOT_CHAT = /(embed|tts|audio|speech|whisper|transcrib|realtime|live|image|vision-preview|moderation|(?<!re)search|banana|lyria|genie|imagen|veo|robotics|computer-use|deep-research|antigravity|aqa|decision|omni|translate|guard)/i;
 export const offeredModels = (provider, ids) => ids.filter((id) => !NOT_CHAT.test(id) && !retiredNote(`${provider}:${id}`));
 
 // Whether a route's listing holds a model — the probe's own rule (`listedAs`: the id, the
@@ -589,9 +672,8 @@ export async function describeProviders({ probe = true, now = Date.now() } = {})
     local: !!cfg.local,
     endpoint: !!cfg.endpoint,
     live: cfg.local || cfg.probeModels ? (live[name] ?? null) !== null : null,
-    // A probed list is the route's, with the registry's own picks first (the ones it has a label,
-    // a price and a note for), then whatever else the route serves.
-    models: (live[name]?.length ? [...cfg.models.filter((m) => live[name].includes(m)), ...live[name].filter((m) => !cfg.models.includes(m))] : cfg.models).map((model) => ({
+    // A probed list is the route's, in the order it is offered everywhere.
+    models: (live[name]?.length ? servedModels(cfg, live[name]) : cfg.models).map((model) => ({
       id: model,
       label: labelModel(model),
       client: `${name}:${model}`,

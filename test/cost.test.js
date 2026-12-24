@@ -195,8 +195,8 @@ test("the shipped table: a price that was only checked again keeps its date, so 
     assert.equal(again.cost.asOf, "2026-09-11", "the price of its day");
     assert.ok(Math.abs(again.cost.usd - ((4000 - 1536) * rates.input + 1536 * rates.cached + 20 * rates.output) / 1e6) < 1e-12);
   }
-  assert.match(describePrice(real["gpt-4o-mini"]), /as of 2026-09-11, checked 2026-12-23/);
-  assert.doesNotMatch(describePrice(real["gpt-6-luna"]), /checked/, "read and checked on the same day: said once");
+  assert.match(describePrice(real["gpt-4o-mini"]), /as of 2026-09-11, checked \d{4}-\d{2}-\d{2}/);
+  assert.doesNotMatch(describePrice({ ...real["gpt-6-luna"], checked: real["gpt-6-luna"].asOf }), /checked/, "read and checked on the same day: said once");
 });
 
 test("a row is priced again only at the entry it was priced with: the same date, and rates that reproduce what the row recorded", () => {

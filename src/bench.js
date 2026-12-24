@@ -5,7 +5,8 @@
 //   node src/bench.js --task all --modes noHarness,harness --clients local:ornith-1.5:9b --count 3
 //   node src/bench.js --task health,reason,regex --modes noHarness,harness --clients openai:gpt-4o-mini --count 8 --parallel 8
 //   node src/bench.js --task wordmath4,tally60 --modes noHarness,harness --clients openai:gpt-4o-mini --count 4 --instance-seed 7   # same problems every run
-//   node src/bench.js --task hello --clients local            # every local model
+//   node src/bench.js --task hello --clients local            # every model the local daemon lists
+//   node src/bench.js --task all --clients openai:gpt-6-luna --count 4 --max-cost 5 --timeout 300   # start no trial past five dollars; five minutes a request
 //
 // Flags are written "--flag value". A flag this command does not read, a --flag=value, a flag
 // without its value and a number that is not one are errors (args.js); so is a named client that
@@ -20,12 +21,12 @@ import { resolve as resolvePath } from "node:path";
 import { indexRuns, scoredInstances, instanceKey } from "./store.js";
 import { lineageOf } from "./lineage.js";
 import { getTask, tasks as allTasks, capabilityMap, levelMap } from "./tasks/registry.js";
-import { endpointsFor, resolveClients, unresolvedClients, describeUnresolved, modelNote, whyUnresolved } from "./providers/index.js";
-import { runMatrix, planMatrix, trialKey, isStructuredMode, describeSignificance, compareRows, describePaired, describeSetAside, errorKindOf, MODE_NAMES, DEFAULT_MODES } from "./runner.js";
+import { endpointsFor, resolveClients, expandServed, unresolvedClients, describeUnresolved, modelNote, whyUnresolved, limitsOf, describeLimits } from "./providers/index.js";
+import { runMatrix, planMatrix, trialKey, isStructuredMode, describeSignificance, compareRows, describePaired, describeSetAside, describeTreated, rowErrorKind, MODE_NAMES, DEFAULT_MODES } from "./runner.js";
 import { preflight, checkClientWith, checkServer } from "./preflight.js";
-import { holesOf, stillOpen, describeHoles, describeFill, gaugeRefusal } from "./holes.js";
+import { holesOf, stillOpen, describeHoles, describeFill, gaugeRefusal, fillCommand } from "./holes.js";
 import { newRunId, saveRun, loadRun, resultsRoot } from "./results.js";
-import { pricingFor } from "./prices.js";
+import { pricingFor, costCapFor, describeCap, describeReached } from "./prices.js";
 import { describeCutOff } from "./failures.js";
 import { parseArgs } from "./args.js";
 import { benchVersions } from "./version.js";
@@ -36,6 +37,9 @@ import { gatesFromArgs, gateNames, gateRun, describeRunGates } from "./gates.js"
 import { schemaText } from "./report.js";
 
 // The judge model for open-ended tasks: --judge provider:model, else BENCH_JUDGE, else none.
+// It keeps a limit of its own, whatever --timeout gives the models under test and whatever a replayed
+// run recorded for them: BENCH_TIMEOUT_MS a request when that is set, else its route's default (two
+// minutes hosted, five local). A grade is a short answer, and a judge that hangs is no miss of theirs.
 export function resolveJudge(spec) {
   const chosen = spec || envValue("BENCH_JUDGE");
   if (!chosen) return null;
@@ -57,7 +61,7 @@ function fail(msg) {
 export const run = (argv, opts) => main(argv, opts).catch((err) => fail(err.message));
 
 // The flags a run reads (parseArgs keys); anything else on its command line is an error.
-export const BENCH_FLAGS = ["task", "mode", "provider", "model", "clients", "count", "parallel", "instanceSeed", "json", "noSave", "temperature", "seed", "modelParam", "judge", "replay", "gate", "gates", "timeBox", "strict", "minTrials", "effort", "noPreflight", "endpointWaits", "holes", "skipMissing"];
+export const BENCH_FLAGS = ["task", "mode", "provider", "model", "clients", "count", "parallel", "instanceSeed", "json", "noSave", "temperature", "seed", "modelParam", "judge", "replay", "gate", "gates", "timeBox", "timeout", "maxCost", "strict", "minTrials", "effort", "noPreflight", "endpointWaits", "holes", "skipMissing"];
 
 // A name given twice is one task (or mode): twice in the matrix it would run every trial twice
 // under one trial key, and nothing pairs on a key that is not unique.
@@ -120,21 +124,23 @@ export function describeSkipped(skipped) {
 // kind was recorded are read from their message.
 export function describeErrors(rows) {
   const by = {};
-  for (const r of rows) if (r.error) { const k = r.errorKind ?? errorKindOf(r.error) ?? "bench"; by[k] = (by[k] ?? 0) + 1; }
+  for (const r of rows) if (r.error) { const k = rowErrorKind(r); by[k] = (by[k] ?? 0) + 1; }
   return Object.entries(by).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${n} ${k}`).join(", ");
 }
 
 /**
- * What a finished run says of the trials that gave no answer, one line each for two different
+ * What a finished run says of the trials that gave no answer, one line each for three different
  * things. An outage — the endpoint, the webserver, the judge — is not the model's doing, and a fill
  * runs it again. A model that ran out of time is outside the percentages too, but failures.js counts
  * it as a failure of the model's, so it is not called an outage here: the line says how far the
- * replies had got, and a longer limit is advised only where one had not begun. A run that is not
- * saved (`saved: false`) has nothing to show or to fill, so its lines name no command.
+ * replies had got, and a longer limit is advised only where one had not begun. A tool call the
+ * server could not read is the model's failure in the same way, and a fill may well get past it. A
+ * run that is not saved (`saved: false`) has nothing to show or to fill, so its lines name no
+ * command. `maxCost` and `timeoutSec` are the run's own limits, which its fill is given too.
  */
-export function describeLost(rows, id, { saved = true } = {}) {
-  const fill = `node src/bench.js --replay ${id} --holes`;
-  const kindOf = (r) => r.errorKind ?? errorKindOf(r.error) ?? "bench";
+export function describeLost(rows, id, { saved = true, maxCost = null, timeoutSec = null } = {}) {
+  const fill = fillCommand(id, { maxCost, timeoutSec });
+  const kindOf = rowErrorKind;
   const late = rows.filter((r) => r.error && kindOf(r) === "timeout" && r.errorSource !== "judge" && !/^judge \S/.test(r.error));
   const lost = rows.filter((r) => r.error && !late.includes(r) && ["transport", "timeout"].includes(kindOf(r)));
   const lines = lost.length ? [`${describeErrors(lost)} error row(s) are not the model's doing${saved ? ` — run them again with: ${fill}` : ""}`] : [];
@@ -144,10 +150,12 @@ export function describeLost(rows, id, { saved = true } = {}) {
     const how = [writing.length ? `${writing.length} while still writing` : "", silent.length ? `${silent.length} before a first token` : ""].filter(Boolean).join(", ");
     const next = [
       writing.length ? `see what one was writing with: node src/cli.js show ${id} --trial ${rows.indexOf(writing[0]) + 1}` : "",
-      writing.length < late.length ? `run them again under a longer limit (BENCH_TIMEOUT_MS; ARM_TIMEOUT_MS for a harness arm) with: ${fill}` : "",
+      writing.length < late.length ? `run them again under a longer limit with: ${fillCommand(id, { maxCost })} --timeout <seconds> (BENCH_TIMEOUT_MS, or ARM_TIMEOUT_MS for a harness arm, sets it for every run)` : "",
     ].filter(Boolean).join("; ");
     lines.push(`${late.length} trial(s) ran out of time${how ? ` (${how})` : ""}: no answer, so not in the correct %, but counted as a failure of the model's${saved ? ` — ${next}` : ""}`);
   }
+  const garbled = rows.filter((r) => r.error && kindOf(r) === "malformed").length;
+  if (garbled) lines.push(`${garbled} trial(s) ended in a tool call the server could not read: no answer, so not in the correct %, but counted as a failure of the model's${saved ? ` — asked again it may write the call well: ${fill}` : ""}`);
   return lines;
 }
 
@@ -232,10 +240,17 @@ export async function main(argv = process.argv.slice(2), { source = "cli", every
   // configured model; a run's is one named model.
   const modelParams = { ...(args.replayParams ?? {}), ...modelParamsFrom(args) };
   const clientSpec = args.clients ?? (everyClient && !clientsTyped ? null : [{ provider: args.provider ?? "openai", model: args.model ?? "gpt-4o-mini" }]);
+  // This run's time limit (--timeout), of a request for a model and of a trial for an arm. A replay
+  // that is given none runs under the limits its parent recorded, unless the environment sets one.
+  const timeoutMs = args.timeout ? Math.max(1, Math.round(args.timeout * 1000)) : null;
   let clients, unresolved;
   try {
-    clients = resolveClients(clientSpec, { modelParams });
-    unresolved = clientSpec ? describeUnresolved(unresolvedClients(clientSpec)) : [];
+    // A bare local provider is what its server lists now; one that cannot be read is a client that
+    // did not resolve, never a list of ids that may not be there.
+    const served = clientSpec ? await expandServed(clientSpec) : { spec: null, expanded: [], unread: [] };
+    if (!quiet) for (const e of served.expanded) console.log(`clients  ${e.spec} is ${e.models.length} model${e.models.length === 1 ? "" : "s"} on its server now: ${e.models.join(", ")}`);
+    clients = served.spec && !served.spec.length ? [] : resolveClients(served.spec, { modelParams, timeoutMs, limits: parentRun?.config?.limits ?? null });
+    unresolved = clientSpec ? describeUnresolved([...served.unread, ...unresolvedClients(served.spec)]) : [];
   } catch (err) {
     fail(err.message);
   }
@@ -249,6 +264,14 @@ export async function main(argv = process.argv.slice(2), { source = "cli", every
   for (const line of unresolved) console.error(`client not run — ${line}`);
   const requestedClients = clientSpec ? (Array.isArray(clientSpec) ? clientSpec : String(clientSpec).split(",")).map((s) => (typeof s === "string" ? s.trim() : `${s.provider}:${s.model}`)).filter(Boolean) : null;
   if (!clientSpec && !quiet) console.log(`clients  ${clients.map((c) => c.name).join(", ")}  (every configured model; name some with --clients)`);
+
+  const limits = limitsOf(clients);
+  if (!quiet) for (const line of describeLimits(limits)) console.log(`limit  ${line}`);
+
+  // A cost cap (--max-cost <amount>): no trial starts once the rows have cost it (prices.js). A model
+  // with no price would run past it unseen, so it is refused here, before anything is asked of it.
+  let cap = null;
+  if (args.maxCost) try { cap = costCapFor(args.maxCost, clients); } catch (err) { fail(err.message); }
 
   let judge = null;
   try { judge = resolveJudge(args.judge); } catch (err) { fail(err.message); }
@@ -371,13 +394,14 @@ export async function main(argv = process.argv.slice(2), { source = "cli", every
   const wModel = Math.max(...clients.map((c) => String(c.model ?? c.name).length));
 
   const thermalStart = thermalState();
-  const { rows, summary, skipped, instanceSeed, partial, down } = await runMatrix({
+  const { rows, summary, skipped, instanceSeed, partial, down, capped } = await runMatrix({
     sampleEnv: sampleEnvironment,
     // The same checks mid-run: an endpoint that stops answering is waited on, then given up on.
     checkClient,
     checkServer,
     breaker: args.endpointWaits?.length ? { waitsMs: args.endpointWaits.map((s) => Math.round(s * 1000)) } : {},
     only,
+    cap,
     pricing: pricingFor(),
     tasks: taskList,
     modes: modeList,
@@ -413,8 +437,10 @@ export async function main(argv = process.argv.slice(2), { source = "cli", every
   // The thermal record with what only this side can count: how many samples carried a reading at
   // all, and the highest thermal state — so "no pressure" is never said of trials nobody read.
   summary.thermal = thermalSummary(rows);
-  // The time box and the signal both abort; whichever came first names the ending.
-  if (timeBoxHit) interrupted = false;
+  // The time box and the signal both abort; whichever came first names the ending. The cap aborts
+  // nothing: it stops a run with no trial in flight, and what comes after that cuts nothing.
+  if (capped) timeBoxHit = false;
+  if (timeBoxHit || capped) interrupted = false;
   const completed = rows.filter((r) => !(r.error && r.reason === "cancelled")).length;
   // Interrupted before any trial finished: there is nothing to keep, and no empty run to explain.
   if (interrupted && !completed) {
@@ -424,15 +450,17 @@ export async function main(argv = process.argv.slice(2), { source = "cli", every
   }
   const notRun = skipped.filter((s) => s.why === "endpoint down").reduce((n, s) => n + s.trials, 0);
   const id = newRunId();
-  const fillHint = `node src/bench.js --replay ${id} --holes`;
-  const lost = describeLost(rows, id, { saved: !args.noSave }); // the trials that gave no answer: an outage's, and the model's own timeouts
+  const own = { maxCost: args.maxCost, timeoutSec: args.timeout };
+  const fillHint = fillCommand(id, own);
+  const lost = describeLost(rows, id, { saved: !args.noSave, ...own }); // the trials that gave no answer: an outage's, and the model's own timeouts
   const run = {
     id,
     createdAt: rows[0]?.startedAt ?? new Date().toISOString(),
     finishedAt: new Date().toISOString(),
     // "partial": an endpoint stopped answering and the trials that needed it were not run.
     // "cancelled": stopped by hand (the web launcher's word; its holes are fillable like any).
-    status: timeBoxHit ? "timeout" : interrupted ? "cancelled" : partial ? "partial" : "done",
+    // "budget": its cost cap allowed no further trial.
+    status: timeBoxHit ? "timeout" : capped ? "budget" : interrupted ? "cancelled" : partial ? "partial" : "done",
     source,
     // A fill is the parent's missing trials, not a second measurement of the ones it has.
     parent: parentRun ? { id: parentRun.id, kind: holes ? "fill" : "replay" } : null,
@@ -450,6 +478,10 @@ export async function main(argv = process.argv.slice(2), { source = "cli", every
       judge: judge?.name ?? null,
       suite: process.env.BENCH_SUITE ?? null,
       timeBoxMs,
+      // What each client ran under, whoever set it: a timeout in the rows is read against this.
+      limits,
+      ...(args.timeout ? { timeoutSec: args.timeout } : {}), // the flag itself: its fill is given it too
+      maxCost: args.maxCost ?? null,
       lineage: lineageOf(clients.map((c) => c.name)),
       endpoints: endpointsFor(clients.map((c) => c.name)),
     },
@@ -459,11 +491,14 @@ export async function main(argv = process.argv.slice(2), { source = "cli", every
       ...unresolved.map((line) => `client not run — ${line}`),
       ...describeSkipped(skipped),
       ...(timeBoxHit ? [`time box of ${args.timeBox} min reached: ${completed} of ${planned} trials completed`] : []),
+      ...(capped ? [`cost cap reached (${describeReached(cap)}): ${completed} of ${planned} trials completed${args.noSave ? "" : ` — run the rest with: ${fillHint}`}`] : []),
       ...(interrupted ? [`interrupted: ${completed} of ${planned} trials completed${args.noSave ? "" : ` — run the rest with: ${fillHint}`}`] : []),
       ...down.map((d) => `${d.key} stopped answering and did not come back (${d.note}): ${notRun} trial${notRun === 1 ? "" : "s"} not run`),
       ...lost,
     ],
     progress: { completed: rows.length, total: rows.length },
+    // Under a cap: what the rows cost, and how many of them gave no usage to price.
+    ...(cap ? { spent: cap.spent() } : {}),
     summary,
     rows,
   };
@@ -500,6 +535,8 @@ export async function main(argv = process.argv.slice(2), { source = "cli", every
     const d = summary.delta.overall;
     if (d) {
       console.log(`\nharness delta: ${d.noHarnessPct.toFixed(1)}% -> ${d.harnessPct.toFixed(1)}% (${d.deltaPp >= 0 ? "+" : ""}${d.deltaPp.toFixed(1)}pp)  [${describeSignificance(d)}]`);
+      const treated = describeTreated(summary.delta);
+      if (treated) console.log(`  ${treated}`);
     }
   }
   // `saved: results/runs/<id>.json` is the line a queue reads the run id from (queue.js), so it
@@ -508,8 +545,10 @@ export async function main(argv = process.argv.slice(2), { source = "cli", every
   const where = resolvePath(process.cwd(), "results") === resultsRoot() ? "" : `  (the results directory is ${resultsRoot()})`;
   if (!args.noSave) console.log(`\nsaved: results/runs/${run.id}.json${where}`);
   if (timeBoxHit) console.log(`\ntime box: ${args.timeBox} min reached — ${completed} of ${planned} trials completed${args.noSave ? "" : '; the run is saved as "timeout"'}`);
+  // Before "interrupted" and "partial": a queue reads what is left of the cap from it.
+  if (cap) console.log(`\n${describeCap(cap, { judge: judge?.name ?? null, cutShort: interrupted || partial, reached: capped ? `${completed} of ${planned} trials completed${args.noSave ? "" : `; the run is saved as "budget" — run the rest with: ${fillHint}`}` : null }).join("\n")}`);
   if (interrupted) console.log(`\ninterrupted: ${completed} of ${planned} trials completed${args.noSave ? "" : `; the run is saved as "cancelled" — run the rest with: ${fillHint}`}${gateSpec ? " (gates not evaluated)" : ""}`);
-  if (partial) console.log(`\npartial: ${down.map((d) => d.key).join(", ")} stopped answering — ${notRun} trial(s) were not run${args.noSave ? "" : '; the run is saved as "partial"'}`);
+  if (partial) console.log(`\npartial: ${down.map((d) => d.key).join(", ")} stopped answering — ${notRun} trial(s) were not run${args.noSave ? "" : `; the run is saved as "${run.status}"`}`);
   for (const line of lost) console.log(`\n${line}`);
   if (parentRun) console.log(`\n${holes ? describeFill(parentRun, run, holes) : describeReplay(parentRun, run)}`);
   if (run.gates) console.log(`\n${describeRunGates(run.gates)}`);

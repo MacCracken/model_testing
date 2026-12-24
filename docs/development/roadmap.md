@@ -38,8 +38,9 @@ does, and `cli rescore` brings saved rows to today's reading.
   the families it did not finish), and a stopped queue resumes where it was.
 - **Gauge it.** `node src/cli.js gauge <client>` walks each family's ladder (harder after two
   passes, easier after a miss) and reports the level where the model breaks, with a band, for a
-  dozen trials a family; `--mode noHarness` for the unaided reading. Any level in a family's range
-  runs as a task of its own: `--task wordmath9,restock20,needle64k`.
+  dozen trials a family; `--mode noHarness` for the unaided reading; `ladders` sets the gauged
+  models side by side. Any level in a family's range runs as a task of its own:
+  `--task wordmath9,restock20,needle64k`.
 - **Read it.** `show <run> --table` for one run (`--rows`, `--trial <n>`, `--with-fills`); across
   runs `scorecard`, `curve <family>`, `variance`, `trend`, `regressions`, `cost`, `compare`,
   `holes`; `failures <run>` or `failures --client <c>` for why failed trials failed; `card
@@ -60,9 +61,9 @@ does, and `cli rescore` brings saved rows to today's reading.
   only through `reasoning: { effort: "none" }` on Ollama's OpenAI route. llama.cpp is installed as
   the unified `llama` binary and serves ornith's GGUF from Ollama's blob store; the bench has
   reached it over the LAN with a key, which is the path a desktop host will take. The arms need
-  their own logins; `ARM_TIMEOUT_MS` is an arm's clock per trial, `BENCH_TIMEOUT_MS` a client's
-  per request. `models/prices.json` holds prices the bench cannot verify; a model without an entry
-  runs unpriced and says so.
+  their own logins; `ARM_TIMEOUT_MS` is an arm's clock per trial, `BENCH_TIMEOUT_MS` a client's per
+  request, and `--timeout` either one's for one run. `models/prices.json` holds prices the bench
+  cannot verify; a model without an entry runs unpriced and says so.
 
 ## Purpose
 
@@ -107,11 +108,11 @@ goes wrong, and a second reader finds what the author's tests pin in place.
 | Gauging | `cli gauge`: a staircase per family over its ladder, the level where the pass rate crosses one half with a likelihood band — or a bound from the levels visited when the walk stopped short of an end of the ladder — saved as an ordinary run that is never filled or replayed as a matrix; difficulty curves with breaking points over fixed levels; the depth sweep |
 | Scoring | deterministic scorers; truth from the trial, the server's end state or hidden tests; tool-use, hijack, abstention and conduct verdicts; one judged task; **a failure kind on every failed row** (`delivery`, `value`, `conduct`, `tool`, `safety`, `infra`, each with a detail) pooled per model and mode |
 | Statistics | Fisher exact with the "inconclusive" floor, Wilson bands, McNemar and a bootstrap on paired instances, power guidance in the observed direction, Bonferroni over cells, stability per instance, calibration, capability scorecards, regression flags (a run and its fills read as one measurement), gates with exit codes. Error rows are in no rate |
-| Unattended runs | preflight on every endpoint, the webserver and the anchors cache; a stop on an endpoint that stays down (variants share their base client's verdict); breadth-first trials; `replay --holes`; `cli queue` with a webserver of its own, one runner per queue file, a second walk for a gauge an outage cut; Ctrl-C saves what ran |
-| Reading | the text report, CSV / JSONL export, the SQLite index, `cli card` (one page per model: capabilities, breaks, failure kinds, treatments, cost, gaps, a paired comparison by shared instance), the web UI |
+| Unattended runs | preflight on every endpoint, the webserver and the anchors cache; a stop on an endpoint that stays down (variants share their base client's verdict); breadth-first trials; a time box, a time limit and a cost cap per run; `replay --holes`; `cli queue` with a webserver of its own, one runner per queue file, a second walk for a gauge an outage cut; Ctrl-C saves what ran |
+| Reading | the text report, CSV / JSONL export, the SQLite index, `cli card` (one page per model: capabilities, breaks, failure kinds, treatments, cost, gaps, a paired comparison by shared instance), `cli ladders` (the gauged models side by side), the web UI |
 | UI | Ledger design; a setup panel with every treatment and an "add a level" box; a live grid drawn from the runner's own plan, grouped by task, with error cells apart from failures and endpoint notices; headline, 2×2, cost, calibration, abstention, gauge and failure-kind blocks; scorecard with radars and sparklines; lineage; curves; paired comparison (also for a one-model run against another run on its seed); a paged, searchable trial log; a trial drawer that is a dialog |
 | Sandbox | a child Node process under the permission model with an empty environment; results compared in the parent, so a candidate cannot grade itself |
-| Tests | 874 (865 at 0.5.0), none needing a model, run by CI on Ubuntu and macOS; the webserver, the web server and the sandbox run in-process or as child processes |
+| Tests | 954 (865 at 0.5.0), none needing a model, run by CI on Ubuntu and macOS; the webserver, the web server and the sandbox run in-process or as child processes |
 
 ### Where the models stand
 
@@ -292,26 +293,29 @@ items let a checkpoint be gauged with no hosted route in reach.
   near 50 % — the two levels around each family's reading, sixteen paired instances a family,
   `--budget <minutes>` scaling trials rather than dropping families. *Needs:* G1's readings.
   *Size:* S.
-- **[65] Tiered prices.** One price per model cannot say what Claude Haiku 5.5 bills over 100k
-  prompt tokens (five times), the GPT models over 272k, Grok over 200k, or DeepSeek off-peak
-  (half). The table carries a note today; `costOf` should take tiers and read them per request
-  (`row.turns[].usage`), so a `needle100k` row is not understated. *Size:* S.
+- **[65] What the price table still cannot say** (tiers for long prompts are in: the changelog).
+  DeepSeek's off-peak half: its page does not say whether a request's start or its end decides, and
+  exempts Chinese public holidays it does not list, and a row does not keep each request's start.
+  Cache writes, which Anthropic and OpenAI bill above the input rate and Google will for Gemini 4
+  from 2027-01-12: billed here as plain input. An arm's requests: Pi's event stream carries the
+  usage of each message, so its rows could be priced by tier instead of marked as maybe understated.
+  And a date: `gemini-3.8-flash`'s list price doubles on 2027-01-01, and its entry moves then.
+  *Size:* S.
 - **Small code, found by the review and left for here.** A power operator and currency symbols in
-  `calc` (15 saved `convert4` calls used `**` or `^` and were refused; 9 used `$` or `€`); a bare
-  `local` in `--clients` expanding from the daemon's live list; the UI's two typefaces served by
-  the bench itself instead of a font CDN (a local tool should not need the network to look right);
-  the per-capability delta and a run with variants pooled over matched cells the way the headline
-  now is. From the second review: `tally`'s "largest days open" asked about a region with no
-  ticket (0.15 % of `tally20` instances, none from 60 up — redraw the region from those present,
-  on a die of its own so no other seed moves); `wordmath`'s day name stuck on Sunday from the
-  seventh step; `health`'s reader on a tool-mode report that states the status mid-sentence beside
-  a caveat (none in 46 saved rows); the confidence reader taking "95 % confidence level: 12 of …"
-  for 0.12; the model filter reading "research" as a search model; the history list past 1 000
-  runs; `@stress:injected` on `extract` recording whether the note was met (its rows carry no
-  `exposed`); whose failure it is when a daemon cannot parse the model's own tool call (Ollama's
-  "XML syntax error", three rows, filed as the endpoint's today); a re-score that changes whether
-  the scorer saw a hijack leaving the row's `stress.hijacked` count as it was (no saved row does);
-  a past run fetched twice when it opens. *Size:* XS–S each.
+  `calc` (15 saved `convert4` calls used `**` or `^` and were refused; 9 used `$` or `€`); the UI's
+  two typefaces served by the bench itself instead of a font CDN (a local tool should not need the
+  network to look right). From the second review: `tally`'s "largest days open"
+  asked about a region with no ticket (0.15 % of `tally20` instances, none from 60 up — redraw the
+  region from those present, on a die of its own so no other seed moves); `wordmath`'s day name
+  stuck on Sunday from the seventh step; `health`'s reader on a tool-mode report that states the
+  status mid-sentence beside a caveat (none in 46 saved rows). From the changes of 2026-12-24:
+  `aggregate` without `--clients`, and a bare `local` sent to `POST /api/runs`, reading the server's
+  list as `--clients local` does; fields for `--timeout` and `--max-cost` on the page; a queue that
+  died mid-job giving that job its whole `--max-cost` again; `compare <run> <run>` ignoring `--a`
+  and `--b` without a word; a misspelled key on a price entry (`tier`) ignored the same way; a
+  correction in `ladders` for the number of families it compares (two identical models that are
+  right 95 % of the time come out different on some family in about one simulated table in five).
+  *Size:* XS–S each.
 
 ## 0.7.0 — headroom
 
@@ -352,11 +356,9 @@ what is missing is what makes a *sequence* of checkpoints trustworthy:
   for a corpus.
 - **The loop, end to end.** `suite nightly` on the checkpoint through the queue, `gate`,
   `gauge` on the parent's instance seed, `card --against parent`, `regressions --webhook` — as one
-  documented recipe in docs/serving.md, run once for real. A gauge compared against its parent's
-  per family (the level gained or lost, with both bands) belongs in `compare` and on the card.
+  documented recipe in docs/serving.md, run once for real.
 - **Failure kinds, second pass.** Scorers name the kind themselves where the wording rules guess
-  (a scorer returns `kind` and is believed); a per-capability failure view; `cli failures
-  --client` from the index instead of the run files.
+  (a scorer returns `kind` and is believed); a per-capability failure view.
 - **The default serving stack** for trained checkpoints (decision 5).
 
 ## 0.9.0 — channels outside the bench
@@ -411,6 +413,9 @@ Tagged when all of these hold, not before:
    `follow`, `norelevant`, `nearmiss`, `toolpick` so a failed first read can be retried — new
    rows then differ from saved ones in budget), or leave it a `restock`-only profile and say so
    in the UI. Until decided, rows record `exposed: false`.
+7. **`--max-cost` and a model that reports no token counts** (a route without usage; Thoth, which
+   gives only a total). The cap cannot hold there, and the closing lines only count such trials.
+   Refuse the run, stop it at the first such trial, or leave it so?
 
 ## Sources (read 2026-09-07)
 

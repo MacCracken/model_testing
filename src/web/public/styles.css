@@ -424,6 +424,7 @@ body.setup-collapsed .setup-rail {
    reset here so cost, calibration and abstention read at the table's size. */
 .costview .num { font-family: var(--mono); font-size: 11.5px; line-height: 1.35; letter-spacing: 0; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .costview .faint { color: var(--ink-3); }
+.costview .sub { white-space: normal; }
 .radars { display: flex; flex-wrap: wrap; gap: 8px 24px; margin-bottom: 14px; }
 .radars .radar-card { display: flex; flex-direction: column; align-items: center; gap: 2px; font-size: 11px; color: var(--ink-3); }
 .radars .radar-card .who { font-weight: 500; color: var(--ink-2); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -478,6 +479,12 @@ body.setup-collapsed .setup-rail {
 .asks { padding-top: 10px; font-size: 10.5px; line-height: 1.4; color: var(--ink-3); max-width: 100ch; }
 .asks:empty { display: none; }
 .gauge .n { font-variant-numeric: tabular-nums; color: var(--ink-2); white-space: nowrap; }
+/* The other gauged models on this run's ladders: a column each, the verdict under the reading. */
+.beside { padding: 2px 0 12px; border-top: 1px solid var(--line-soft); margin-top: 12px; }
+.beside .costview { margin-top: 8px; overflow-x: auto; }
+.beside .costview .mh { text-transform: none; letter-spacing: 0; }
+.beside small { display: block; font: 400 10.5px/1.4 var(--mono); color: var(--ink-3); white-space: normal; }
+.beside small.told { color: var(--accent); }
 /* Under the walks, in place of a replay: the command that walks the gauge again. */
 .again { display: flex; flex-direction: column; gap: 6px; padding-top: 12px; border-top: 1px solid var(--line-soft); font-size: 10.5px; color: var(--ink-3); }
 .again .cmd { display: flex; align-items: baseline; gap: 12px; min-width: 0; }

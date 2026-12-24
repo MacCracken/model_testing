@@ -174,6 +174,7 @@ async function main() {
       // The code the run was made with; "+dirty" when the checkout had uncommitted changes.
       const commit = describeCommit(run.versions) ? ` · ${describeCommit(run.versions)}` : "";
       console.log(`run ${run.id} · ${run.source} · ${run.status} · ${run.config.clients.join(", ")} · ${run.rows.length} rows${lineage}${rescored}${gated}${commit}`);
+      for (const line of (await import("./report.js")).runLimitLines(run)) console.log(line);
       if (merged.filledFrom.length) {
         console.log(args.withFills
           ? `read with its fill${merged.filledFrom.length === 1 ? "" : "s"} ${merged.filledFrom.join(", ")}: ${merged.filled} trial(s) scored by ${merged.filledFrom.length === 1 ? "it" : "them"} (the run file itself is unchanged)`
@@ -296,9 +297,13 @@ async function main() {
       const cell = (m) => (m ? `${String(m.correct).padStart(3)}/${String(m.runs).padEnd(4)} ${m.correctPct.toFixed(0).padStart(3)}%  [${(m.wilson.low * 100).toFixed(0)}–${(m.wilson.high * 100).toFixed(0)}]`.padEnd(24) : "—".padEnd(24));
       console.log(`${"capability".padEnd(22)} ${"harness".padEnd(24)} ${"raw (no harness)".padEnd(24)} ${"delta".padEnd(14)} tasks`);
       for (const [cap, st] of Object.entries(card).sort((a, b) => (b[1].byMode.harness?.correctPct ?? -1) - (a[1].byMode.harness?.correctPct ?? -1))) {
-        console.log(`${cap.padEnd(22)} ${cell(st.byMode.harness)} ${cell(st.byMode.noHarness)} ${(st.delta ? `${st.delta.deltaPp >= 0 ? "+" : ""}${st.delta.deltaPp.toFixed(0)}pp ${st.delta.significant ? "*" : ""}` : "—").padEnd(14)} ${st.tasks.join(",")}`);
+        console.log(`${cap.padEnd(22)} ${cell(st.byMode.harness)} ${cell(st.byMode.noHarness)} ${(st.delta ? `${st.delta.deltaPp >= 0 ? "+" : ""}${st.delta.deltaPp.toFixed(0)}pp ${st.delta.significant ? "*" : ""}${st.unmatched.noHarness || st.unmatched.harness ? "†" : ""}` : "—").padEnd(14)} ${st.tasks.join(",")}`);
       }
-      console.log("\nbands are 95% Wilson intervals; * = Fisher p < 0.05 for the harness delta");
+      // Pooled over every saved run, most capabilities hold a task run in one mode only (the levels a
+      // gauge walked, a run of the harness alone): the rates count it and the gap cannot.
+      const left = Object.values(card).filter((st) => st.delta && (st.unmatched.noHarness || st.unmatched.harness));
+      if (left.length) console.log("\n† the delta is over the tasks scored in both modes; the rates beside it hold others as well");
+      console.log(`${left.length ? "" : "\n"}bands are 95% Wilson intervals; * = Fisher p < 0.05 for the harness delta`);
       break;
     }
 
@@ -454,39 +459,40 @@ async function main() {
     }
 
     // Cost in currency: a saved run's correctness × cost × latency view (rows priced on the run's
-    // day; --reprice prices unpriced rows from today's table for the view only).
+    // day; --reprice, for the view only, prices unpriced rows from today's table and puts right a
+    // row whose rounds say more than its cost read: cached input, a long prompt's own rate).
     case "cost": {
       const args = parseArgs(rest, { command: "cost", allow: ["reprice", "json"], positionals: 1 });
       const id = args._[0];
       if (!id) { console.error("usage: node src/cli.js cost <run-id> [--reprice] [--json]"); process.exit(1); }
       const { loadRun } = await import("./results.js");
       const { summarize } = await import("./runner.js");
-      const { pricingFor, repricedCost, loadPrices, fmtUsd } = await import("./prices.js");
+      const { pricingFor, repricedCost, loadPrices, fmtUsd, describeUnderstated } = await import("./prices.js");
       const run = loadRun(id);
       if (!run) { console.error(`unknown run ${id}`); process.exit(1); }
       let rows = run.rows ?? [];
-      let repriced = 0, rebuilt = 0;
+      let repriced = 0, rebuilt = 0, tiered = 0;
       if (args.reprice) {
         const price = pricingFor();
         rows = rows.map((r) => {
           // A tool-loop row saved with the summed usage lost its cached-input detail; its rounds
           // kept it, so the row is priced again at the cached rate. A view: the file is not written.
           const fixed = repricedCost(r);
-          if (fixed) { rebuilt++; return { ...r, usage: fixed.usage, cost: fixed.cost }; }
+          if (fixed) { if (fixed.rebuilt) rebuilt++; if (fixed.tiered) tiered++; return { ...r, usage: fixed.usage, cost: fixed.cost }; }
           if (r.cost || r.error) return r;
-          const c = price({ name: r.client, model: r.model }, r.usage, { model: r.model });
+          const c = price({ name: r.client, model: r.model }, r.usage, { model: r.model, row: r });
           if (c) repriced++;
           return c ? { ...r, cost: c } : r;
         });
       }
       const view = summarize(rows).cost;
-      if (args.json) { console.log(JSON.stringify({ run: id, repriced, rebuilt, table: loadPrices().file, cost: view }, null, 2)); break; }
-      const notes = [repriced ? `${repriced} rows priced now from ${loadPrices().file}` : "", rebuilt ? `${rebuilt} tool-loop rows priced again with the cached input their rounds recorded` : ""].filter(Boolean);
+      if (args.json) { console.log(JSON.stringify({ run: id, repriced, rebuilt, tiered, table: loadPrices().file, cost: view }, null, 2)); break; }
+      const notes = [repriced ? `${repriced} rows priced now from ${loadPrices().file}` : "", rebuilt ? `${rebuilt} tool-loop rows priced again with the cached input their rounds recorded` : "", tiered ? `${tiered} rows priced again at the long-prompt rate the table did not hold on their day` : ""].filter(Boolean);
       console.log(`${id} — correctness × cost × latency${notes.length ? ` (${notes.join("; ")})` : ""}\n`);
       const wModel = Math.max(34, ...view.map((c) => c.client.length));
       console.log(`${"model".padEnd(wModel)} ${"mode".padEnd(11)} ${"correct".padEnd(14)} ${"total".padEnd(10)} ${"per trial".padEnd(11)} ${"per correct".padEnd(12)} ${"p50".padEnd(9)} tokens`);
       const showReasoning = view.some((c) => c.reasoningCharsMean > 0);
-      for (const c of view) console.log(`${c.client.padEnd(wModel)} ${c.mode.padEnd(11)} ${`${c.correct}/${c.runs} ${c.correctPct.toFixed(0)}%`.padEnd(14)} ${(c.priced ? fmtUsd(c.costUsd) : "no price").padEnd(10)} ${(c.priced ? fmtUsd(c.costPerTrialUsd) : "—").padEnd(11)} ${(c.priced ? fmtUsd(c.costPerCorrectUsd) : "—").padEnd(12)} ${`${c.latencyP50Ms}ms`.padEnd(9)} ${c.totalTokens}${c.unpriced ? `  (${c.unpriced} unpriced)` : ""}${showReasoning && c.reasoningCharsMean !== null ? `  reasoning ${c.reasoningCharsMean} chars` : ""}`);
+      for (const c of view) console.log(`${c.client.padEnd(wModel)} ${c.mode.padEnd(11)} ${`${c.correct}/${c.runs} ${c.correctPct.toFixed(0)}%`.padEnd(14)} ${(c.priced ? fmtUsd(c.costUsd) : "no price").padEnd(10)} ${(c.priced ? fmtUsd(c.costPerTrialUsd) : "—").padEnd(11)} ${(c.priced ? fmtUsd(c.costPerCorrectUsd) : "—").padEnd(12)} ${`${c.latencyP50Ms}ms`.padEnd(9)} ${c.totalTokens}${c.unpriced ? `  (${c.unpriced} unpriced)` : ""}${describeUnderstated(c.understated)}${showReasoning && c.reasoningCharsMean !== null ? `  reasoning ${c.reasoningCharsMean} chars` : ""}`);
       const total = view.reduce((a, c) => a + (c.costUsd ?? 0), 0);
       console.log(`\ntotal ${fmtUsd(total)} over ${view.reduce((a, c) => a + c.priced, 0)} priced trial(s); prices: ${loadPrices().file} (check them against the provider's list — the bench cannot)`);
       break;
@@ -567,7 +573,7 @@ async function main() {
       const { SUITES, suiteArgs } = await import("./suites.js");
       const name = rest[0];
       const usage = () => {
-        console.error(`usage: node src/cli.js suite <${Object.keys(SUITES).join("|")}> --clients <c1,c2> [--instance-seed N] [--judge …]`);
+        console.error(`usage: node src/cli.js suite <${Object.keys(SUITES).join("|")}> --clients <c1,c2> [--instance-seed N] [--timeout <seconds>] [--max-cost <amount>] [--judge …]`);
         for (const [k, s] of Object.entries(SUITES)) console.error(`  ${k.padEnd(9)} ${s.description}`);
         process.exit(1);
       };
@@ -589,14 +595,38 @@ async function main() {
       args.mode = modeOrFail(args.mode);
       const { loadRun } = await import("./results.js");
       const { compareRows, describePaired, describeSetAside } = await import("./runner.js");
+      const { newestReadings, ladderTable, describeLadders } = await import("./gauge.js");
+      const { gaugeOf, parentSide } = await import("./cli-extra.js");
       const [runA, runB] = args._;
-      if (!runA) { console.error("usage: node src/cli.js compare <run-id> --a <client> --b <client> [--mode harness]\n       node src/cli.js compare <run-id-A> <run-id-B> [--mode harness]   # same instance seed"); process.exit(1); }
+      if (!runA) { console.error("usage: node src/cli.js compare <run-id> --a <client> --b <client> [--mode harness]\n       node src/cli.js compare <run-id-A> <run-id-B> [--mode harness]   # same instance seed; two gauge runs: where each breaks, family by family, above the paired trials\n       node src/cli.js compare <gauge-run-id> --parent                   # a checkpoint's gauge against its lineage parent's"); process.exit(1); }
+      if (runB && args.parent) die("--parent takes one run: compare <run-id> --a <checkpoint> --parent, or compare <gauge-run-id> --parent");
       const A = loadRun(runA); if (!A) { console.error(`unknown run ${runA}`); process.exit(1); }
       let rowsA, rowsB, labelA, labelB;
-      if (runB) {
+      // Gauge runs: each side's readings, family by family, and whether their trials are of the same instances.
+      let ladders = null, apart = false;
+      const sideOf = (run) => {
+        if (args.mode && args.mode !== run.gauge.mode) die(`${run.id} is a ${run.gauge.mode} gauge: it has no ${args.mode} reading`);
+        return newestReadings([gaugeOf(run)]);
+      };
+      const about = (run) => `${run.id} · ${run.gauge.client} · ${run.gauge.mode} · instances #${run.gauge.instanceSeed}`;
+      if (!runB && args.parent && A.gauge) {
+        const client = A.gauge.client;
+        if (args.b || (args.a && args.a !== client)) die(`${runA} is a gauge of ${client}: compare it with its parent as compare ${runA} --parent`);
+        const { parentOf } = await import("./lineage.js");
+        const parent = parentOf(client);
+        if (!parent) die(`no parent recorded for ${client} in the lineage file`);
+        const theirs = parentSide(A, parent);
+        if (!theirs.readings) die(`no saved ${A.gauge.mode} gauge of ${parent}, the parent of ${client}, has a reading for the families of ${runA} — walk it on the same instances with: ${theirs.command}`);
+        ladders = [theirs.readings, sideOf(A)];
+        rowsA = theirs.rows; rowsB = A.rows; labelA = `${parent} · ${A.gauge.mode} · the newest finished gauge of each family`; labelB = about(A);
+        apart = !rowsA.length;
+      } else if (runB) {
         const B = loadRun(runB); if (!B) { console.error(`unknown run ${runB}`); process.exit(1); }
-        if (A.config?.instanceSeed !== B.config?.instanceSeed) console.log(`note: instance seeds differ (${A.config?.instanceSeed} vs ${B.config?.instanceSeed}) — generated tasks are not the same problems`);
-        rowsA = A.rows; rowsB = B.rows; labelA = runA; labelB = runB;
+        if (A.gauge && B.gauge) {
+          ladders = [sideOf(A), sideOf(B)];
+          apart = A.gauge.instanceSeed !== B.gauge.instanceSeed;
+        } else if (A.config?.instanceSeed !== B.config?.instanceSeed) console.log(`note: instance seeds differ (${A.config?.instanceSeed} vs ${B.config?.instanceSeed}) — generated tasks are not the same problems`);
+        rowsA = A.rows; rowsB = B.rows; labelA = ladders ? about(A) : runA; labelB = ladders ? about(B) : runB;
       } else {
         // --parent: compare a checkpoint against the parent its lineage entry names.
         if (args.parent && args.a && !args.b) {
@@ -608,10 +638,16 @@ async function main() {
         if (!args.a || !args.b) { console.error("compare within a run needs --a <client> --b <client> (or --a <checkpoint> --parent)"); process.exit(1); }
         rowsA = A.rows.filter((r) => r.client === args.a); rowsB = A.rows.filter((r) => r.client === args.b); labelA = args.a; labelB = args.b;
       }
+      // Where each breaks comes first: two walks spend their trials at different levels, so the
+      // trials they share — paired below — are the overlap of two walks, not the comparison.
+      if (ladders) {
+        console.log(`A = ${labelA}\nB = ${labelB}\n\n${describeLadders(ladderTable([{ name: "A", readings: ladders[0] }, { name: "B", readings: ladders[1] }]), { beside: true })}\n`);
+        if (apart) { console.log("no paired trials: the two sides were gauged on different instances, so no trial of one is a trial of the other — the readings above are the comparison"); break; }
+      }
       const c = compareRows(rowsA, rowsB, { mode: args.mode ?? null });
       // An error row is no answer: a pair with one on either side is set aside and counted, never a discordant pair.
       const aside = describeSetAside(c);
-      console.log(`A = ${labelA}\nB = ${labelB}\n${c.pairs} paired trials${args.mode ? ` in ${args.mode}` : ""} (${c.unpairedA} A-only, ${c.unpairedB} B-only)${aside ? `\n${aside}` : ""}\n`);
+      console.log(`${ladders ? "" : `A = ${labelA}\nB = ${labelB}\n`}${c.pairs} paired trials${args.mode ? ` in ${args.mode}` : ""} (${c.unpairedA} A-only, ${c.unpairedB} B-only)${aside ? `\n${aside}` : ""}\n`);
       if (!c.pairs) { console.log(c.setAside ? "nothing pairs — every trial both sides ran is an error row on one of them" : `nothing pairs — a pair needs the same task, mode and trial index on both sides${args.mode ? "" : " (two runs in different modes share none)"}`); break; }
       const wTask = Math.max(12, ...Object.keys(c.byTask).map((t) => t.length));
       console.log(`${"task".padEnd(wTask)} ${"A".padEnd(7)} ${"B".padEnd(7)} both  A-only  B-only  neither  McNemar`);
@@ -624,7 +660,7 @@ async function main() {
     // parented to it (any of them overridable), then the paired comparison against the parent.
     case "replay": {
       const id = rest[0];
-      if (!id || id.startsWith("--")) { console.error("usage: node src/cli.js replay <run-id> [--holes] [--clients c1,c2] [--task t1,t2] [--modes m1,m2] [--count N] [--parallel N] [--judge …] [--no-save] [--json]"); process.exit(1); }
+      if (!id || id.startsWith("--")) { console.error("usage: node src/cli.js replay <run-id> [--holes] [--clients c1,c2] [--task t1,t2] [--modes m1,m2] [--count N] [--parallel N] [--timeout <seconds>] [--max-cost <amount>] [--judge …] [--no-save] [--json]"); process.exit(1); }
       await (await import("./bench.js")).run(["--replay", id, ...rest.slice(1)]);
       break;
     }
@@ -659,7 +695,7 @@ async function main() {
     case "holes": {
       const args = parseArgs(rest, { command: "holes", allow: ["min", "mode", "client", "task", "json", "since", "fill"], positionals: 0 });
       const { indexRuns, rawQuery } = await import("./store.js");
-      const { coverage, coverageTable, holesOf, stillOpen, describeHoles, gaugeCommandOf } = await import("./holes.js");
+      const { coverage, coverageTable, holesOf, stillOpen, describeHoles, gaugeCommandOf, fillCommand } = await import("./holes.js");
       const { unfinishedFamilies } = await import("./gauge.js");
       const { planMatrix } = await import("./runner.js");
       const { tasks: allTasks } = await import("./tasks/registry.js");
@@ -696,7 +732,7 @@ async function main() {
       // A fill has a judge when its parent names one or BENCH_JUDGE does (bench's own rule); without
       // one a judged task plans no trial — here as there, so what is listed is what a fill can run.
       const envJudge = !!envValue("BENCH_JUDGE");
-      const ids = rawQuery(`select distinct t.run_id as id from trials t join runs r on r.id = t.run_id where t.client in (${clients.map((c) => `'${q(c)}'`).join(",")}) and ((t.error is not null and t.error_kind != 'request') or r.status in ('timeout', 'partial', 'cancelled', 'interrupted'))${args.since ? ` and r.created_at >= '${q(args.since)}'` : ""} order by id`).map((r) => r.id);
+      const ids = rawQuery(`select distinct t.run_id as id from trials t join runs r on r.id = t.run_id where t.client in (${clients.map((c) => `'${q(c)}'`).join(",")}) and ((t.error is not null and t.error_kind != 'request') or r.status in ('timeout', 'budget', 'partial', 'cancelled', 'interrupted'))${args.since ? ` and r.created_at >= '${q(args.since)}'` : ""} order by id`).map((r) => r.id);
       // The same instance scored anywhere — a fill, a replay of those tasks, a later run on the same
       // seed — closes a hole.
       const { scoredInstances, instanceKey } = await import("./store.js");
@@ -735,7 +771,7 @@ async function main() {
         // Narrowed like the table above: the clients shown, and the tasks and modes asked for.
         const mine = holesOf(run, { cells: plan.cells }).filter((h) => clients.includes(h.client) && (!args.task || taskNames.includes(h.task)) && (!args.mode || modes.includes(h.mode)));
         const holes = stillOpen(mine, run, scoredAnywhere, instanceKey);
-        if (holes.length) withHoles.push({ id, holes, status: run.status, fills: filled.has(id) });
+        if (holes.length) withHoles.push({ id, holes, status: run.status, fills: filled.has(id), maxCost: run.config.maxCost ?? null, timeoutSec: run.config.timeoutSec ?? null });
       }
       if (args.json) { console.log(JSON.stringify({ min, clients, cells, never, short, withHoles, walks }, null, 2)); break; }
       console.log(`open: ${never.length} cell(s) never run, ${short.length} under ${min} scored trials, ${withHoles.length} saved run(s) with holes of their own${walks.length ? `, ${walks.length} gauge walk(s) cut short` : ""}`);
@@ -743,7 +779,7 @@ async function main() {
       for (const w of walks) console.log(`  ${w.id}  ${String(w.status).padEnd(8)} a gauge walk${w.unfinished.length ? ` that did not finish ${w.unfinished.join(", ")}` : ""}: walked again, not filled`);
       if (args.fill) {
         console.log("\n# a saved run's holes, on the same instances:");
-        for (const w of withHoles.filter((x) => !x.fills)) console.log(`node src/bench.js --replay ${w.id} --holes`);
+        for (const w of withHoles.filter((x) => !x.fills)) console.log(fillCommand(w.id, w));
         if (walks.length) console.log("\n# a gauge cut short is walked again — the families it did not finish, on its instance seed:");
         for (const w of walks) console.log(w.command);
         const seed = rawQuery("select instance_seed as s, count(*) as n from runs where instance_seed is not null group by instance_seed order by n desc limit 1")[0]?.s ?? 2026;
@@ -867,6 +903,11 @@ async function main() {
       process.exitCode = await (await import("./cli-extra.js")).cardCommand(rest);
       break;
 
+    // Several gauged models on the same ladders, side by side, the others against the first.
+    case "ladders":
+      process.exitCode = await (await import("./cli-extra.js")).laddersCommand(rest);
+      break;
+
     // Why failed trials failed, by kind — for one run, or over every saved run of a model.
     case "failures":
       process.exitCode = await (await import("./cli-extra.js")).failuresCommand(rest);
@@ -902,7 +943,8 @@ async function main() {
       console.log("  node src/cli.js compact --older-than <days> [--yes]  # strip prompts/transcripts from old runs");
       console.log("  node src/cli.js scorecard <client> [--since D] [--svg <file>]   # capability scorecard pooled over the index; --svg writes the radar");
       console.log("  node src/cli.js scorecard --family <family> [--mode] # a lineage family's checkpoints side by side, per capability");
-      console.log("  node src/cli.js compare <run> --a <c1> --b <c2> | compare <runA> <runB>   # paired comparison (McNemar)");
+      console.log("  node src/cli.js compare <run> --a <c1> --b <c2> | compare <runA> <runB>   # paired comparison (McNemar); two gauge runs: where each breaks, first");
+      console.log("  node src/cli.js compare <gauge-run> --parent          # a checkpoint's gauge against its lineage parent's, family by family");
       console.log("  node src/cli.js models [--graph]                      # the lineage registry and what the index holds per checkpoint (--graph: as a tree with rates)");
       console.log("  node src/cli.js anchors fetch [all|gsm8k,ifeval,bfclsimple,bfclmultiple] | anchors list | anchors <client>   # public sets as anchors, next to the own tasks");
       console.log("  node src/cli.js cost <run-id> [--reprice]            # correctness × cost × latency per model and mode (models/prices.json)");
@@ -911,13 +953,16 @@ async function main() {
       console.log("  node src/cli.js variance --client <c> [--by temperature] [--over-time]   # agreement and flakiness per instance under each setting, or per run");
       console.log("  node src/cli.js regressions [--client <c>] [--json|--format md] [--out <file>] [--webhook <url>] [--fail]   # latest run vs earlier runs, and checkpoint vs parent; delivered to a file or a webhook");
       console.log("  node src/cli.js suite smoke|standard|full --clients … # preset runs for a fresh checkpoint");
-      console.log("  node src/cli.js gauge <client> [--families a,b] [--mode harness] [--trials 16] [--budget <min>] [--instance-seed N] | gauge --list   # the level where a model breaks, per family: a staircase over the family's ladder");
+      console.log("  node src/cli.js gauge <client> [--families a,b] [--mode harness] [--trials 16] [--budget <min>] [--timeout <s>] [--max-cost <amount>] [--instance-seed N] | gauge --list   # the level where a model breaks, per family: a staircase over the family's ladder");
+      console.log("  node src/cli.js ladders [<client> …] [--mode harness] [--families a,b] [--json]   # the gauged models side by side, a row per family, the others against the first");
       console.log("  node src/cli.js queue add <a bench line> | add --file jobs.txt | run [--sut [port]] | status | stop | clear | retry <id>   # jobs one at a time per endpoint; a refused run waits, a partial one gets a second pass, one cut before its first trial goes back in line");
       console.log("  node src/cli.js card <client> [--against <client|parent>] [--mode harness] [--out card.md|card.html]   # everything the saved runs say about one model, on one page");
       console.log("  node src/cli.js failures <run-id> [--client c] | failures --client <a,b> [--mode m] [--task t]   # why failed trials failed: delivery, value, conduct, tool, safety (infra apart)");
       console.log("      a task is a registered name or any level in a family's range: --task wordmath9,restock20,needle64k (gauge --list shows the ranges)");
       console.log("  node src/cli.js serve [--port 4000] [--host 127.0.0.1] [--open]");
       console.log("  node src/cli.js bench --task <name|all> --modes noHarness,harness,schemaOnly,toolOnly --clients <p:model,...> [--count N] [--temperature T] [--seed S] [--effort none|low|medium|high] [--model-param k=v]... [--skip-missing] [--json]");
+      console.log("      --timeout <seconds>: this run's limit, of one request for a model and of one trial for a harness arm; --max-cost <amount>: start no trial past that cost at the prices of models/prices.json (both on bench, aggregate, replay, suite and gauge)");
+      console.log("      a bare local provider (--clients local) is every model its server lists now");
       console.log("      flags are written \"--flag value\"; an unknown flag, a --flag=value or a flag without its value is an error. Ctrl-C saves the completed trials as a \"cancelled\" run (replay <run> --holes runs the rest)");
       console.log("  node src/cli.js aggregate [--tasks <name,...>] [--modes ...] [--clients ...] [--count N]");
       process.exit(cmd ? 1 : 0);

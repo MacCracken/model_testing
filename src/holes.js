@@ -2,22 +2,22 @@
 //
 // A planned trial is a hole when no scored row answers for it: its row is an error row (the
 // endpoint was down, the request timed out, a time box cancelled it mid-flight) or it never started
-// (the box, a cancel, an endpoint the matrix gave up on). `bench --replay <run> --holes` runs
-// exactly those again, on the same seeds, as a run parented to the first (`parent.kind: "fill"`) —
+// (the box, a cost cap, a cancel, an endpoint the matrix gave up on). `bench --replay <run> --holes`
+// runs exactly those again, on the same seeds, as a run parented to the first (`parent.kind: "fill"`) —
 // pooled views read the scored rows of both and never count a trial twice, since a hole is by
 // definition not a scored row. A refused request (a 400: the route does not take the parameter) is
 // not a hole: asking again gets the same refusal. `mergedRows` / `withFills` read a run and its
 // fills as the one measurement they are. A gauge run (`config.gauge`) has no holes: it is a walk,
 // not a matrix, and `gaugeCommandOf` gives the line that walks it again. Pure functions; Node-free.
 
-import { trialKey, errorKindOf } from "./runner.js";
+import { trialKey, errorKindOf, rowErrorKind } from "./runner.js";
 import { seedFor } from "./tasks/gen.js";
 import { gaugeCommand } from "./gauge.js";
 
-// Error kinds worth running again. "request" is deterministic, so it is left out.
-export const FILLABLE = ["transport", "timeout", "cancelled", "bench"];
-
-const kindOf = (row) => (row?.error ? row.errorKind ?? errorKindOf(row.error) ?? "bench" : null);
+// Error kinds worth running again. "request" is deterministic, so it is left out. "malformed" (a tool
+// call the server could not read) is in for the reason "timeout" is: it is the model's own failure and
+// is counted as one, but the trial has no scored row, and asked again the model may write the call well.
+export const FILLABLE = ["transport", "timeout", "malformed", "cancelled", "bench"];
 
 // The holes of one run. `cells` is `planMatrix(...).cells` for the run's configuration (the caller
 // has the task and client objects; a saved run only has their names), `count` its trials per cell.
@@ -41,13 +41,19 @@ export function holesOf(run, { cells, count = run?.config?.count ?? 1, kinds = F
       if (asked && !asked.has(key)) continue;
       const row = best.get(key);
       if (row && !row.error) continue;
-      const kind = row ? kindOf(row) : null;
+      const kind = rowErrorKind(row);
       if (row && !kinds.includes(kind)) continue;
       holes.push({ ...at, key, why: row ? kind : "not run" });
     }
   }
   return holes;
 }
+
+// The command that runs a saved run's holes. A run that had a cost cap is filled under one of the same
+// size: whoever approved an amount approved no more by pasting the line the run printed. One that was
+// given a time limit (`config.timeoutSec`) is filled under it: a fill told nothing takes the
+// environment's before the one its parent recorded.
+export const fillCommand = (id, { maxCost = null, timeoutSec = null } = {}) => `node src/bench.js --replay ${id} --holes${timeoutSec ? ` --timeout ${timeoutSec}` : ""}${maxCost ? ` --max-cost ${maxCost}` : ""}`;
 
 // The command that walks a gauge run again: the same client, families, mode, instances and trial
 // budget (and reversals, where the walk was given its own), under the same model knobs — what a

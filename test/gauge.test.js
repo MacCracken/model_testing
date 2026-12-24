@@ -457,7 +457,7 @@ test("a miss by timeout is a miss and is said to be the clock's: on the step, be
   assert.equal(clockNote(f), "2 of 2 misses timed out");
   const text = describeGauge(gauge);
   assert.match(text.split("\n").find((l) => l.startsWith("wordmath")), / {2}\[2 of 2 misses timed out\]$/);
-  assert.match(text.split("\n").at(-1), /BENCH_TIMEOUT_MS/);
+  assert.match(text.split("\n").at(-1), /longer limit \(--timeout <seconds>; BENCH_TIMEOUT_MS/, "the flag first: it is this walk's own");
 
   // A gauge saved without the mark gets it from its rows, and reads the same otherwise.
   const old = { ...gauge, byFamily: { wordmath: { ...f, path: f.path.map(({ timedOut: _t, ...s }) => s) } } };

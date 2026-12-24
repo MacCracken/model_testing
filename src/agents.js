@@ -84,6 +84,8 @@ export function withDelegation(client, how = "available", { maxChildren = MAX_CH
           child.toolResults = resp.toolResults ?? [];
           child.usage = resp.usage ?? null;
           child.rounds = resp.rounds ?? 0;
+          // Request by request, for a price that depends on the size of each one's prompt (prices.js).
+          child.requests = (resp.turns ?? []).map((t) => t.usage).filter(Boolean);
           child.text = resp.text ?? "";
           child.latencyMs = Math.round(performance.now() - child.startedAt);
           return { subAgent: child.index, answer: child.text, toolCalls: child.toolCalls.length };
@@ -108,7 +110,7 @@ export function withDelegation(client, how = "available", { maxChildren = MAX_CH
           delegations: children.length,
           childCalls: childCalls.length,
           childTokens: childUsage?.total_tokens ?? 0,
-          children: children.map((c) => ({ goal: c.goal.slice(0, 300), calls: c.toolCalls.length, rounds: c.rounds, tokens: c.usage?.total_tokens ?? 0, latencyMs: c.latencyMs, answer: c.text.slice(0, 400) })),
+          children: children.map((c) => ({ goal: c.goal.slice(0, 300), calls: c.toolCalls.length, rounds: c.rounds, tokens: c.usage?.total_tokens ?? 0, requests: c.requests ?? [], latencyMs: c.latencyMs, answer: c.text.slice(0, 400) })),
         },
       };
     },

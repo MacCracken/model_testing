@@ -310,6 +310,18 @@ test("a replay of a fill is the fill's trials, while the body names no other mat
 
 // ---- launching -------------------------------------------------------------------------------
 
+test("a run records the time limit its models ran under, and a replay from the page takes its parent's where the environment sets none", async () => {
+  const first = await post("/api/runs", launch);
+  assert.equal(first.status, 201);
+  assert.deepEqual((await finished(first.json.run.id)).config.limits, { "fakeep:m1": 300_000 });
+  const parent = saved("20260101T000300-long", { config: { tasks: ["reason"], modes: ["noHarness"], clients: ["fakeep:m1"], count: 1, parallel: 1, instanceSeed: 7, modelParams: {}, limits: { "fakeep:m1": 900_000 } } });
+  const replayed = async () => { const r = await post("/api/runs", { replayOf: parent.id }); assert.equal(r.status, 201, r.text); return (await finished(r.json.run.id)).config.limits; };
+  assert.deepEqual(await replayed(), { "fakeep:m1": 300_000 }, "BENCH_TIMEOUT_MS is set here, and it comes first");
+  const env = process.env.BENCH_TIMEOUT_MS;
+  delete process.env.BENCH_TIMEOUT_MS;
+  try { assert.deepEqual(await replayed(), { "fakeep:m1": 900_000 }); } finally { process.env.BENCH_TIMEOUT_MS = env; }
+});
+
 test("a launch the preflight refuses answers 503 with the reasons and writes no run file", async () => {
   const before = runFiles();
   const r = await post("/api/runs", { ...launch, clients: ["deadep:m1"] });
@@ -705,6 +717,13 @@ test("the history listing pages with ?limit=, says how many runs there are, and 
   assert.equal((await get("/api/runs?limit=0")).json.runs.length, 6, "a limit that is not one is the default");
   assert.equal((await get("/api/runs?limit=1")).json.runs.length, 1);
 
+  // From where the page before ended: the list in pieces is the list.
+  const pieces = [];
+  for (let offset = 0; offset < 6; offset += 4) { const p = (await get(`/api/runs?limit=4&offset=${offset}`)).json; assert.equal(p.total, 6); pieces.push(...p.runs.map((r) => r.id)); }
+  assert.deepEqual(pieces, all.runs.map((r) => r.id));
+  assert.deepEqual((await get("/api/runs?offset=6")).json.runs, [], "past the first run there is nothing");
+  assert.equal((await get("/api/runs?offset=-3&limit=1")).json.runs[0].id, all.runs[0].id, "an offset that is not one is none");
+
   // The filters, each with the count of what matches before the limit.
   const q = (await get("/api/runs?q=wordmath&limit=1")).json;
   assert.deepEqual([q.runs.map((r) => r.id), q.total], [["20260205T000000-aaa5"], 1]);
@@ -723,6 +742,7 @@ test("without the index the listing reads the files: the same runs, the same cou
   assert.deepEqual([viaFiles.indexed, viaFiles.error], [false, "no index here"]);
   assert.equal(viaFiles.total, 6, "the stray .json is skipped, not counted and not taking a place");
   assert.deepEqual(viaFiles.runs, viaIndex.runs);
+  assert.deepEqual(listRunHeaders({ limit: 3, offset: 2 }, broken).runs, listRunHeaders({ limit: 3, offset: 2 }).runs, "a page further back too");
   assert.deepEqual(listRunHeaders({ q: "WORDMATH" }, broken).runs.map((r) => r.id), ["20260205T000000-aaa5"]);
   assert.deepEqual(listRunHeaders({ seed: "99" }, broken).runs.map((r) => r.id), ["20260202T000000-aaa2"]);
   assert.deepEqual(listRunHeaders({ parent: "20260201T000000-aaa1" }, broken).runs.map((r) => r.id), ["20260203T000000-aaa3"]);
@@ -753,6 +773,31 @@ test("the trend and the regressions read a run and its fill as one measurement",
   const variance = await get(`/api/variance?client=${encodeURIComponent(client)}`);
   assert.equal(variance.status, 200);
   assert.equal((await get("/api/trend")).status, 400);
+});
+
+test("/api/ladders: every gauged model's newest finished walk per family in one mode, and a mode that is none is a 400", async () => {
+  const walk = (levels, stopped) => ({ family: "wordmath", ladder: [2, 4, 6], stopped, lost: 0, path: levels.map(([level, correct], i) => ({ level, rung: [2, 4, 6].indexOf(level), index: i + 1, correct })) });
+  const gauge = (id, client, mode, day, w) => saved(id, { source: "cli", createdAt: `2026-05-${day}T00:00:00.000Z`, config: { tasks: ["wordmath4"], modes: [mode], clients: [client], count: 2, modelParams: { temperature: 0 }, gauge: { families: ["wordmath"] } }, gauge: { client, mode, instanceSeed: 2026, byFamily: { wordmath: w } }, rows: [] });
+  const clear = [[4, true], [4, true], [6, true], [6, true], [6, true], [6, true]];
+  gauge("20260501T000000-lad1", "fakeep:g1", "harness", "01", walk(clear, "ceiling"));
+  gauge("20260502T000000-lad2", "fakeep:g1", "harness", "02", walk(clear.slice(0, 1), "endpoint"));
+  gauge("20260503T000000-lad3", "fakeep:g2", "harness", "03", walk([[4, false], [2, true], [2, true], [4, false]], "trials"));
+  gauge("20260504T000000-lad4", "fakeep:g3", "noHarness", "04", walk(clear, "ceiling"));
+  const r = await get("/api/ladders?mode=harness");
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.mode, "harness");
+  assert.deepEqual(r.json.clients.map((c) => [c.name, c.readings.wordmath.runId, c.readings.wordmath.position, c.readings.wordmath.instanceSeed, c.readings.wordmath.params]), [["fakeep:g1", "20260501T000000-lad1", "over", 2026, { temperature: 0 }], ["fakeep:g2", "20260503T000000-lad3", "on", 2026, { temperature: 0 }]]);
+  assert.deepEqual((await get("/api/ladders")).json.clients.map((c) => c.name), ["fakeep:g1", "fakeep:g2"], "harness unless told otherwise");
+  assert.deepEqual((await get("/api/ladders?mode=noHarness")).json.clients.map((c) => c.name), ["fakeep:g3"]);
+  assert.deepEqual((await get("/api/ladders?mode=schemaOnly")).json, { mode: "schemaOnly", clients: [] });
+  const bad = await get("/api/ladders?mode=harnes");
+  assert.deepEqual([bad.status, bad.json.error], [400, 'mode takes one of noHarness, harness, schemaOnly, toolOnly, got "harnes"']);
+  // The page asks this route and draws the answer with the gauge's own table, never with one of its own.
+  const page = (await get("/app.js")).text;
+  assert.match(page, /`\/api\/ladders\?mode=/);
+  assert.match(page, /gaugeLib\.ladderTable\(/);
+  assert.match((await get("/")).text, /id="gauge-beside"/);
+  for (const n of [1, 2, 3, 4]) rmSync(fileOf(`2026050${n}T000000-lad${n}`));
 });
 
 test("the CSV export guards formula-like cells unless ?raw=1, and its cells read a legacy generated task per instance", async () => {

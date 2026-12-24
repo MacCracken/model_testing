@@ -23,15 +23,18 @@ import { listSkills } from "../skills.js";
 import { lineageOf, loadLineage, familyMembers, parentOf } from "../lineage.js";
 import { seriesFor, regressionsFor, parentGaps, familyScorecard, lineageStats, varianceBySetting, stabilityOverTime, instanceRows } from "../trends.js";
 import { tasks as registeredTasks, listTasks, getTask, taskInfo, families, capabilityMap, levelMap, seededMap } from "../tasks/registry.js";
-import { endpointsFor, describeProviders, resolveClients, unresolvedClients, describeUnresolved } from "../providers/index.js";
+import { endpointsFor, describeProviders, resolveClients, unresolvedClients, describeUnresolved, limitsOf, describeLimit } from "../providers/index.js";
 import { runMatrix, planMatrix, summarize, capabilityStats, trialKey, MODE_NAMES, DEFAULT_MODES } from "../runner.js";
 import { describeSkipped, resolveJudge } from "../bench.js";
 import { preflight, checkClientWith, checkServer } from "../preflight.js";
 import { newRunId, saveRun, loadRun, deleteRun, runHeader, runsDir } from "../results.js";
 import { pricingFor } from "../prices.js";
+import { runLimitLines } from "../report.js";
 import { benchVersions } from "../version.js";
 import { thermalState, sampleEnvironment } from "../thermal.js";
 import { rowsToCsv, cellsToCsv } from "../export.js";
+import { newestReadings } from "../gauge.js";
+import { savedGauges } from "../cli-extra.js";
 
 const PUBLIC_DIR = join(dirname(fileURLToPath(import.meta.url)), "public");
 const SRC_DIR = resolve(PUBLIC_DIR, "..", "..");
@@ -151,9 +154,11 @@ let stopping = false; // `serve` was told to stop: nothing new is started while 
 // A validated launch resolved into what a run needs: the task objects, the clients, the judge and
 // the trials the runner will plan. Throws (→ 400) on a launch that could start nothing, so
 // nothing is asked of an endpoint and no run file is written for it.
-function prepare({ tasks, modes, clients, count, parallel = 1, instanceSeed = null, modelParams = {}, judge: judgeSpec = null, only = null }) {
+function prepare({ tasks, modes, clients, count, parallel = 1, instanceSeed = null, modelParams = {}, judge: judgeSpec = null, only = null, limits = null }) {
   const taskObjs = tasks.map(getTask);
-  const clientObjs = resolveClients(clients, { modelParams });
+  // `limits`: what the run being replayed recorded, which a replay runs under where the environment
+  // sets no limit — the page has no field for one.
+  const clientObjs = resolveClients(clients, { modelParams, limits });
   // Why each client that did not resolve did not — the same lines the CLI prints.
   const missing = describeUnresolved(unresolvedClients(clients));
   if (!clientObjs.length) throw new Error(`no usable clients — ${missing.length ? missing.join("; ") : "check the model names and that the provider's API key is set in .env"}`);
@@ -171,13 +176,16 @@ function prepare({ tasks, modes, clients, count, parallel = 1, instanceSeed = nu
       ? "nothing to run — none of the trials this replay names can be planned here (a task, mode or model of its parent is missing)"
       : `nothing to run — ${notes.length ? `${notes.slice(0, 3).join("; ")}${notes.length > 3 ? `; and ${notes.length - 3} more` : ""}` : "no selected task declares any of the selected modes"}`);
   }
+  // Read here, not when the run starts: a price table that cannot be read (a tier rule that says too
+  // little) refuses the launch by name, as it does on the command line, and leaves no empty run.
+  const pricing = pricingFor();
   // What was asked for, as the CLI records it: a gate over the run answers for a client that did
   // not resolve too (`notRun` in gates.js), instead of passing on the ones that did.
   const requestedClients = clients.map((c) => (typeof c === "string" ? c.trim() : `${c.provider}:${c.model}`)).filter(Boolean);
-  return { tasks, taskObjs, modes, clientObjs, requestedClients, count, parallel, instanceSeed, modelParams, judge, only, missing, total };
+  return { tasks, taskObjs, modes, clientObjs, requestedClients, count, parallel, instanceSeed, modelParams, judge, only, missing, total, pricing };
 }
 
-function startRun({ tasks, taskObjs, modes, clientObjs, requestedClients = null, count, parallel, instanceSeed, modelParams, judge, only, missing, total }, { parent = null, checkClient = checkClientWith() } = {}) {
+function startRun({ tasks, taskObjs, modes, clientObjs, requestedClients = null, count, parallel, instanceSeed, modelParams, judge, only, missing, total, pricing }, { parent = null, checkClient = checkClientWith() } = {}) {
   const controller = new AbortController();
   const names = clientObjs.map((c) => c.name);
 
@@ -192,7 +200,7 @@ function startRun({ tasks, taskObjs, modes, clientObjs, requestedClients = null,
     owner: ownerRecord(),
     // A replay names the run it re-runs; the index carries it, and the UI labels it.
     parent,
-    config: { tasks, modes, clients: names, requestedClients, count, parallel, instanceSeed, ...(only ? { only } : {}), modelParams, judge: judge?.name ?? null, lineage: lineageOf(names), endpoints: endpointsFor(names) },
+    config: { tasks, modes, clients: names, requestedClients, count, parallel, instanceSeed, ...(only ? { only } : {}), modelParams, judge: judge?.name ?? null, limits: limitsOf(clientObjs), lineage: lineageOf(names), endpoints: endpointsFor(names) },
     versions: benchVersions(),
     env: (() => { const t = thermalState(); return t ? { thermal: { start: t, end: null } } : null; })(),
     warnings: missing.length ? [`skipped — ${missing.join("; ")}`] : [],
@@ -218,7 +226,7 @@ function startRun({ tasks, taskObjs, modes, clientObjs, requestedClients = null,
         checkClient,
         checkServer,
         sampleEnv: sampleEnvironment,
-        pricing: pricingFor(),
+        pricing,
         tasks: taskObjs,
         modes,
         clients: clientObjs,
@@ -509,19 +517,17 @@ const listed = (h) => ({
 });
 
 const LIST_FILTERS = ["q", "task", "client", "mode", "since", "seed", "parent"];
-const MAX_LISTED = 1000;
+const MAX_LISTED = 1000; // in one answer: a longer list is asked for a page at a time (`offset`)
 
 // The index knows every run and only runs, and reads a file again only when it changed.
-function headersFromIndex(filters) {
+function headersFromIndex(filters, { limit = MAX_LISTED, offset = 0 } = {}) {
   indexRuns();
-  const headers = queryRuns({ ...filters, limit: MAX_LISTED });
-  // A query answers at most MAX_LISTED headers; past that the count is asked for, under the same filters.
-  return { headers, total: headers.length >= MAX_LISTED ? countRuns(filters) : headers.length };
+  return { headers: queryRuns({ ...filters, limit, offset }), total: countRuns(filters) };
 }
 
 // Without the index: every file read, newest first, the same filters applied by hand. A .json that
 // is not a run (a stray document, a half-written file) is not listed and not counted.
-function headersFromFiles({ q, task, client, mode, since, seed, parent } = {}) {
+function headersFromFiles({ q, task, client, mode, since, seed, parent } = {}, { limit = MAX_LISTED, offset = 0 } = {}) {
   const needle = q ? String(q).toLowerCase() : null;
   const headers = [];
   for (const id of runFileIds()) {
@@ -538,30 +544,37 @@ function headersFromFiles({ q, task, client, mode, since, seed, parent } = {}) {
     headers.push(listed(run));
   }
   // By date like the index, not by name: a CLI run is named when it ends and dated when it began.
-  headers.sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")));
-  return { headers, total: headers.length };
+  headers.sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")) || String(b.id).localeCompare(String(a.id)));
+  return { headers: headers.slice(offset, offset + limit), total: headers.length };
 }
 
 /**
  * Run headers, newest first: { runs, total, indexed } — `total` the runs that match before `limit`
- * (default 100, at most 1000), so a list can say how many lie further back.
+ * (default 100, at most 1000 in one answer) and `offset` (the runs to skip: where the page before
+ * ended), so a list can say how many lie further back and go on to them.
  */
-export function listRunHeaders({ limit = null, ...given } = {}, { viaIndex = headersFromIndex } = {}) {
+export function listRunHeaders({ limit = null, offset = null, ...given } = {}, { viaIndex = headersFromIndex } = {}) {
   const filters = Object.fromEntries(LIST_FILTERS.filter((k) => !unsaid(given[k])).map((k) => [k, given[k]]));
-  const n = Math.max(1, Math.min(MAX_LISTED, Math.floor(Number(limit)) || 100));
+  const page = { limit: Math.max(1, Math.min(MAX_LISTED, Math.floor(Number(limit)) || 100)), offset: Math.max(0, Math.floor(Number(offset)) || 0) };
   let found;
-  try { found = { ...viaIndex(filters), indexed: true }; }
-  catch (err) { found = { ...headersFromFiles(filters), indexed: false, error: err?.message ?? String(err) }; }
+  try { found = { ...viaIndex(filters, page), indexed: true }; }
+  catch (err) { found = { ...headersFromFiles(filters, page), indexed: false, error: err?.message ?? String(err) }; }
   // A file a stopped server left "running" is settled as it is listed (see `settled`).
-  const runs = found.headers.slice(0, n).map((h) => (h.status === "running" && !active.has(h.id) ? settled(loadRun(h.id)) ?? h : h)).map(listed);
+  const runs = found.headers.map((h) => (h.status === "running" && !active.has(h.id) ? settled(loadRun(h.id)) ?? h : h)).map(listed);
   return { runs, total: found.total, indexed: found.indexed, ...(found.error ? { error: found.error } : {}) };
 }
 
-// The listing entry of each task of a run that the registry mints on demand (wordmath9): the page
-// knows the registered tasks from /api/meta and needs these to tag the run's rows the same way.
-function withTaskMeta(run) {
+// A run as the page is handed it, with what the page cannot work out (none of it is in the file). The
+// listing entry of each task the registry mints on demand (`taskMeta`; wordmath9): the page knows the
+// registered tasks from /api/meta and needs these to tag the run's rows the same way. And the limits its
+// trials ran under, in the words `cli show` has for them (`limitLines`; `gaugeLimit` for a gauge's own
+// column in the table of ladders): the page advises a longer time limit beside a timeout, and which
+// one the run had is told from the defaults, which are this side's.
+function servedRun(run) {
   const minted = (run.config?.tasks ?? []).filter((name) => !REGISTERED.has(name)).map(taskInfo).filter(Boolean);
-  return minted.length ? { ...run, taskMeta: minted } : run;
+  const limitLines = runLimitLines(run);
+  const gaugeLimit = run.gauge?.client ? describeLimit(run.gauge.client, run.config?.limits?.[run.gauge.client]) : "";
+  return { ...run, ...(minted.length ? { taskMeta: minted } : {}), ...(limitLines.length ? { limitLines } : {}), ...(gaugeLimit ? { gaugeLimit } : {}) };
 }
 
 async function handle(req, res, ctx) {
@@ -594,10 +607,10 @@ async function handle(req, res, ctx) {
     return sendJSON(res, 200, { task: taskInfo(name) });
   }
 
-  // The history: newest first, `?limit=` at a time, filtered by q / task / client / mode / since /
-  // seed / parent. From the index (kept current on every save); from the files when it cannot be read.
+  // The history: newest first, `?limit=` at a time from `?offset=` on, filtered by q / task / client /
+  // mode / since / seed / parent. From the index (kept current on every save); from the files when it cannot be read.
   if (req.method === "GET" && path === "/api/runs") {
-    return sendJSON(res, 200, listRunHeaders({ limit: url.searchParams.get("limit"), ...Object.fromEntries(LIST_FILTERS.map((k) => [k, url.searchParams.get(k)])) }));
+    return sendJSON(res, 200, listRunHeaders({ limit: url.searchParams.get("limit"), offset: url.searchParams.get("offset"), ...Object.fromEntries(LIST_FILTERS.map((k) => [k, url.searchParams.get(k)])) }));
   }
 
   // A client's capability scorecard pooled over the index — or, with ?family=, a lineage family's
@@ -690,6 +703,21 @@ async function handle(req, res, ctx) {
     }
   }
 
+  // Every gauged model's newest finished reading per family in one mode, as `cli ladders` reads
+  // them: what the page sets beside the gauge run it shows. From the run files — the index holds
+  // no walks — each parsed once while it does not change.
+  if (req.method === "GET" && path === "/api/ladders") {
+    const mode = url.searchParams.get("mode") ?? "harness";
+    if (!MODE_NAMES.includes(mode)) return sendJSON(res, 400, { error: `mode takes one of ${MODE_NAMES.join(", ")}, got "${mode}"` });
+    try {
+      const gauges = savedGauges();
+      const clients = [...new Set(gauges.map((g) => g.client))].sort().map((name) => ({ name, readings: newestReadings(gauges, { client: name, mode }) }));
+      return sendJSON(res, 200, { mode, clients: clients.filter((c) => Object.keys(c.readings).length) });
+    } catch (err) {
+      return sendJSON(res, 500, { error: err?.message ?? "the saved runs could not be read" });
+    }
+  }
+
   // One task × client × mode cell across every run.
   if (req.method === "GET" && path === "/api/cells") {
     const task = url.searchParams.get("task"), client = url.searchParams.get("client"), mode = url.searchParams.get("mode") ?? "harness";
@@ -714,7 +742,7 @@ async function handle(req, res, ctx) {
       // A gauge run is a walk, not a matrix: replayed as its tasks × count it would run trials the
       // walk never asked for, and no gauge. The answer names the command that walks it again.
       if (parent?.config?.gauge) return sendJSON(res, 400, { error: gaugeRefusal(parent) });
-      ready = { launch: prepare(parent ? replayLaunch(body, parent) : validateLaunch(body)), parent: parent ? { id: parent.id, kind: "replay" } : null };
+      ready = { launch: prepare(parent ? { ...replayLaunch(body, parent), limits: parent.config?.limits ?? null } : validateLaunch(body)), parent: parent ? { id: parent.id, kind: "replay" } : null };
     } catch (err) {
       return sendJSON(res, 400, { error: err?.message ?? String(err) });
     }
@@ -744,14 +772,16 @@ async function handle(req, res, ctx) {
     // this run's lost trials as a run of its own) so the page can offer the merged reading; with
     // ?fills=1 that reading itself — each hole replaced by the row a fill has for it, `filled` the
     // count, `summary: null` for the page to summarise. A reading: the merged rows are never saved.
+    // The run's fills by name go out with its snapshot too: the page opens a run by its stream, and
+    // asked for the whole run a second time only to learn whether it had any.
+    const fillsNow = () => { if (live) return []; try { indexRuns(); return fillsOf(id); } catch { return []; /* no index: the run as it is */ } };
     if (req.method === "GET" && !sub) {
-      let fills = [];
-      if (!live) { try { indexRuns(); fills = fillsOf(id); } catch { /* no index: the run as it is */ } }
+      const fills = fillsNow();
       if (url.searchParams.get("fills") === "1") {
         const merged = withFills(run, fills.map((h) => loadRun(h.id)).filter(Boolean));
-        return sendJSON(res, 200, { run: withTaskMeta(merged), live: !!live });
+        return sendJSON(res, 200, { run: servedRun(merged), live: !!live });
       }
-      return sendJSON(res, 200, { run: withTaskMeta(run), live: !!live, filledFrom: fills.map((h) => h.id) });
+      return sendJSON(res, 200, { run: servedRun(run), live: !!live, filledFrom: fills.map((h) => h.id) });
     }
 
     // CSV export: the trial rows by default, the task × model × mode cells with ?cells=1; ?raw=1
@@ -792,7 +822,7 @@ async function handle(req, res, ctx) {
       });
       // The run carries its plan (`planned`); `inFlight` is the trials running right now — both went
       // out as events before anyone could be listening, and a reconnect has missed them again.
-      res.write(`data: ${JSON.stringify({ type: "snapshot", run: withTaskMeta(run), live: !!live, inFlight: live ? [...live.inFlight] : [] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ type: "snapshot", run: servedRun(run), live: !!live, inFlight: live ? [...live.inFlight] : [], filledFrom: fillsNow().map((h) => h.id) })}\n\n`);
 
       if (!live) {
         res.write(`data: ${JSON.stringify({ type: "done", run: runHeader(run) })}\n\n`);

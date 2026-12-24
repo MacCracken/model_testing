@@ -1,11 +1,12 @@
 import { traceEvents } from "./export.js";
-import { fmtUsd } from "./prices.js";
+import { describeTiers, describeUnderstated, describeSpent, describeUncounted, fmtUsd } from "./prices.js";
+import { describeLimits } from "./providers/index.js";
 import { describeCalibration } from "./confidence.js";
 import { describeAbstention } from "./abstain.js";
 // report.js — print a run summary the same way everywhere (aggregate.js after a run, `cli show`
 // for a saved one). Pure formatting over the runner's summary shape.
 
-import { describeSignificance, describeUnmatched, twoByTwo, describeStability, describePaired, describePower, isStructuredMode } from "./runner.js";
+import { describeSignificance, describeUnmatched, describeTreated, describeCapabilityDelta, twoByTwo, describeBox, describeStability, describePaired, describePower, isStructuredMode } from "./runner.js";
 import { describeThermal } from "./thermal.js";
 import { describeCutOff, describeFailures } from "./failures.js";
 
@@ -89,15 +90,15 @@ export function printSummary(summary, { log = console.log } = {}) {
     log(`   no tools      ${c("noHarness").padEnd(16)} ${c("schemaOnly")}`);
     log(`   tools         ${c("toolOnly").padEnd(16)} ${c("harness")}`);
     log(`   tools effect ${pp(box.toolsEffect)} · schema effect ${pp(box.schemaEffect)} · interaction ${pp(box.interaction)}`);
-    // The grid holds the same work in every cell, so a task or model without all the modes is out of it.
-    if (box.dropped?.length) log(`   over ${box.matched} of ${box.total} task × model cells (those scored in every mode shown)`);
+    // The grid holds the same work in every cell, so a task or model without all the modes is out of it, and so is a treated variant.
+    if (describeBox(box)) log(`   ${describeBox(box)}`);
   }
 
   if (summary.cost?.some((c) => c.priced)) {
     const usd = fmtUsd;
     const showReasoning = summary.cost.some((c) => c.reasoningCharsMean > 0 || c.reasoningTokensMean > 0);
     log("\n-- correctness × cost × latency (per model and mode; prices from models/prices.json on the run's day)");
-    for (const c of summary.cost) log(`   ${c.client.padEnd(wClient)} ${c.mode.padEnd(wMode)} ${`${c.correct}/${c.runs} (${c.correctPct.toFixed(0)}%)`.padEnd(14)} ${`${usd(c.costUsd)} total`.padEnd(15)} ${`${usd(c.costPerTrialUsd)}/trial`.padEnd(15)} ${`${usd(c.costPerCorrectUsd)}/correct`.padEnd(17)} p50 ${c.latencyP50Ms}ms${c.unpriced ? `  (${c.unpriced} unpriced)` : ""}${showReasoning && c.reasoningCharsMean !== null ? `  reasoning ${c.reasoningCharsMean} chars` : ""}${showReasoning && c.reasoningTokensMean !== null && c.reasoningTokensMean !== undefined ? `  ${c.reasoningTokensMean} reasoning tokens` : ""}`);
+    for (const c of summary.cost) log(`   ${c.client.padEnd(wClient)} ${c.mode.padEnd(wMode)} ${`${c.correct}/${c.runs} (${c.correctPct.toFixed(0)}%)`.padEnd(14)} ${`${usd(c.costUsd)} total`.padEnd(15)} ${`${usd(c.costPerTrialUsd)}/trial`.padEnd(15)} ${`${usd(c.costPerCorrectUsd)}/correct`.padEnd(17)} p50 ${c.latencyP50Ms}ms${c.unpriced ? `  (${c.unpriced} unpriced)` : ""}${describeUnderstated(c.understated)}${showReasoning && c.reasoningCharsMean !== null ? `  reasoning ${c.reasoningCharsMean} chars` : ""}${showReasoning && c.reasoningTokensMean !== null && c.reasoningTokensMean !== undefined ? `  ${c.reasoningTokensMean} reasoning tokens` : ""}`);
   }
   if (summary.calibration?.length) {
     log("\n-- calibration (rows that stated a confidence; Brier 0 = perfect, ECE over ten bins, gap = confidence − accuracy)");
@@ -138,6 +139,8 @@ export function printSummary(summary, { log = console.log } = {}) {
   log("\n-- harness delta (correctness)");
   log(`   overall:      ${summary.delta.overall || !left ? fmtDelta(summary.delta.overall) : left}`);
   if (summary.delta.overall && left) log(`   unmatched:    ${left}`);
+  const treated = describeTreated(summary.delta);
+  if (treated) log(`   treated:      ${treated}`);
   if (summary.delta.overall?.paired) log(`   paired:       ${describePaired(summary.delta.overall.paired)}`);
   if (summary.delta.overall && !summary.delta.overall.significant) { const p = describePower(summary.delta.overall); if (p) log(`   power:        ${p}`); }
   if (summary.multiple) log(`   comparisons:  ${summary.multiple.comparisons} task × model cells · ${summary.multiple.significantRaw} significant at 0.05, ${summary.multiple.significantBonferroni} after Bonferroni (α=${summary.multiple.bonferroniAlpha.toFixed(4)}; ~${summary.multiple.expectedFalsePositives.toFixed(1)} false positives expected by chance)`);
@@ -147,7 +150,16 @@ export function printSummary(summary, { log = console.log } = {}) {
     if (!dead.length) return null;
     return `no scored ${dead.join(" or ")} trials (${plural(cells.filter((c) => dead.includes(c.mode)).reduce((a, c) => a + (c.errors ?? c.runs), 0), "error row")})`;
   };
-  for (const [task, d] of Object.entries(summary.delta.byTask)) log(`   ${task.padEnd(wName)} ${d ? fmtDelta(d) : unscored(summary.cells.filter((c) => c.task === task)) ?? fmtDelta(d)}`);
+  // A task's line is over the clients the headline is over: with the variants set aside, a task only
+  // they have scored in both modes has no line of its own to show. (A task nobody has in both — it
+  // declares one mode, or lost the other to errors — says that, whoever else ran it.)
+  const setAside = new Set(summary.delta.treated?.clients ?? []);
+  for (const [task, d] of Object.entries(summary.delta.byTask)) {
+    const cells = summary.cells.filter((c) => c.task === task);
+    const own = cells.filter((c) => !setAside.has(c.client));
+    const byVariant = cells.some((c) => setAside.has(c.client) && summary.delta.byTaskClient[`${task}|${c.client}`]);
+    log(`   ${task.padEnd(wName)} ${d ? fmtDelta(d) : unscored(own) ?? (byVariant ? "n/a — only a treated variant has it scored in both modes" : unscored(cells) ?? fmtDelta(d))}`);
+  }
   for (const [client, d] of Object.entries(summary.delta.byClient)) log(`   ${client.padEnd(wName)} ${d ? fmtDelta(d) : unscored(summary.cells.filter((c) => c.client === client)) ?? fmtDelta(d)}`);
 
   if (summary.capabilities && Object.keys(summary.capabilities).length) {
@@ -160,7 +172,7 @@ export function printSummary(summary, { log = console.log } = {}) {
         // A run of the decomposition modes only has neither headline cell; two dashes would say
         // the capability was not measured.
         const cells = h || r
-          ? `harness ${cell(h).padEnd(24)} raw ${cell(r).padEnd(24)} ${st.delta ? `${st.delta.deltaPp >= 0 ? "+" : ""}${st.delta.deltaPp.toFixed(0)}pp` : ""}`
+          ? `harness ${cell(h).padEnd(24)} raw ${cell(r).padEnd(24)} ${describeCapabilityDelta(st)}`
           : Object.entries(st.byMode).map(([m, v]) => `${m} ${cell(v)}`).join("  ");
         log(`   ${cap.padEnd(wCap)} ${client.padEnd(wClient)} ${cells}`);
       }
@@ -286,6 +298,19 @@ export function summaryTable(summary) {
   return [head, sep, ...rows, `| **all** | ${totals.map((t) => `**${t}**`).join(" | ")} |`].join("\n");
 }
 
+/**
+ * The limits a saved run's trials ran under, a line each: the time limits that are not the defaults (a
+ * run saved before they were recorded says nothing), and what a run under a cost cap spent of it. Under
+ * the header of `cli show`, and on the page.
+ */
+export function runLimitLines(run) {
+  const { limits = null, maxCost = null } = run?.config ?? {};
+  return [
+    ...describeLimits(limits).map((line) => `time limit: ${line}`),
+    ...(maxCost && run.spent ? [`cost cap: ${describeSpent(maxCost, run.spent)}${describeUncounted(run.spent)}`] : []),
+  ];
+}
+
 // One trial as a timeline: what the model was told, what it said and did, when, and how it was
 // scored — plain text, one event per line, in the order the drawer shows and the JSONL export
 // carries.
@@ -324,6 +349,8 @@ export function trialTimeline(row) {
   if (row.schemaValid !== null && row.schemaValid !== undefined) L.push(`${tag("schema")} ${row.schemaValid ? "valid" : `invalid: ${(row.schemaErrors ?? []).join("; ")}`}`);
   if (row.toolUseOk !== null && row.toolUseOk !== undefined) L.push(`${tag("tool use")} ${row.toolUseOk ? "correct" : "wrong"}${row.toolUseReason ? `: ${row.toolUseReason}` : ""}`);
   if (typeof row.judgeScore === "number") L.push(`${tag("judge")} ${row.judgeScore.toFixed(2)}${row.judgeReason ? `: ${row.judgeReason}` : ""}`);
+  // Said only where a long prompt was billed at its own rate, or may have been.
+  if (describeTiers(row.cost)) L.push(`${tag("cost")} ${fmtUsd(row.cost.usd)}: ${describeTiers(row.cost)}`);
   if (row.cutOff) {
     L.push(`${tag("cut off")} ${describeCutOff(row)}`);
     if (row.cutOff.tail) L.push(`${tag("its end")} …${row.cutOff.tail.replace(/\s+/g, " ").trim().slice(-300)}`);

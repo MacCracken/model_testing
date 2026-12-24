@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { uptime } from "node:os";
 import { spawnSync } from "node:child_process";
 import { runsDir, resultsRoot, loadRun, saveRun, writeFileAtomic, onRunSaved } from "./results.js";
-import { summarize, errorKindOf, trialKey } from "./runner.js";
+import { summarize, rowErrorKind, trialKey } from "./runner.js";
 import { tasks as registeredTasks, getTask, capabilityMap, levelMap } from "./tasks/registry.js";
 import { failureKindOf, failureOptsFrom, failureMetaOf } from "./failures.js";
 import { foldFills } from "./trends.js";
@@ -35,7 +35,7 @@ const FAILURE_META = failureMetaOf(registeredTasks);
 function failureReader(rows) {
   const minted = [...new Set((rows ?? []).map((r) => r.task))].filter((n) => n && !(n in FAILURE_META)).map((n) => { try { return getTask(n); } catch { return null; } }).filter(Boolean);
   const opts = failureOptsFrom(minted.length ? { ...FAILURE_META, ...failureMetaOf(minted) } : FAILURE_META);
-  return (r) => (r.correct ? null : failureKindOf(r, { ...opts(r), ...(r.error && !r.errorKind ? { errorKind: errorKindOf(r.error) } : {}) }));
+  return (r) => (r.correct ? null : failureKindOf(r, { ...opts(r), ...(r.error ? { errorKind: rowErrorKind(r) } : {}) }));
 }
 // The registry's tags for the tasks some rows name — a minted level like a registered one — for a
 // summary made here to carry the scorecard and the curves a live run's does.
@@ -88,14 +88,16 @@ export function openStore() {
 // mtimes: the next `indexRuns()` reads every file again (under a second for a few hundred runs).
 const LATER_COLUMNS = {
   runs: { parallel: "integer", instance_seed: "integer", lineage: "text", suite: "text", parent_run: "text", parent_kind: "text", gate_verdict: "text" },
-  trials: { canon: "text", skill: "text", base_client: "text", agents: "text", delegations: "integer", stress: "text", seed: "integer", constraints: "text", adherence_pct: "real", family: "text", checkpoint: "text", step: "integer", parent: "text", format: "text", depth: "real", source: "text", cost_usd: "real", effort: "text", error_kind: "text", failure_kind: "text", failure_detail: "text", ctx_seed: "integer" },
+  trials: { canon: "text", skill: "text", base_client: "text", agents: "text", delegations: "integer", stress: "text", seed: "integer", constraints: "text", adherence_pct: "real", family: "text", checkpoint: "text", step: "integer", parent: "text", format: "text", depth: "real", source: "text", cost_usd: "real", effort: "text", error_kind: "text", failure_kind: "text", failure_detail: "text", ctx_seed: "integer", cut_off: "text" },
   cells: { agreement_pct: "real", distinct_answers: "integer", flaky: "integer", cost_usd: "real", scored: "integer" },
 };
-// Bump when what `indexRun` derives from a file changes without a new column (how `seeded` or an
-// error's kind is read, what a cell holds). An index written under another number is re-read the
-// same way; `pragma user_version` keeps it.
+// Bump when what `indexRun` derives from a file changes without a new column (how `seeded`, an
+// error's kind or a failure's is read — the rules of failures.js included: `cli failures --client`
+// prints the index's reading for the files' — or what a cell holds). An index written under another
+// number is re-read the same way; `pragma user_version` keeps it.
 // 3: `ctx_seed` on trials and `scored` on cells; the cells' rates are over scored trials.
-const INDEX_VERSION = 4;
+// 5: the error kind "malformed" (a tool call the server could not read), filed as transport before.
+const INDEX_VERSION = 5;
 function migrate(d) {
   let stale = d.prepare("pragma user_version").get().user_version !== INDEX_VERSION;
   for (const [table, cols] of Object.entries(LATER_COLUMNS)) {
@@ -141,8 +143,8 @@ export function indexRun(run, { mtime = null } = {}) {
     if (run.status !== "running") {
       const ins = d.prepare(`insert into trials
         (run_id, idx, task, mode, client, model, harness, trial_index, correct, reason, error, tool_calls, tool_use_ok, tool_use_reason,
-         schema_valid, judge_score, judge_reason, latency_ms, ttft_ms, ttfa_ms, prompt_tokens, completion_tokens, total_tokens, rounds, finish_reason, started_at, canon, skill, base_client, agents, delegations, stress, seed, constraints, adherence_pct, family, checkpoint, step, parent, format, depth, source, cost_usd, effort, error_kind, failure_kind, failure_detail, ctx_seed)
-        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+         schema_valid, judge_score, judge_reason, latency_ms, ttft_ms, ttfa_ms, prompt_tokens, completion_tokens, total_tokens, rounds, finish_reason, started_at, canon, skill, base_client, agents, delegations, stress, seed, constraints, adherence_pct, family, checkpoint, step, parent, format, depth, source, cost_usd, effort, error_kind, failure_kind, failure_detail, ctx_seed, cut_off)
+        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
       const failureOfRow = failureReader(run.rows);
       const lineageOfRow = (r) => run.config?.lineage?.[r.client] ?? run.config?.lineage?.[String(r.client).replace(/@(skill|agents|stress|constraints|format|effort|confidence|abstain|perturb)(:[a-z]+)?$/, "")] ?? null;
       (run.rows ?? []).forEach((r, i) => ins.run(
@@ -157,13 +159,15 @@ export function indexRun(run, { mtime = null } = {}) {
         lineageOfRow(r)?.family ?? null, lineageOfRow(r)?.checkpoint ?? null, num(lineageOfRow(r)?.step), lineageOfRow(r)?.parent ?? null,
         r.format?.how ?? null, num(r.ctx?.depth), r.source ?? null, num(r.cost?.usd), r.effort?.how ?? null,
         // Whose failure an error row records; a row from before the kind was recorded is read from its message.
-        r.error ? r.errorKind ?? errorKindOf(r.error) : null,
+        rowErrorKind(r),
         failureOfRow(r)?.kind ?? null, failureOfRow(r)?.detail ?? null,
         // The seed the trial's scenario was minted from, where its context kept one: the trial's own
         // for every scenario family today, a random one for restock before 2026-09-16 — two such
         // rows on one trial seed are two inventories, never repeats of one, and neither is the
         // instance that seed names now.
         num(r.ctx?.seed),
+        // How far a reply had got when it was cut off, less the end of its text: what `describeCutOff` reads.
+        r.cutOff ? json({ ...r.cutOff, tail: undefined }) : null,
       ));
       // A cell as `summarize` reads it: `runs` is every trial, `scored` the ones with an answer; the
       // rates and latencies are over the scored ones (null where there was none, or nothing a rate
@@ -255,10 +259,12 @@ function runFilter({ q = null, task = null, client = null, mode = null, since = 
   return { clause: where.length ? "where " + where.join(" and ") : "", params };
 }
 
-// Run headers, newest first, filtered.
-export function queryRuns({ limit = 100, ...filters } = {}) {
+// Run headers, newest first, filtered: `limit` of them (at most 1000 in one answer) from the
+// `offset`-th on, so a listing can page back past a thousand. Runs created in the same instant go by
+// id, or two pages could hold one of them twice and the other never.
+export function queryRuns({ limit = 100, offset = 0, ...filters } = {}) {
   const { clause, params } = runFilter(filters);
-  return openStore().prepare(`select * from runs ${clause} order by created_at desc limit ?`).all(...params, Math.max(1, Math.min(1000, Number(limit) || 100))).map(headerOf);
+  return openStore().prepare(`select * from runs ${clause} order by created_at desc, id desc limit ? offset ?`).all(...params, Math.max(1, Math.min(1000, Number(limit) || 100)), Math.max(0, Math.floor(Number(offset)) || 0)).map(headerOf);
 }
 
 // How many runs the same filters match — a listing's total, which `queryRuns` (capped at 1000
@@ -297,6 +303,46 @@ export function measurementRows({ client = null, clients = null, since = null, u
 // A measurement's rows, one per trial (`answering` in holes.js — the reading `mergedRows` gives a
 // run file and its fills, here over indexed rows whose `runId` is already the root's).
 const oncePerTrial = (rows) => answering(rows, (r) => `${r.runId}|${trialKey(r)}`);
+
+// Does the index hold what a reader of every run file would find? Asked after `indexRuns()`, which has
+// just read each file that changed. Not when a file it does not hold is a run all the same (one with
+// no config, one saved under another name than its id), nor while a run is still going: its rows are in
+// its file after every trial and in the index only once it ends.
+function holdsEveryRun() {
+  const held = new Map(openStore().prepare("select id, status from runs").all().map((r) => [r.id, r.status]));
+  const dir = runsDir();
+  return readdirSync(dir).filter((f) => f.endsWith(".json")).every((f) => {
+    const status = held.get(f.replace(/\.json$/, ""));
+    if (status !== undefined && status !== "running") return true;
+    try { const doc = JSON.parse(readFileSync(join(dir, f), "utf8")); return !(Array.isArray(doc?.rows) && doc.id); } catch { return true; } // unreadable: nobody reads it
+  });
+}
+
+// Every saved run as the failure view needs it — { id, createdAt, parent, rows } in the order of the
+// files, each row with its task, mode, client, index, verdict, reason, error, failure kind and cut-off —
+// read from the index, or null where the index cannot stand in for the files: there is none, or it
+// does not hold them all (`holdsEveryRun`). `keep(client)` names the clients whose rows are wanted; every
+// run comes back, rows or none, since a fill's place in its chain is told from the runs between.
+export function savedRunsSlim({ keep = () => true } = {}) {
+  if (!existsSync(dbPath())) return null;
+  indexRuns();
+  if (!holdsEveryRun()) return null;
+  const d = openStore();
+  const runs = new Map(d.prepare("select id, created_at, parent_run, parent_kind from runs").all()
+    .map((r) => ({ file: `${r.id}.json`, id: r.id, createdAt: r.created_at, parent: r.parent_run ? { id: r.parent_run, kind: r.parent_kind } : null, rows: [] }))
+    .sort((a, b) => (a.file < b.file ? -1 : 1)).map(({ file: _file, ...run }) => [run.id, run]));
+  const clients = d.prepare("select distinct client from trials").all().map((r) => r.client).filter((c) => c !== null && keep(c));
+  if (!clients.length) return [...runs.values()];
+  const rows = d.prepare(`select run_id, task, mode, client, base_client, trial_index, correct, reason, error, error_kind, failure_kind, failure_detail, cut_off
+    from trials where client in (${clients.map(() => "?").join(",")}) order by run_id, idx`).all(...clients);
+  for (const r of rows) {
+    runs.get(r.run_id)?.rows.push({
+      task: r.task, mode: r.mode, client: r.client, baseClient: r.base_client, index: r.trial_index, correct: !!r.correct, reason: r.reason, error: r.error,
+      errorKind: r.error_kind, failure: r.failure_kind ? { kind: r.failure_kind, detail: r.failure_detail } : null, cutOff: r.cut_off ? JSON.parse(r.cut_off) : null,
+    });
+  }
+  return [...runs.values()];
+}
 
 // The fills of a run, oldest first — the fills of its fills included, since a fill that lost trials
 // again is filled in turn. Headers, as `queryRuns` gives them.

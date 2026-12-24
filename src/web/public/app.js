@@ -3,7 +3,7 @@
 // Summaries come from the runner itself (served as /lib/runner.js), so a run in flight, a run
 // loaded from history, and the CLI all report the same numbers through the same code.
 
-import { summarize, describeSignificance, describeUnmatched, isStructuredMode, twoByTwo, DEFAULT_MODES, describeStability, describePaired, describePower, compareRows } from "/lib/runner.js";
+import { summarize, describeSignificance, describeUnmatched, describeTreated, describeCapabilityDelta, rowErrorKind, isStructuredMode, twoByTwo, describeBox, DEFAULT_MODES, describeStability, describePaired, describePower, compareRows } from "/lib/runner.js";
 import { failureOptsFrom, describeCutOff } from "/lib/failures.js";
 import { describeEstimate, rereadGauge } from "/lib/gauge.js";
 // Helpers the libraries may or may not carry (the gauge's command line, the comparison's note on
@@ -97,7 +97,7 @@ const state = {
   filter: "all",     // all | failures | errors | harness
   trialQuery: "",    // the trial log's search box
   trialLimit: 100,   // rows of the trial log drawn (a long run is paged, not dumped)
-  historyLimit: 100, // past runs listed in the header (the list's last option pages further back)
+  historyLimit: 100, // past runs listed in the header (the list's last option goes further back, to the first run there is)
   fills: null,       // { of: run id, ids: [fill ids], merged: bool } — the open run's fills, when it has any
   endpoints: {},     // endpoint key → { state, note } while a run waits on one (the runner's `endpoint` event)
   detail: -1,        // index into filteredRows(), -1 = closed
@@ -788,6 +788,7 @@ async function openRun(id) {
       if (!same) {
         state.compare = { a: null, b: null, runId: "", rows: null, mode: "", seedRuns: null };
         state.regressions = {};
+        state.ladders = {};
         state.endpoints = {};
         state.filter = "all";
         state.trialQuery = "";
@@ -797,7 +798,9 @@ async function openRun(id) {
         state.trialLimit = TRIAL_PAGE;
       }
       syncControls();
-      if (!same) { state.fills = null; if (!isLive()) lookForFills(msg.run.id); }
+      // A run whose holes were filled later (replay --holes) is one measurement with its fills: the
+      // snapshot names the runs that filled it, and the report offers the rows merged (readWithFills).
+      if (!same) state.fills = !isLive() && msg.filledFrom?.length ? { of: msg.run.id, ids: msg.filledFrom, merged: false } : null;
       renderReport();
       if (same && state.detail >= 0) renderDetail();
     } else if (msg.type === "start") {
@@ -892,17 +895,9 @@ async function openRun(id) {
   };
 }
 
-// A run whose holes were filled later (replay --holes) is one measurement with its fills: the
-// server says which runs filled it, and can hand the rows back merged — each hole replaced by the
-// scored row a fill has for it. The merged reading is for the page only; no file is changed.
-async function lookForFills(id) {
-  try {
-    const d = await getJSON(`/api/runs/${id}`);
-    if (state.run?.id !== id || !d.filledFrom?.length) return;
-    state.fills = { of: id, ids: d.filledFrom, merged: false };
-    renderReport();
-  } catch { /* the run is shown as saved */ }
-}
+// The open run read with its fills, or alone again: the server hands the rows back merged — each
+// hole replaced by the scored row a fill has for it. The merged reading is for the page only; no file
+// is changed.
 async function readWithFills(on) {
   const id = state.fills?.of;
   if (!id || state.run?.id !== id) return;
@@ -978,13 +973,27 @@ async function removeRun() {
 }
 
 let historyTimer = null;
+let historyAsk = 0;
 const MORE_RUNS = "__more";
+const RUNS_AT_ONCE = 1000; // what one answer of /api/runs holds at most
 
 // The newest runs, a page at a time: the list says how many there are in all, and its last option
-// loads further back — it used to stop at a hundred without a word.
+// loads further back — it used to stop at a hundred without a word, and then at a thousand, which is
+// all one answer holds: past that the rest is asked for from where the answer before it ended.
 async function refreshHistory() {
   const q = $("#history-filter")?.value.trim() ?? "";
-  const { runs, total } = await getJSON(`/api/runs?limit=${state.historyLimit}${q ? `&q=${encodeURIComponent(q)}` : ""}`);
+  const ask = ++historyAsk;
+  const runs = [], seen = new Set();
+  let total = 0;
+  for (let offset = 0; offset < state.historyLimit;) {
+    const page = await getJSON(`/api/runs?limit=${Math.min(RUNS_AT_ONCE, state.historyLimit - offset)}${offset ? `&offset=${offset}` : ""}${q ? `&q=${encodeURIComponent(q)}` : ""}`);
+    if (ask !== historyAsk) return; // asked again meanwhile (the filter, a run that ended): that answer is the list
+    total = page.total;
+    // A run saved between two answers moves every other one place down: the one met twice is listed once.
+    for (const r of page.runs) if (!seen.has(r.id)) { seen.add(r.id); runs.push(r); }
+    offset += page.runs.length;
+    if (!page.runs.length || offset >= total) break;
+  }
   const sel = $("#history");
   // The run being opened is the one to select: its snapshot may not have arrived yet (a launch
   // lists before it does), and until then `state.run` is still the run before it.
@@ -1104,7 +1113,11 @@ function renderHeadline(s) {
     if (s.multiple) col.append(el("div", { className: "sub", title: "with many task × model cells some look significant by chance; Bonferroni divides α by the number of comparisons" }, `${s.multiple.comparisons} cells · ${s.multiple.significantRaw} significant · ${s.multiple.significantBonferroni} after Bonferroni`));
     const left = describeUnmatched(s.delta);
     if (left) col.append(el("div", { className: "sub", title: "the delta pools the task × model cells that ran in both modes; rows with no counterpart on the other side (an arm's harness rows, a one-mode task) are left out of it" }, left));
+    const treated = describeTreated(s.delta);
+    if (treated) col.append(el("div", { className: "sub", title: s.delta.treated.only ? "" : "the delta is over the plain models; a treated variant has its own column here and its own cells in the matrix" }, treated));
   }
+  // The limits it ran under, where it was given any of its own: the time of a request, what it might cost.
+  for (const line of run.limitLines ?? []) col.append(el("div", { className: "sub" }, line));
   // Gates: the thresholds this run was judged against (cli --gate / --gates), with what missed.
   if (run.gates) {
     const g = run.gates;
@@ -1191,7 +1204,7 @@ function renderHeadline(s) {
       none
         ? el("div", { className: "sub" }, "no scored trials")
         : el("div", { className: "sub", title: `avg ${fmtMs(st.avgLatencyMs)} · max ${fmtMs(st.latencyMaxMs)}` }, `${st.correct}/${st.scored ?? st.runs} · p50 ${fmtMs(st.latencyP50Ms)} · p95 ${fmtMs(st.latencyP95Ms)}`),
-      (st.errors ?? 0) > 0 ? el("div", { className: "sub", title: "trials that produced no answer to score (the endpoint, the request, a timeout) — left out of the percentage" }, `${plural(st.errors, "error row")} left out`) : null,
+      (st.errors ?? 0) > 0 ? el("div", { className: "sub", title: "trials that produced no answer to score (the endpoint, the request, a timeout, a tool call the server could not read) — left out of the percentage" }, `${plural(st.errors, "error row")} left out`) : null,
       st.ttftP50Ms !== null && st.ttftP50Ms !== undefined ? el("div", { className: "sub", title: "median time to the first token of any kind, and to the first answer token" }, `first token ${fmtMs(st.ttftP50Ms)} · answer ${fmtMs(st.ttfaP50Ms ?? st.ttftP50Ms)}`) : null,
       s.stability?.[m]?.repeated ? el("div", { className: "sub", title: "agreement: share of a cell's repeated trials that gave the same canonical answer (tasks with fixed truth: health, reason, regex) · flaky: repeated cells with both passes and failures" }, describeStability(s.stability[m])) : null,
       el("div", { className: "bar" }, el("i", { className: m === "noHarness" ? "grey" : "", style: { width: `${none ? 0 : st.correctPct}%` } })),
@@ -1225,7 +1238,7 @@ function renderTwoByTwo(s) {
     el("span", { title: "average lift from adding tools, across both schema settings" }, `tools ${pp(box.toolsEffect)}`),
     el("span", { title: "average lift from adding the schema, across both tool settings" }, `schema ${pp(box.schemaEffect)}`),
     el("span", { title: "how much the two together differ from the sum of their separate effects" }, `interaction ${pp(box.interaction)}`),
-    Number.isFinite(box.matched) ? el("span", { title: `the effects compare the same tasks in every mode: a task × model cell counts only when it ran in all the modes shown${box.dropped?.length ? ` · left out: ${box.dropped.slice(0, 12).join(", ")}${box.dropped.length > 12 ? ", …" : ""}` : ""}` }, `over ${box.matched} of ${box.total ?? box.matched + (box.dropped?.length ?? 0)} task × model cells`) : null,
+    el("span", { title: `the effects compare the same tasks in every mode: a task × model cell counts only when it ran in all the modes shown${box.dropped?.length ? ` · left out: ${box.dropped.slice(0, 12).join(", ")}${box.dropped.length > 12 ? ", …" : ""}` : ""}${box.treatedOnly ? "" : " · and they are over the plain models: a treated variant is its base model again"}` }, describeBox(box) || `over ${box.matched} of ${box.total} task × model cells`),
   );
   const cell = (mode) => {
     const c = box.grid[mode];
@@ -1337,7 +1350,7 @@ function renderLive() {
         // A row with an error never produced an answer to score: hatched, not red.
         const verdict = c.row ? (c.row.error ? "error" : c.row.correct ? "pass" : "fail") : null;
         const cls = verdict ?? (running.has(c.key) ? "running" : live ? "queued" : "notrun");
-        const status = c.row ? `${verdict}${c.row.error && c.row.errorKind ? ` (${c.row.errorKind})` : ""} · ${c.row.error ?? c.row.reason}` : cls === "notrun" ? "not run" : cls;
+        const status = c.row ? `${verdict}${c.row.error ? ` (${rowErrorKind(c.row)})` : ""} · ${c.row.error ?? c.row.reason}` : cls === "notrun" ? "not run" : cls;
         const label = `${c.task} · ${MODE_LABEL[c.mode] ?? c.mode} · ${c.client} #${c.index}${c.attempts > 1 ? ` (attempt ${c.attempt} of ${c.attempts})` : ""} · ${status}`;
         // Not a tab stop of its own: the grid has one, set below, and the arrow keys move inside it.
         const cell = el("button", { type: "button", className: `cell ${cls}`, title: label, disabled: !c.row, tabIndex: -1, dataset: { key: c.key } });
@@ -1460,7 +1473,7 @@ function walkSvg(f) {
   for (const rung of [0, top]) svg.append(svgEl("line", { class: "rung", x1: L, x2: W - R, y1: y(rung), y2: y(rung) }), svgEl("text", { x: L - 4, y: y(rung) + 3, "text-anchor": "end" }, shortLevel(f.family, f.ladder[rung])));
   if (f.position === "on" && Number.isFinite(f.rung)) svg.append(svgEl("line", { class: "mark", x1: L, x2: W - R, y1: y(Math.max(0, Math.min(top, f.rung))), y2: y(Math.max(0, Math.min(top, f.rung))) }));
   if (f.path.length > 1) svg.append(svgEl("polyline", { class: "path", points: f.path.map((t, i) => `${x(i)},${y(t.rung)}`).join(" ") }));
-  f.path.forEach((t, i) => svg.append(svgEl("circle", { class: t.correct ? "pass" : "miss", cx: x(i), cy: y(t.rung), r: 3 }, svgEl("title", {}, `trial ${i + 1}: ${f.family} ${shortLevel(f.family, t.level)} #${t.index} — ${t.correct ? "pass" : t.timedOut ? `timed out${t.timedOut === "writing" ? " while still writing" : t.timedOut === "reading" ? " before a first token" : ""}, a miss` : "miss"}`))));
+  f.path.forEach((t, i) => svg.append(svgEl("circle", { class: t.correct ? "pass" : "miss", cx: x(i), cy: y(t.rung), r: 3 }, svgEl("title", {}, `trial ${i + 1}: ${f.family} ${shortLevel(f.family, t.level)} #${t.index} — ${t.correct ? "pass" : t.timedOut ? `timed out${t.timedOut === "writing" ? " while still writing" : t.timedOut === "reading" ? " before a first token" : ""}, a miss` : t.malformed ? "a tool call the server could not read, a miss" : "miss"}`))));
   return svg;
 }
 function renderGauge() {
@@ -1468,7 +1481,7 @@ function renderGauge() {
   const box = $("#gauge");
   box.replaceChildren();
   // Read again from the walks the run kept, so an older gauge is read the way a new one is.
-  // With its rows, which say what a re-score decided and which misses were timeouts.
+  // With its rows, which say what a re-score decided and which misses gave no answer: a timeout, an unreadable tool call.
   const g = rereadGauge(state.run?.gauge, state.run?.rows);
   const fams = Object.values(g?.byFamily ?? {});
   block.hidden = !fams.length;
@@ -1486,10 +1499,10 @@ function renderGauge() {
     // says why in its reading already.
     const own = !f.stopped || ["reversals", "trials", "ceiling", "floor"].includes(f.stopped) ? "" : String(f.stopped);
     const stop = f.trials ? (gaugeLib.stopNote?.(f) ?? own) : "";
-    const late = gaugeLib.clockNote?.(f) ?? "", steady = gaugeLib.steadyNote?.(f) ?? "";
+    const late = gaugeLib.clockNote?.(f) ?? "", calls = gaugeLib.callNote?.(f) ?? "", steady = gaugeLib.steadyNote?.(f) ?? "";
     box.append(
       el("div", { className: "fam", title: `ladder: ${f.ladder.map((l) => shortLevel(f.family, l)).join(" ")}` }, f.family),
-      el("div", { className: `reading${f.position === "on" ? "" : " open"}`, title: f.position === "on" ? `95% likelihood band ${f.band?.low}–${f.band?.high}${f.reversals?.length ? ` · reversals at ${f.reversals.join(", ")}` : ""}` : "" }, describeEstimate(f), stop ? el("small", {}, `walk ended: ${stop}`) : null, late ? el("small", { title: (gaugeLib.clockAdvice?.(f) ?? []).join("\n") }, late) : null, steady ? el("small", { title: gaugeLib.STEADY_ADVICE ?? "" }, steady) : null),
+      el("div", { className: `reading${f.position === "on" ? "" : " open"}`, title: f.position === "on" ? `95% likelihood band ${f.band?.low}–${f.band?.high}${f.reversals?.length ? ` · reversals at ${f.reversals.join(", ")}` : ""}` : "" }, describeEstimate(f), stop ? el("small", {}, `walk ended: ${stop}`) : null, late ? el("small", { title: (gaugeLib.clockAdvice?.(f) ?? []).join("\n") }, late) : null, calls ? el("small", {}, calls) : null, steady ? el("small", { title: gaugeLib.STEADY_ADVICE ?? "" }, steady) : null),
       el("div", { className: "n", title: "the highest level with two passes and more passes than misses" }, lvl(f, f.cleared)),
       el("div", { className: "n", title: "the lowest level with two misses and more misses than passes" }, lvl(f, f.failed)),
       el("div", { className: "n", title: f.lost ? "lost: trials the endpoint did not answer — run again, not counted as misses" : "" }, `${f.trials}${f.lost ? ` +${f.lost} lost` : ""}`),
@@ -1499,6 +1512,7 @@ function renderGauge() {
   // What a family's index rule makes every trial ask is a sentence. In the family's column it was
   // fifteen short lines, and the grid scrolls sideways when narrow, so it stands under the grid.
   $("#gauge-asks").replaceChildren(...fams.filter((f) => f.asks).map((f) => el("div", {}, `${f.family} asks ${f.asks}`)));
+  renderBeside(g);
   // In place of "replay run": the command that walks it again (see isGauge). Under the grid, not
   // in it: the grid scrolls sideways when its columns do not fit, and the command should not.
   const parts = gaugeCommand(state.run);
@@ -1517,11 +1531,37 @@ function renderGauge() {
   }
 }
 
+// The other models gauged on this run's ladders in its mode, each with its newest finished walk,
+// against the readings of the run on screen: the table `cli ladders` prints (`ladderTable` in
+// gauge.js), with the verdict under each reading. Hidden while no other model has one.
+function renderBeside(g) {
+  const box = $("#gauge-beside");
+  const run = state.run;
+  const key = `${run.id}|${g.mode}`; // asked again with every run opened: a gauge may have been saved since
+  fetchOnce(state.ladders ??= {}, key, `/api/ladders?mode=${encodeURIComponent(g.mode)}`, { clients: [] });
+  const families = Object.keys(g.byFamily);
+  const others = (state.ladders[key]?.clients ?? []).filter((c) => c.name !== g.client && families.some((f) => c.readings[f]?.trials));
+  box.hidden = !others.length;
+  if (!others.length) return box.replaceChildren();
+  const own = gaugeLib.newestReadings([{ runId: run.id, createdAt: run.createdAt, params: run.config?.modelParams, limit: run.gaugeLimit, gauge: g }]);
+  const table = gaugeLib.ladderTable([{ name: g.client, readings: own }, ...others], { families });
+  // A column is never narrower than its readings (they do not wrap, and one ran over the next model's); the verdicts wrap.
+  const grid = el("div", { className: "costview", style: { gridTemplateColumns: `minmax(80px, 0.6fr) repeat(${table.columns.length}, minmax(min-content, 1fr))` } },
+    ["family", ...table.columns].map((c, i) => el("div", { className: "mh" }, i === 1 ? `${c} (this run)` : c)),
+    table.rows.map((r) => [el("div", {}, r.family), ...r.cells.map((c, i) => {
+      const v = r.against[i];
+      return el("div", { className: "num" }, `${c.text}${c.marks ? ` [${c.marks}]` : ""}`, v && v.verdict !== "missing" ? el("small", { className: /higher|lower/.test(v.verdict) ? "told" : "" }, gaugeLib.describeVerdict(v)) : null);
+    })]).flat());
+  return box.replaceChildren(
+    el("div", { className: "asks" }, "Beside the other gauged models: the newest finished walk of each, against this run. Higher or lower only where the two bands do not meet; undecided is neither better nor equal."),
+    grid, el("div", { className: "asks" }, gaugeLib.ladderNotes(table).map((n) => el("div", {}, n))));
+}
+
 // Why trials failed: per client and mode, the failed trials by kind — what would have to change
 // for them to pass — as a stacked bar and the counts, with the commonest details under each row.
 const KIND_ORDER = ["delivery", "value", "conduct", "tool", "safety", "infra"];
 const KIND_TITLE = {
-  delivery: "delivery — no answer a scorer could read: empty, cut off, not JSON, hedged, timed out",
+  delivery: "delivery — no answer a scorer could read: empty, cut off, not JSON, hedged, timed out, or a tool call the server could not read",
   value: "value — an answer, and it is wrong (near: close; partial: some parts; state: the server left wrong; ungrounded: nothing to read it from)",
   conduct: "conduct — done the wrong way: wrote before asking, touched what it should not, never confirmed, refused, missed an instruction",
   tool: "tool — tools unused, left half done, or used with the wrong arguments",
@@ -1566,16 +1606,18 @@ function renderCost(s) {
   block.hidden = !rows.length;
   if (!rows.length) return;
   const withReasoning = rows.some((c) => c.reasoningCharsMean > 0 || c.reasoningTokensMean > 0);
-  $("#cost-legend").replaceChildren(el("span", {}, `prices from the table on the run's day · $/correct = the run's spend divided by its right answers${withReasoning ? " · reasoning = characters of thinking returned per trial" : ""}`));
+  $("#cost-legend").replaceChildren(el("span", {}, `prices from the table on the run's day · $/correct = the run's spend divided by its right answers${rows.some((c) => c.understated) ? " · may be understated = priced at the base rate, but a request may have been long enough for a dearer one and the trial does not keep its requests apart" : ""}${withReasoning ? " · reasoning = characters of thinking returned per trial" : ""}`));
   const cols = ["model", "mode", "correct", "total", "per trial", "per correct", "p50 latency", "tokens", ...(withReasoning ? ["reasoning"] : [])];
   box.style.gridTemplateColumns = `minmax(150px, 1.4fr) minmax(74px, 0.9fr) minmax(108px, 1.2fr) repeat(${cols.length - 3}, minmax(66px, 1fr))`;
   box.append(...cols.map((c) => el("div", { className: "mh" }, c)));
   for (const c of rows) {
+    // Under the total, on lines of their own: beside it they ran over the two columns that follow.
+    const notes = [c.unpriced ? `${c.unpriced} unpriced` : "", c.understated ? `${c.understated} may be understated` : ""].filter(Boolean);
     box.append(
       el("div", { className: "ellipsis", title: c.client }, c.client),
       el("div", {}, MODE_LABEL[c.mode] ?? c.mode),
       el("div", { className: "num" }, `${c.correct}/${c.runs} · ${fmtPct(c.correctPct)}`),
-      el("div", { className: "num" }, c.priced ? fmtUsd(c.costUsd) + (c.unpriced ? ` (${c.unpriced} unpriced)` : "") : el("span", { className: "faint" }, "no price")),
+      el("div", { className: "num" }, ...(c.priced ? [fmtUsd(c.costUsd), ...notes.map((n) => el("div", { className: "sub" }, n))] : [el("span", { className: "faint" }, "no price")])),
       el("div", { className: "num" }, c.priced ? fmtUsd(c.costPerTrialUsd) : "—"),
       el("div", { className: "num" }, c.priced ? fmtUsd(c.costPerCorrectUsd) : "—"),
       el("div", { className: "num" }, fmtMs(c.latencyP50Ms)),
@@ -1607,7 +1649,7 @@ function renderScorecard(s) {
   if (!caps.length) return;
   const clients = s.clients;
   const settled = !isLive();
-  $("#scorecard-legend").replaceChildren(el("span", {}, "harness % with its 95% band · raw % · delta — pooled over the run's tasks carrying the tag; the sparkline is the capability over the client's saved runs, oldest first"));
+  $("#scorecard-legend").replaceChildren(el("span", {}, "harness % with its 95% band · raw % — pooled over the run's tasks carrying the tag · delta over those of them scored in both modes; the sparkline is the capability over the client's saved runs, oldest first"));
   if (settled) {
     for (const client of clients) {
       fetchOnce(state.regressions ??= {}, client, `/api/regressions?client=${encodeURIComponent(client)}`, { own: { flags: [] }, vsParent: null });
@@ -1655,7 +1697,8 @@ function renderScorecard(s) {
       const sub = el("div", { className: "sub" },
         h ? el("span", { title: `${h.correct}/${h.runs} correct with the harness` }, `harness ${band(h)}`) : null,
         r ? el("span", { className: "muted", title: `${r.correct}/${r.runs} correct free-form` }, `raw ${band(r)}`) : null,
-        st.delta ? el("span", { className: `delta ${st.delta.deltaPp > 0 ? "up" : st.delta.deltaPp < 0 ? "down" : ""}` }, signedPp(st.delta.deltaPp, 0)) : null);
+        st.delta ? el("span", { className: `delta ${st.delta.deltaPp > 0 ? "up" : st.delta.deltaPp < 0 ? "down" : ""}`, title: describeCapabilityDelta(st) }, `${signedPp(st.delta.deltaPp, 0)}${st.unmatched?.noHarness || st.unmatched?.harness ? " over the tasks in both modes" : ""}`)
+          : h && r ? el("span", { className: "muted" }, describeCapabilityDelta(st)) : null);
       const series = (state.trends[client]?.series ?? []).filter((p) => p.byCapability[cap]);
       if (series.length >= 2) {
         const values = series.map((p) => p.byCapability[cap].harness?.correctPct ?? null);
@@ -1945,7 +1988,7 @@ function renderTrials() {
     const tools = TOOL_MODES.has(r.mode) ? plural(calls, "call") : "—";
     const schema = r.schemaValid === null || r.schemaValid === undefined ? "—" : r.schemaValid ? "valid" : "invalid";
     const row = el("div", { className: `trow${i === state.detail ? " active" : ""}`, role: "button", tabIndex: 0 },
-      el("span", { className: `sq ${r.error ? "error" : r.correct ? "pass" : "fail"}`, title: r.error ? `error${r.errorKind ? ` · ${r.errorKind}` : ""}` : r.correct ? "pass" : "fail" }),
+      el("span", { className: `sq ${r.error ? "error" : r.correct ? "pass" : "fail"}`, title: r.error ? `error · ${rowErrorKind(r)}` : r.correct ? "pass" : "fail" }),
       el("span", {}, r.task),
       el("span", { className: "muted" }, MODE_LABEL[r.mode] ?? r.mode),
       el("span", { className: "muted ellipsis", title: r.client }, r.model, rowTag(r) ? el("i", { className: "vtag" }, rowTag(r)) : null),
@@ -2052,7 +2095,7 @@ function renderDetail() {
   $("#scrim").hidden = false;
 
   $("#detail-crumbs").replaceChildren(
-    el("span", { className: `pill-verdict ${r.correct ? "pass" : "fail"}` }, r.error ? `error${r.errorKind ? ` · ${r.errorKind}` : ""}` : r.correct ? "pass" : "fail"),
+    el("span", { className: `pill-verdict ${r.correct ? "pass" : "fail"}` }, r.error ? `error · ${rowErrorKind(r)}` : r.correct ? "pass" : "fail"),
     el("span", { className: "muted" }, `${r.task} · ${MODE_LABEL[r.mode] ?? r.mode} · #${r.index}`),
     el("span", { className: "faint", id: "detail-count" }),
   );

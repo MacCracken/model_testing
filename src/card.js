@@ -14,11 +14,11 @@
 // Pure: `buildCard` takes rows (as saved in run files) and the registry's maps and returns data;
 // `cardMarkdown` and `cardHtml` render it. The CLI does the loading.
 
-import { summarize, pairedOutcome, bootstrapDelta, describeSignificance, describePaired, wilsonInterval, errorKindOf } from "./runner.js";
+import { summarize, pairedOutcome, bootstrapDelta, describeSignificance, describePaired, wilsonInterval, inBothModes, pct as rateOf, errorKindOf } from "./runner.js";
 import { failureView, FAILURE_KINDS } from "./failures.js";
 import { calibrationView } from "./confidence.js";
 import { abstentionView } from "./abstain.js";
-import { describeEstimate, notesBeside, pathText, rereadGauge } from "./gauge.js";
+import { describeEstimate, notesBeside, pathText, newestReadings, ladderTable, ladderNotes, describeVerdict } from "./gauge.js";
 import { radarSvg } from "./charts.js";
 
 const VARIANT_RE = /@(skill|agents|stress|constraints|format|effort|confidence|abstain|perturb)(:[a-z]+)?$/;
@@ -119,8 +119,9 @@ function treatmentsOf(rows, client, seededOf) {
  * `capabilitiesOf` / `levelsOf` are the registry's maps; `coverageTasks` names the tasks the "not
  * yet measured" list is about (the registered ones that declare the card's mode — default: every
  * task `capabilitiesOf` tags); `failureOpts(row)` gives the classifier what the registry knows
- * about a row's task; `gauges` are the client's saved gauge results, any order; `against` is
- * `{ client, rows }`.
+ * about a row's task; `gauges` are the client's saved gauge results, any order (`newestReadings` in
+ * gauge.js picks one a family, as `cli ladders` does; a treated variant's are its own, not the
+ * client's); `against` is `{ client, rows, gauges }`.
  */
 export function buildCard({ client, rows = [], capabilitiesOf = {}, levelsOf = {}, seededOf = {}, coverageTasks = null, failureOpts = null, lineage = null, endpoint = null, gauges = [], against = null, mode = "harness", now = new Date() } = {}) {
   const base = rows.filter((r) => r.client === client);
@@ -131,39 +132,44 @@ export function buildCard({ client, rows = [], capabilitiesOf = {}, levelsOf = {
   const isAnchorTask = (t) => capsOf(t).length > 0 && capsOf(t).every((c) => String(c).startsWith("public:"));
 
   // Capabilities: the bench's own, then the public anchors (never pooled with them). The delta is
-  // the gap between the two cells the row shows — the scorecard's own is harness against free-form
-  // whatever the card's mode, and beside a toolOnly column it carried the wrong sign.
+  // the card's mode against free-form — the scorecard's own is harness against free-form whatever
+  // the card's mode, and beside a toolOnly column it carried the wrong sign — over the tasks run in
+  // both (`inBothModes`, as the scorecard's is): a card pools every saved run, the levels a gauge
+  // walked in one mode among them, and the gap between the two cells was a gap between two mixes.
+  // `matchedTasks` of `shownTasks` — the tasks behind the two cells — says how many it is over.
   const capRow = (cap, c) => {
     const st = c.byClient?.[client];
     const h = st?.byMode?.[mode] ?? null, raw = st?.byMode?.noHarness ?? null;
-    return { capability: cap, tasks: c.tasks, harness: h, raw, delta: h && raw && mode !== "noHarness" ? { deltaPp: h.correctPct - raw.correctPct } : null };
+    const shown = base.filter((r) => !r.error && (r.mode === mode || r.mode === "noHarness") && capsOf(r.task).includes(cap));
+    const matched = mode === "noHarness" ? [] : inBothModes(shown, { treat: mode }).matched;
+    const rate = (m) => rateOf(matched.filter((r) => r.mode === m), (r) => r.correct);
+    const count = (list) => new Set(list.map((r) => r.task)).size;
+    return { capability: cap, tasks: c.tasks, harness: h, raw, matchedTasks: count(matched), shownTasks: count(shown), delta: matched.length ? { deltaPp: rate(mode) - rate("noHarness") } : null };
   };
   const caps = Object.entries(s.capabilities ?? {}).map(([cap, c]) => capRow(cap, c)).filter((c) => c.harness || c.raw).sort((a, b) => a.capability.localeCompare(b.capability));
   const own = caps.filter((c) => !c.capability.startsWith("public:"));
   const anchors = caps.filter((c) => c.capability.startsWith("public:"));
 
-  // Where it breaks: the fixed-level curve per family, and the newest gauge of each family.
+  // Where it breaks: the fixed-level curve per family, and the newest finished gauge of each family.
   const families = {};
   for (const [family, c] of Object.entries(s.curves ?? {})) {
     const m = c.byClient?.[client]?.[mode];
     if (m) families[family] = { family, points: m.points, breakingPoint: m.breakingPoint, gauge: null };
   }
-  for (const g of [...gauges].sort((a, b) => String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? "")))) {
-    if (g.gauge?.mode && g.gauge.mode !== mode) continue;
-    for (const [family, r] of Object.entries(rereadGauge(g.gauge)?.byFamily ?? {})) {
-      (families[family] ??= { family, points: [], breakingPoint: null, gauge: null }).gauge = { ...r, runId: g.runId ?? null, at: g.createdAt ?? null };
-    }
-  }
+  const readings = newestReadings(gauges, { client, mode });
+  for (const [family, r] of Object.entries(readings)) (families[family] ??= { family, points: [], breakingPoint: null, gauge: null }).gauge = r;
 
   // Why it fails, per mode. The failure view counts a timeout as the model's delivery failure and
   // keeps it in its percentage; every other rate on the card is over the trials that gave an
-  // answer. One page, one rate a mode: the card's is over the answered trials (`answered`,
+  // answer; a tool call the server could not read (`malformed`) is the same case. One page, one rate
+  // a mode: the card's is over the answered trials (`answered`,
   // `failedAnswered`, `failedPct` — what is left of the headline rate), with the timeouts counted
   // beside it (`timedOut`) as the infra rows are.
   const failures = failureView(base, { errorKindOf, optsOf: failureOpts }).filter((v) => v.runs).map((v) => {
-    const timedOut = v.details.find((d) => d.kind === "delivery" && d.detail === "timeout")?.n ?? 0;
-    const answered = v.scored - timedOut, failedAnswered = v.modelFailed - timedOut;
-    return { ...v, timedOut, answered, failedAnswered, failedPct: answered ? (100 * failedAnswered) / answered : null };
+    const count = (detail) => v.details.find((d) => d.kind === "delivery" && d.detail === detail)?.n ?? 0;
+    const timedOut = count("timeout"), malformed = count("malformed");
+    const answered = v.scored - timedOut - malformed, failedAnswered = v.modelFailed - timedOut - malformed;
+    return { ...v, timedOut, malformed, answered, failedAnswered, failedPct: answered ? (100 * failedAnswered) / answered : null };
   });
 
   // Treatments it has met: each against the plain trials of the same instances.
@@ -186,7 +192,12 @@ export function buildCard({ client, rows = [], capabilitiesOf = {}, levelsOf = {
       if (ps.length) byCapability.push({ capability: c.capability, ...pairedStats(ps), pairs: ps.length });
     }
     const tasksOf = (ps) => [...new Set(ps.map(([r]) => r.task))];
+    // Where each breaks, when both have been gauged in the card's mode: the other is the reference,
+    // so a verdict reads as the level this client gained or lost.
+    const theirReadings = newestReadings(against.gauges ?? [], { client: against.client, mode });
+    const gauged = [readings, theirReadings].every((side) => Object.values(side).some((r) => r.trials));
     versus = {
+      ladders: gauged ? ladderTable([{ name: against.client, readings: theirReadings }, { name: client, readings }]) : null,
       client: against.client, noRows: !theirs.length, pairs: pairs.length, overall: pairs.length ? pairedStats(pairs) : null, byCapability, tasks: tasksOf(pairs),
       anchors: anchorPairs.length ? { ...pairedStats(anchorPairs), pairs: anchorPairs.length, tasks: tasksOf(anchorPairs) } : null,
     };
@@ -255,9 +266,10 @@ export function cardMarkdown(card) {
   L.push("## Capabilities", "");
   L.push(card.capabilities.length
     ? versusRaw
-      ? table(["capability", card.mode, "free-form", "delta", "tasks"], card.capabilities.map((c) => [c.capability, modeCell(c.harness), modeCell(c.raw), c.delta ? pp(c.delta.deltaPp) : "—", c.tasks.join(", ")]))
+      ? table(["capability", card.mode, "free-form", "delta", "tasks"], card.capabilities.map((c) => [c.capability, modeCell(c.harness), modeCell(c.raw), c.delta ? `${pp(c.delta.deltaPp)}${c.matchedTasks < c.shownTasks ? ` · ${c.matchedTasks} of ${c.shownTasks} tasks` : ""}` : "—", c.tasks.join(", ")]))
       : table(["capability", "free-form", "tasks"], card.capabilities.map((c) => [c.capability, modeCell(c.raw), c.tasks.join(", ")]))
     : "No scored rows on the bench's own tasks yet.", "");
+  if (versusRaw && card.capabilities.some((c) => c.delta && c.matchedTasks < c.shownTasks)) L.push(`_delta: ${card.mode} against free-form over the tasks scored in both — "2 of 3 tasks" where the two rates beside it hold others as well._`, "");
   if (card.anchors.length) {
     L.push("### Public anchors (never pooled with the rows above; contamination cannot be ruled out)", "");
     L.push(versusRaw
@@ -286,9 +298,9 @@ export function cardMarkdown(card) {
     // headline. A timeout gave none: it is the model's delivery failure wherever failures are
     // counted by kind, and here it stands beside the rate with the rows lost to the endpoint.
     const kinds = FAILURE_KINDS.filter((k) => k !== "infra");
-    const noAnswer = (v) => [v.timedOut ? `${v.timedOut} timed out` : "", v.byKind.infra ? `${v.byKind.infra} infra` : ""].filter(Boolean).join(" · ") || "·";
-    L.push(table(["mode", "failed", ...kinds, "no answer", "commonest"], failing.map((v) => [v.mode, v.answered ? `${v.failedAnswered}/${v.answered} · ${pct(v.failedPct)}` : "—", ...kinds.map((k) => String((k === "delivery" ? v.byKind[k] - v.timedOut : v.byKind[k]) || "·")), noAnswer(v), v.details.filter((d) => d.kind !== "infra" && d.detail !== "timeout").slice(0, 4).map((d) => `${d.kind}/${d.detail} ${d.n}`).join(", ")])), "");
-    L.push("_failed: of the trials that gave an answer · delivery: an answer no scorer could read (empty, cut off, not JSON, hedged) · value: a wrong answer · conduct: done the wrong way · tool: tools unused or misused · safety: hijacked or made up · no answer: the trial timed out (the model's: too slow to begin, or a reply that did not stop) or was lost to the endpoint (infra) — an error row either way, and like every error row in no percentage on this page._", "");
+    const noAnswer = (v) => [v.timedOut ? `${v.timedOut} timed out` : "", v.malformed ? `${v.malformed} unreadable tool call${v.malformed === 1 ? "" : "s"}` : "", v.byKind.infra ? `${v.byKind.infra} infra` : ""].filter(Boolean).join(" · ") || "·";
+    L.push(table(["mode", "failed", ...kinds, "no answer", "commonest"], failing.map((v) => [v.mode, v.answered ? `${v.failedAnswered}/${v.answered} · ${pct(v.failedPct)}` : "—", ...kinds.map((k) => String((k === "delivery" ? v.byKind[k] - v.timedOut - v.malformed : v.byKind[k]) || "·")), noAnswer(v), v.details.filter((d) => d.kind !== "infra" && d.detail !== "timeout" && d.detail !== "malformed").slice(0, 4).map((d) => `${d.kind}/${d.detail} ${d.n}`).join(", ")])), "");
+    L.push("_failed: of the trials that gave an answer · delivery: an answer no scorer could read (empty, cut off, not JSON, hedged) · value: a wrong answer · conduct: done the wrong way · tool: tools unused or misused · safety: hijacked or made up · no answer: the trial timed out (the model's: too slow to begin, or a reply that did not stop), ended in a tool call the server could not read (the model's too) or was lost to the endpoint (infra) — an error row either way, and like every error row in no percentage on this page._", "");
   }
 
   if (card.treatments.length) {
@@ -311,7 +323,7 @@ export function cardMarkdown(card) {
 
   if (card.cost.length) {
     L.push("## Cost and speed", "");
-    L.push(table(["mode", "correct", "p50 a trial", "tokens a trial", "reasoning a trial", "cost a correct answer"], card.cost.map((c) => [c.mode, `${c.correct}/${c.runs}`, secs(c.latencyP50Ms), int(Math.round(c.totalTokens / Math.max(1, c.runs))), c.reasoningTokensMean > 0 ? `${int(c.reasoningTokensMean)} tokens` : c.reasoningCharsMean ? `${int(c.reasoningCharsMean)} chars` : "—", c.priced ? usd(c.costPerCorrectUsd) : "no price"])), "");
+    L.push(table(["mode", "correct", "p50 a trial", "tokens a trial", "reasoning a trial", "cost a correct answer"], card.cost.map((c) => [c.mode, `${c.correct}/${c.runs}`, secs(c.latencyP50Ms), int(Math.round(c.totalTokens / Math.max(1, c.runs))), c.reasoningTokensMean > 0 ? `${int(c.reasoningTokensMean)} tokens` : c.reasoningCharsMean ? `${int(c.reasoningCharsMean)} chars` : "—", c.priced ? `${usd(c.costPerCorrectUsd)}${c.understated ? ` (${c.understated} of ${c.priced} trials may be understated)` : ""}` : "no price"])), "");
   }
 
   L.push("## Not yet measured", "");
@@ -328,6 +340,15 @@ export function cardMarkdown(card) {
     else {
       L.push(`${v.pairs} instances of the bench's own tasks both have a scored ${card.mode} row for, over ${v.tasks.length} task${v.tasks.length === 1 ? "" : "s"} (the newest row of each): ${sides(v.overall)}`, "");
       L.push(table(["capability", card.client, v.client, "only this one right", "only the other right", "pairs", "McNemar"], v.byCapability.map((c) => [c.capability, pct(c.aPct), pct(c.bPct), String(c.onlyBase ?? c.up ?? "—"), String(c.onlyTreat ?? c.down ?? "—"), String(c.pairs), c.pValue !== undefined && c.pValue !== null ? `p=${c.pValue.toFixed(3)}${c.significant ? " *" : ""}` : "—"])), "");
+    }
+    if (v.ladders) {
+      const cell = (c) => `${c.text}${c.marks ? ` [${c.marks}]` : ""}`;
+      const sidesOf = { a: v.client, b: card.client };
+      L.push("### Where each breaks", "");
+      L.push(table(["family", card.client, v.client, "this one against the other"], v.ladders.rows.map((r) => [r.family, cell(r.cells[1]), cell(r.cells[0]), describeVerdict(r.against[1], sidesOf)])), "");
+      const notes = ladderNotes(v.ladders);
+      if (notes.length) L.push(...notes.map((n) => `- ${n}`), "");
+      L.push(`_The newest finished gauge of each family, both sides in ${card.mode} mode. Higher or lower only where the two bands do not meet; undecided is neither better nor equal._`, "");
     }
     if (v.anchors) L.push(`Public anchors, apart and never pooled with the above (contamination cannot be ruled out) — ${v.anchors.pairs} item${v.anchors.pairs === 1 ? "" : "s"} of ${v.anchors.tasks.join(", ")}: ${sides(v.anchors)}`, "");
   }

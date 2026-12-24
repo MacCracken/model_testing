@@ -1,7 +1,7 @@
 // export.js — CSV views of a run: one line per trial, or one per task × model × mode cell.
 // Plain strings in, plain strings out; no dependencies.
 
-import { errorKindOf } from "./runner.js";
+import { rowErrorKind } from "./runner.js";
 
 // A new trial-row column goes at the end, so a column's position never moves under a script that
 // reads by it. (The cells below are another table: read them by their header.)
@@ -76,8 +76,10 @@ export function rowsToCsv(run, { raw = false } = {}) {
     format: r.format?.how ?? null,
     formatComplied: r.format?.applied ? r.format.complied : null,
     // Whose failure an error row records; a row from before the kind was recorded is read from its message.
-    errorKind: r.error ? r.errorKind ?? errorKindOf(r.error) : null,
-    errorSource: r.error ? r.errorSource ?? null : null,
+    errorKind: rowErrorKind(r),
+    // Which side could not be reached. An unreadable tool call was the model's, though a row from before it was
+    // told apart names the endpoint.
+    errorSource: r.error && rowErrorKind(r) !== "malformed" ? r.errorSource ?? null : null,
     effort: r.effort?.how ?? null,
     confidence: r.confidence?.value ?? null,
     abstention: r.abstain?.abstention ?? null,

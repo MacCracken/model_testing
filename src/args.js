@@ -12,6 +12,10 @@ const int = (min = null, max = null) => ({ int: true, min, max });
 
 // flag → [key on the result, kind]. A kind is `flag` (no value), `text`, `list` (repeatable), a
 // number rule ({ int, min, max, above }) or `seconds` (a comma-separated list of waits).
+//
+// A run's two limits are here for `gauge` too, which reads its own flags (`flagNumber`).
+// `--timeout` ends at a day: a timer takes no more than 24 days of milliseconds, and one handed more
+// fires at once — a limit written in the wrong unit would time out every request it was meant to spare.
 const FLAGS = {
   "--task": ["task", text], "--tasks": ["task", text],
   "--mode": ["mode", text], "--modes": ["mode", text],
@@ -53,6 +57,10 @@ const FLAGS = {
   "--gate": ["gate", list],
   "--gates": ["gates", text],
   "--time-box": ["timeBox", { above: 0 }],
+  // This run's time limit, in seconds: of one request for a model client, of one trial for an arm.
+  "--timeout": ["timeout", { above: 0, max: 86_400 }],
+  // What this run may cost, in the currency of its clients' price entries (prices.js).
+  "--max-cost": ["maxCost", { above: 0 }],
   "--strict": ["strict", flag],
   "--min-trials": ["minTrials", int(1)],
   "--svg": ["svg", text],
@@ -112,13 +120,20 @@ function nearest(typed, candidates) {
 function numberProblem(name, raw, rule) {
   const n = Number(raw);
   const whole = rule.int ? "a whole number" : "a number";
-  const range = rule.above !== undefined ? ` above ${rule.above}` : rule.min !== null && rule.min !== undefined ? (rule.max !== null && rule.max !== undefined ? ` from ${rule.min} to ${rule.max}` : ` of ${rule.min} or more`) : "";
+  const range = rule.above !== undefined ? ` above ${rule.above}${rule.max === undefined ? "" : `, at most ${rule.max}`}` : rule.min !== null && rule.min !== undefined ? (rule.max !== null && rule.max !== undefined ? ` from ${rule.min} to ${rule.max}` : ` of ${rule.min} or more`) : "";
   const ok = String(raw).trim() !== "" && Number.isFinite(n)
     && (!rule.int || Number.isInteger(n))
     && (rule.above === undefined || n > rule.above)
     && (rule.min === null || rule.min === undefined || n >= rule.min)
     && (rule.max === null || rule.max === undefined || n <= rule.max);
   return ok ? null : `${name} takes ${whole}${range}, got "${raw}"`;
+}
+
+/** One number flag's value under its rule above, for a command that reads its own flags. Throws what `parseArgs` would say. */
+export function flagNumber(name, raw) {
+  const bad = numberProblem(name, raw, FLAGS[name][1]);
+  if (bad) throw new Error(bad);
+  return Number(raw);
 }
 
 /**

@@ -194,7 +194,8 @@ export function normalizeJob(argv) {
   return a;
 }
 
-const valueOf = (argv, flag) => { const i = argv.indexOf(flag); return i !== -1 && argv[i + 1] ? argv[i + 1].trim() : null; };
+// The value a job's command will take: of a flag given twice, the last (args.js).
+const valueOf = (argv, flag) => { const i = argv.lastIndexOf(flag); return i !== -1 && argv[i + 1] ? argv[i + 1].trim() : null; };
 const providerOf = (client) => String(client).split("@")[0].split(":")[0];
 
 // The clients a job names: --clients a,b (bench, suite, replay), or the first positional of a gauge.
@@ -284,10 +285,13 @@ const ASKED_TO_STOP = new Set(["SIGINT", "SIGTERM", "SIGHUP"]);
 
 /**
  * What a finished job's exit code and closing lines say.
- *   done         the run was saved (a gate may have failed: `gate` says so)
- *   refused      the preflight said no — nothing ran; try again later
+ *   done         the run was saved (a gate may have failed: `gate` says so) — also when it was
+ *                stopped by its time box or its cost cap, which are planned stops
+ *   refused      the preflight said no, or a bare local provider's server could not say what it holds
+ *                (`expandServed`) — nothing ran; try again later
  *   partial      an endpoint went down mid-run and trials were skipped, or the job was stopped with
  *                trials completed — the run is saved and a second pass can finish it
+ *                (what a cost cap left of the job's money is `spent`: see `secondPass`)
  *   interrupted  the job was stopped before a trial completed (Ctrl-C in the preflight or the first
  *                trial, a kill): nothing was saved and nothing is wrong with it — it goes back in line
  *   failed       bad arguments or a crash — trying again would repeat it
@@ -299,14 +303,26 @@ export function readOutcome({ code, stdout = "", stderr = "", signal = null }) {
     const why = text.split("\n").filter((l) => /^ {2}\S/.test(l)).map((l) => l.trim()).slice(0, 3).join("; ");
     return { outcome: "refused", runId: null, note: why || "the preflight refused the run" };
   }
+  const err = String(stderr).match(/"error":\s*"((?:[^"\\]|\\.)*)"/)?.[1] ?? String(stderr).trim().split("\n").filter(Boolean).at(-1) ?? `exit ${code}`;
+  // The same outage, met before the preflight: which models `--clients local` stands for is asked of
+  // the server. It is what ended the job only where it is in the error the job ended with — under
+  // --skip-missing it is a remark on the way.
+  if (code === 1 && !runId && /: its model list could not be read from /.test(err)) return { outcome: "refused", runId: null, note: err.slice(0, 300) };
   // Interrupted (Ctrl-C, a kill): the completed trials were saved as a cancelled run and the rest
   // can be run — the same shape as an outage, not a gate that could not be judged. A gauge names
   // the families its walk did not finish and the instance seed, which is what its second pass needs.
   const cut = stdout.match(/^(?:partial|interrupted): (.*)$/m);
+  // A run under --max-cost says what it spent, and whether that ended it. One that reached its cap is
+  // done, whatever else befell it: a second pass would spend what nobody approved.
+  const cost = stdout.match(/^cost cap: \D*(\d+(?:\.\d+)?).*$/m);
+  if (cost && runId && / — reached: /.test(cost[0])) {
+    const gate = code === 1 ? "fail" : code === 2 && /^verdict: /m.test(stdout) ? "incomplete" : null;
+    return { outcome: "done", runId, ...(gate ? { gate } : {}), note: `${cost[0].split(" — reached: ")[0]}: stopped there, with no second pass${gate ? ` — ${gate === "fail" ? "a gate failed" : "a gate could not be judged"}` : ""}` };
+  }
   if (cut && runId) {
     const unfinished = (cut[1].match(/not finished: ([^;]+)/)?.[1] ?? "").split(",").map((s) => s.trim()).filter(Boolean);
     const seed = cut[1].match(/instances #(\d+)/)?.[1];
-    return { outcome: "partial", runId, note: cut[1].slice(0, 200), unfinished, instanceSeed: seed ? Number(seed) : null };
+    return { outcome: "partial", runId, note: cut[1].slice(0, 200), unfinished, instanceSeed: seed ? Number(seed) : null, ...(cost ? { spent: Number(cost[1]) } : {}) };
   }
   if (/has no holes: every planned trial/.test(stdout)) return { outcome: "done", runId: null, note: "nothing left to fill" };
   if (code === 0) return { outcome: "done", runId, note: runId ? null : "finished without a saved run" };
@@ -320,8 +336,7 @@ export function readOutcome({ code, stdout = "", stderr = "", signal = null }) {
     return { outcome: "interrupted", runId: null, note: "interrupted before a trial completed — nothing was saved" };
   }
   if (signal) return { outcome: "failed", runId: null, note: `killed by ${signal}` };
-  const err = String(stderr).match(/"error":\s*"((?:[^"\\]|\\.)*)"/)?.[1] ?? String(stderr).trim().split("\n").filter(Boolean).at(-1) ?? `exit ${code}`;
-  return { outcome: "failed", runId: null, note: String(err).slice(0, 300) };
+  return { outcome: "failed", runId: null, note: err.slice(0, 300) };
 }
 
 /** The jobs that can start now: pending (or waiting and due), in order, none sharing an endpoint with a running job or with each other. */
@@ -394,13 +409,25 @@ export function spawnJob(job, { env = process.env, logDir = queueLogDir(), onSpa
  * families it did not finish are walked again, on the instance seed the first pass drew, as a gauge
  * run of their own. A gauge stopped after its last walk had ended left none: no second pass, where
  * repeating the line would walk every family again.
+ *
+ * The two limits of a job's line hold for both its passes. Its --timeout goes with a fill, which
+ * would take the environment's before the one its parent recorded; its --max-cost is one amount for
+ * the job, so the second pass gets what the first left of it (`out.spent`) — and where nothing is
+ * left, or the first did not say, there is no second pass.
  */
 export function secondPass(args, out) {
-  if (args[0] !== "gauge") return { args: ["bench", "--replay", out.runId, "--holes"], note: `fills ${out.runId}` };
+  const amount = valueOf(args, "--max-cost");
+  const left = amount === null ? null : Number((Number(amount) - (out.spent ?? NaN)).toFixed(5));
+  if (left !== null && !(left > 0)) return null;
+  if (args[0] !== "gauge") {
+    const timeout = valueOf(args, "--timeout");
+    return { args: ["bench", "--replay", out.runId, "--holes", ...(timeout ? ["--timeout", timeout] : []), ...(left !== null ? ["--max-cost", String(left)] : [])], note: `fills ${out.runId}` };
+  }
   if (!out.unfinished?.length) return null;
   const next = [...args];
-  const set = (flag, value) => { const i = next.indexOf(flag); if (i === -1) next.push(flag, value); else next.splice(i + 1, 1, value); };
+  const set = (flag, value) => { const i = next.lastIndexOf(flag); if (i === -1) next.push(flag, value); else next.splice(i + 1, 1, value); };
   set("--families", out.unfinished.join(","));
+  if (left !== null) set("--max-cost", String(left));
   if (Number.isInteger(out.instanceSeed) && !next.includes("--instance-seed")) set("--instance-seed", String(out.instanceSeed));
   return { args: next, note: `walks again what ${out.runId} did not finish: ${out.unfinished.join(", ")}` };
 }

@@ -176,6 +176,7 @@
           </div>
           <div id="gauge" class="gauge"></div>
           <div id="gauge-asks" class="asks"></div>
+          <div id="gauge-beside" class="beside" hidden></div>
           <div id="gauge-again" class="again"></div>
         </section>
 
@@ -232,7 +233,7 @@
               <span><i class="key pass"></i>pass</span><span><i class="key fail"></i>fail</span>
               <span title="the trial never produced an answer to score: the endpoint, the request or the bench"><i class="key error"></i>error</span>
               <span><i class="key running"></i>running</span><span><i class="key queued"></i>queued</span>
-              <span id="notrun-key" hidden title="planned, and never run: the run was cut, cancelled, or an endpoint stayed down"><i class="key notrun"></i>not run</span>
+              <span id="notrun-key" hidden title="planned, and never run: the run was cut by its time box or its cost cap, cancelled, or an endpoint stayed down"><i class="key notrun"></i>not run</span>
             </div>
           </div>
           <div id="live" class="live" role="group" aria-label="Trials, one cell each. The arrow keys move between the cells; Enter opens one."></div>

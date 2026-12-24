@@ -14,7 +14,7 @@ import { applyFormat, complied as formatComplied } from "./format.js";
 import { applyConfidence, readConfidence, stripConfidence, calibration, calibrationView } from "./confidence.js";
 import { applyAbstain, abstained, abstentionVerdict, abstentionView, unanswerableFor } from "./abstain.js";
 import { addUsage } from "./usage.js";
-import { failureOf, failureView, groundedIn, FAILURE_KINDS } from "./failures.js";
+import { failureOf, failureView, groundedIn, unreadableCall, FAILURE_KINDS } from "./failures.js";
 
 // Every mode the benchmark knows. `noHarness` vs `harness` is the headline pair; `schemaOnly` and
 // `toolOnly` are the two axes the bundle decomposes into. A task supports a mode by carrying a spec
@@ -486,7 +486,7 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
         if (script.length && typeof resp.effectivePrompt === "string" && messages.at(-1)?.role === "user") messages = [...messages.slice(0, -1), { ...messages.at(-1), content: resp.effectivePrompt }];
         usage = addUsage(usage, resp.usage);
         if (typeof resp.reasoningChars === "number") reasoningChars = (reasoningChars ?? 0) + resp.reasoningChars;
-        if (script.length) dialogue.push({ turn: t + 1, user: typeof resp.effectivePrompt === "string" ? resp.effectivePrompt : messages.at(-1).content, answer: resp.text ?? "", calls: 0, rounds: 1, ms: Math.round(performance.now() - started) });
+        if (script.length) dialogue.push({ turn: t + 1, user: typeof resp.effectivePrompt === "string" ? resp.effectivePrompt : messages.at(-1).content, answer: resp.text ?? "", calls: 0, rounds: 1, ms: Math.round(performance.now() - started), usage: resp.usage ?? null });
         if (t >= script.length) break;
         // A reactive user's turn is a function of the answer just given (no tools ran on this path).
         const next = typeof script[t] === "function"
@@ -514,7 +514,8 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
     record.reasoningChars = typeof resp.reasoningChars === "number" ? resp.reasoningChars : null;
     // OpenAI's route does not stream its reasoning but counts it in the usage.
     record.reasoningTokens = typeof resp.usage?.completion_tokens_details?.reasoning_tokens === "number" ? resp.usage.completion_tokens_details.reasoning_tokens : null;
-    record.cost = typeof pricing === "function" ? pricing(client, record.usage, { model: record.model }) ?? null : null;
+    // The row goes along for its requests: a long prompt may bill at another rate, request by request.
+    record.cost = typeof pricing === "function" ? pricing(client, record.usage, { model: record.model, row: record }) ?? null : null;
 
     // Truth: fetched after the model's reply, so the answer and the ground are taken at the same
     // wall-clock point (the model never sees it). The trial is passed in so a task can define
@@ -564,7 +565,9 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
 // against) could not be reached, refused the key, did not know the model, was rate-limited, gave up
 // itself (a gateway's own "request timed out") or died mid-request; "timeout" — the bench's clock ran
 // out, a client's per request or an arm's per trial, which a model that thinks too long and a hung
-// server both look like; "cancelled" — a time box or the user; "request" — the route refused
+// server both look like; "malformed" — the endpoint answered, with the news that it could not read
+// the tool call the model wrote (`unreadableCall` in failures.js: the model's delivery failure, like
+// a timeout); "cancelled" — a time box or the user; "request" — the route refused
 // the request itself (a 400: a parameter it does not take); "bench" — anything else, a task's
 // setup or a scorer that threw. `errorSource` is "endpoint" for the model's route, "judge" for a
 // judge model that could not be reached (it names itself: `judge <name>: …`) and "server" for
@@ -573,6 +576,8 @@ export function errorKindOf(message, { cancelled = false } = {}) {
   const m = String(message ?? "");
   if (!m) return null;
   if (cancelled || /^cancelled\b/i.test(m)) return "cancelled";
+  // Before the wrappers it arrives in (an HTTP 500, a stream that "ended early") are read as outages.
+  if (unreadableCall(m)) return "malformed";
   // What the route said comes before any word in it: "HTTP 504 from x: Request timed out" is the
   // gateway's clock, not the bench's. A judge's refusal is not the route under test refusing.
   const http = m.match(/^(judge \S+: )?HTTP (\d{3}) from /);
@@ -590,6 +595,16 @@ export function errorKindOf(message, { cancelled = false } = {}) {
   // program wrote, and that line may end the same way.
   if (/^(?:judge \S+: )?(?:\S+: request|claude-code|pi|codex|thoth) timed out after [\d.]+ ?m?s$|^request timed out$/i.test(m)) return "timeout";
   return "bench";
+}
+
+/**
+ * The error kind of a saved or live row, null on a scored one: the kind it recorded, else the one its
+ * message gives (a row from before kinds were kept). A tool call its server could not read is known
+ * from the message whatever the row says: those rows were first stamped "transport".
+ */
+export function rowErrorKind(row) {
+  if (!row?.error) return null;
+  return unreadableCall(row.error) ? "malformed" : row.errorKind ?? errorKindOf(row.error) ?? "bench";
 }
 
 export function errorSourceOf(message, clientName = "") {
@@ -667,8 +682,13 @@ export const ENDPOINT_WAITS_MS = [30_000, 120_000, 300_000];
  * back up, the matrix goes on; still down, that client's remaining trials (or the server-backed
  * tasks') are skipped — reported in `skipped` with `why: "endpoint down"`, never written as error
  * rows — and the result says `partial`. Nothing here slows a healthy run down.
+ *
+ * A cost cap: `cap` (`costCap` in prices.js, handed in like `pricing`: this module reads no price
+ * table) is asked before each trial. When it says no the matrix waits for a trial in flight to end
+ * and asks again; with none in flight it stops there, and the result says `capped`. What was not
+ * started is left as a time box leaves it: no row, no `skipped` entry, a hole a fill can run.
  */
-export async function runMatrix({ tasks, modes, clients, count = 1, parallel = 1, instanceSeed = null, onEvent, signal, maxRounds, judge = null, pricing = null, sampleEnv = null, checkClient = null, checkServer = null, breaker = {}, only = null }) {
+export async function runMatrix({ tasks, modes, clients, count = 1, parallel = 1, instanceSeed = null, onEvent, signal, maxRounds, judge = null, pricing = null, sampleEnv = null, checkClient = null, checkServer = null, breaker = {}, only = null, cap = null }) {
   const { cells, skipped: planSkipped } = planMatrix({ tasks, modes, clients, count, judge: !!judge });
   const skipped = [...planSkipped];
   // `only`: the trials to run, as `trialKey`s — a fill runs a saved run's holes and nothing else, on
@@ -783,6 +803,7 @@ export async function runMatrix({ tasks, modes, clients, count = 1, parallel = 1
 
   const running = new Set();
   const start = (item) => {
+    cap?.begin();
     onEvent?.({ type: "trial-start", task: item.task.name, mode: item.mode, client: item.client.name, index: item.index, total });
     // The environment at the trial's start (the machine's thermal state, on macOS) — sampled by
     // the Node entry point, since this module is served to the browser — lands on the row as `env`.
@@ -793,6 +814,7 @@ export async function runMatrix({ tasks, modes, clients, count = 1, parallel = 1
         row.env = env;
         rows.push(row);
         completed += 1;
+        cap?.end(row);
         observe(item, row);
         onEvent?.({ type: "trial", completed, total, result: row });
       })
@@ -801,6 +823,7 @@ export async function runMatrix({ tasks, modes, clients, count = 1, parallel = 1
     return p;
   };
 
+  let capped = false;
   for (const item of items) {
     if (signal?.aborted) break;
     // A free slot first, so the trials before this one have reported (and tripped a check, if they
@@ -808,8 +831,15 @@ export async function runMatrix({ tasks, modes, clients, count = 1, parallel = 1
     if (alone(item.client)) await Promise.all(running);
     else while (running.size >= limit) await Promise.race(running);
     if (signal?.aborted) break;
-    const gone = await admit(item);
-    if (signal?.aborted) break;
+    let gone = await admit(item);
+    // May the run still afford it? Each trial that ends is asked about again — it may have been
+    // cheaper than the dearest, or have been the one that found the endpoint gone.
+    while (cap && !gone && !signal?.aborted && !cap.may()) {
+      if (!running.size) { capped = true; break; }
+      await Promise.race(running);
+      gone = await admit(item);
+    }
+    if (signal?.aborted || capped) break;
     if (gone) { skipDown(item, gone); continue; }
     if (alone(item.client)) await start(item);
     else start(item);
@@ -825,8 +855,8 @@ export async function runMatrix({ tasks, modes, clients, count = 1, parallel = 1
     levelsOf: Object.fromEntries(tasks.filter((t) => t.family).map((t) => [t.name, { family: t.family, level: t.level }])),
   });
   const partial = skipped.some((s) => s.why === "endpoint down");
-  onEvent?.({ type: "done", completed, total, summary, skipped, cancelled: !!signal?.aborted, partial, down, instanceSeed: runSeed });
-  return { rows, summary, skipped, instanceSeed: runSeed, partial, down };
+  onEvent?.({ type: "done", completed, total, summary, skipped, cancelled: !!signal?.aborted, partial, down, capped, instanceSeed: runSeed });
+  return { rows, summary, skipped, instanceSeed: runSeed, partial, down, capped };
 }
 
 // ---- statistical significance --------------------------------------------------------------
@@ -984,7 +1014,8 @@ export function costStats(rows) {
 }
 
 // Correctness × cost × latency, per client and mode: what a right answer costs and how long it
-// takes, side by side with how often it comes.
+// takes, side by side with how often it comes. `understated` counts the rows priced at the base rate
+// that may hold a long prompt billed at a dearer one (`cost.mayBeUnderstated`, prices.js).
 export function costView(rows) {
   const out = [];
   for (const client of [...new Set(rows.map((r) => r.client))]) {
@@ -994,7 +1025,7 @@ export function costView(rows) {
       const correct = sub.filter((r) => r.correct).length;
       const reasoning = sub.map((r) => r.reasoningChars).filter((v) => typeof v === "number");
       const reasoningTokens = sub.map((r) => r.reasoningTokens).filter((v) => typeof v === "number");
-      out.push({ client, mode, runs: sub.length, correct, correctPct: (100 * correct) / sub.length, latencyP50Ms: Math.round(percentile(sub.map((r) => r.latencyMs ?? 0), 50)), totalTokens: sub.reduce((a, r) => a + (r.usage?.total_tokens ?? 0), 0), reasoningCharsMean: reasoning.length ? Math.round(mean(reasoning)) : null, reasoningTokensMean: reasoningTokens.length ? Math.round(mean(reasoningTokens)) : null, ...costStats(sub) });
+      out.push({ client, mode, runs: sub.length, correct, correctPct: (100 * correct) / sub.length, latencyP50Ms: Math.round(percentile(sub.map((r) => r.latencyMs ?? 0), 50)), totalTokens: sub.reduce((a, r) => a + (r.usage?.total_tokens ?? 0), 0), reasoningCharsMean: reasoning.length ? Math.round(mean(reasoning)) : null, reasoningTokensMean: reasoningTokens.length ? Math.round(mean(reasoningTokens)) : null, ...costStats(sub), understated: sub.filter((r) => r.cost?.mayBeUnderstated).length });
     }
   }
   return out;
@@ -1067,6 +1098,21 @@ export function describeStability(st) {
 function deltaFor(rows) {
   const scored = rows.filter((r) => !r.error);
   return deltaBetween(scored.filter((r) => r.mode === "noHarness"), scored.filter((r) => r.mode === "harness"));
+}
+
+// The rows a comparison of two modes may pool: those of the task × client cells with a scored row in
+// each. A row with no counterpart — an arm's harness rows, a task that declares one mode only, a level
+// a gauge walked in one mode, a cell whose other mode was all errors — would tilt one side of the
+// comparison with work the other never did. `unmatched` counts the rows left out, under the delta's own
+// names (`noHarness` the baseline side, `harness` the treated one, whichever mode that is).
+export function inBothModes(rows, { base = "noHarness", treat = "harness" } = {}) {
+  const cell = (r) => `${r.task}|${r.client}`;
+  const sides = rows.filter((r) => !r.error && (r.mode === base || r.mode === treat));
+  const ran = (mode) => new Set(sides.filter((r) => r.mode === mode).map(cell));
+  const a = ran(base), b = ran(treat);
+  const both = (r) => a.has(cell(r)) && b.has(cell(r));
+  const left = sides.filter((r) => !both(r));
+  return { matched: sides.filter(both), unmatched: { noHarness: left.filter((r) => r.mode === base).length, harness: left.filter((r) => r.mode === treat).length } };
 }
 
 // Baseline rows against treatment rows — the harness delta when the split is by mode, the skill
@@ -1241,16 +1287,40 @@ export function describeSignificance(d) {
   return `not significant · ${p} · ${n}`;
 }
 
+// Rows left out of a delta, by side: "4 free-form and 8 harness rows"; empty when there are none.
+const rowsOfEach = (u) => (u && (u.noHarness || u.harness)
+  ? `${[u.noHarness ? `${u.noHarness} free-form` : "", u.harness ? `${u.harness} harness` : ""].filter(Boolean).join(" and ")} row${u.noHarness + u.harness === 1 ? "" : "s"}`
+  : "");
+
 // One phrasing of what the headline delta left out (`delta.unmatched`), for the CLI report and the
 // web UI: the scored rows with no counterpart in the other mode — and, when nothing matched at
 // all, that as the reason there is no headline. Empty when every row had its counterpart.
 export function describeUnmatched(delta) {
-  const u = delta?.unmatched;
-  if (!u || (!u.noHarness && !u.harness)) return "";
-  const n = u.noHarness + u.harness;
-  const rows = `${[u.noHarness ? `${u.noHarness} free-form` : "", u.harness ? `${u.harness} harness` : ""].filter(Boolean).join(" and ")} row${n === 1 ? "" : "s"}`;
+  const rows = rowsOfEach(delta?.unmatched);
+  if (!rows) return "";
   const why = "no counterpart in the other mode (a harness arm has its own comparison; a task with one mode has none)";
   return delta.overall ? `${rows} left out: ${why}` : `no task × model cell has scored rows in both modes — ${rows} with ${why}`;
+}
+
+// One phrasing of what a run with treated variants keeps out of its headline (`delta.treated`): the
+// variants' own cells, each a comparison of its own — or, in a run of variants alone, that they are
+// what the headline is made of. Empty for a run with no variant.
+export function describeTreated(delta) {
+  const t = delta?.treated;
+  if (t?.only) return "of treated variants only: no plain client has a task scored in both modes";
+  const rows = rowsOfEach(t);
+  return rows ? `${rows} of treated variants left out: a variant is the same model again under a treatment, and is read against its base client` : "";
+}
+
+// A capability's delta on a scorecard, in words: the gap, and — where the two rates beside it hold
+// rows the gap cannot — what was left out of it. The rates are over every scored row of their mode;
+// the gap is over the tasks scored in both, so it need not be the difference of the two. Empty when a
+// mode was not run at all.
+export function describeCapabilityDelta(st) {
+  const left = rowsOfEach(st?.unmatched);
+  if (!st?.delta) return left && st.unmatched.noHarness && st.unmatched.harness ? "no task scored in both modes" : "";
+  const pp = st.delta.deltaPp;
+  return `${pp >= 0 ? "+" : ""}${pp.toFixed(0)}pp${left ? ` over the tasks scored in both modes (${left} left out)` : ""}`;
 }
 
 // The 2×2 that the four modes form: rows = tools (no / yes), columns = schema (no / yes).
@@ -1261,15 +1331,29 @@ export function describeUnmatched(delta) {
 //
 // The four cells must hold the same work, or an "effect" is a change of task: `reason` has no
 // toolOnly, `restock` no schemaOnly, an arm no free-form cell. So the grid pools only the
-// task × model cells scored in every mode the run has (`matched` of `total`; `dropped` names the
+// task × model cells scored in every mode shown (`matched` of `total`; `dropped` names the
 // rest as "task|client"), and there is no box at all when no cell ran them all.
+//
+// And it is over the plain models, as the headline delta is and for its reason: a treated variant is
+// its base client's model again, and a treatment that reaches one corner only (a schema with its work
+// field stripped) would go into that axis as the axis's doing. The modes shown are the plain models'
+// own. `treated` counts the variants' cells left out; `treatedOnly` says there was no box without them.
 export function twoByTwo(summary) {
+  const cells = summary.cells ?? [];
+  const plain = cells.filter((c) => !c.baseClient);
+  const box = boxOver(plain);
+  if (box) return { ...box, treated: new Set(cells.filter((c) => c.baseClient).map((c) => `${c.task}|${c.client}`)).size, treatedOnly: false };
+  const all = plain.length < cells.length ? boxOver(cells) : null;
+  return all && { ...all, treated: 0, treatedOnly: true };
+}
+
+function boxOver(cells) {
   // A summary saved before cells counted their scored rows has `runs` only.
   const scoredOf = (c) => c.scored ?? c.runs;
-  const present = ["noHarness", "schemaOnly", "toolOnly", "harness"].filter((m) => summary.byMode?.[m] && scoredOf(summary.byMode[m]) > 0);
+  const present = ["noHarness", "schemaOnly", "toolOnly", "harness"].filter((m) => cells.some((c) => c.mode === m && scoredOf(c) > 0));
   if (present.length < 3) return null;
   const groups = new Map(); // "task|client" → { mode: cell }
-  for (const c of summary.cells ?? []) {
+  for (const c of cells) {
     if (!present.includes(c.mode)) continue;
     const key = `${c.task}|${c.client}`;
     if (!groups.has(key)) groups.set(key, {});
@@ -1294,6 +1378,16 @@ export function twoByTwo(summary) {
     : null;
   const keptKeys = new Set(kept.map(([key]) => key));
   return { grid, toolsEffect, schemaEffect, interaction, matched: kept.length, total: groups.size, dropped: [...groups.keys()].filter((key) => !keptKeys.has(key)) };
+}
+
+// One phrasing of what the 2×2 is over, for the report and the page: empty when it is every cell of the run.
+export function describeBox(box) {
+  if (!box) return "";
+  const cellsOf = (n) => `${n} cell${n === 1 ? "" : "s"}`;
+  return [
+    box.dropped?.length ? `over ${box.matched} of ${box.total} task × model cells (those scored in every mode shown)` : "",
+    box.treatedOnly ? "of treated variants only: no plain model has a task scored in the modes shown" : box.treated ? `${cellsOf(box.treated)} of treated variants left out` : "",
+  ].filter(Boolean).join("; ");
 }
 
 // "gpt-4o-mini", "openai/gpt-4o-mini" and "GPT-4o-mini" are the same model for baseline matching.
@@ -1515,7 +1609,10 @@ export function consistencyOf(base, treat) {
 }
 
 // Per capability: every row whose task is tagged with it, per mode, with a Wilson band and the
-// harness delta. `capabilitiesOf` maps task name → tags (from the registry, or the UI's meta).
+// harness delta. The delta pools the tasks each client ran in both modes, as the headline does
+// (`inBothModes`; `unmatched` counts the rest): a capability is a mix of tasks, and one of them run
+// with the harness alone — the levels a gauge walked — moved the gap without either mode changing.
+// `capabilitiesOf` maps task name → tags (from the registry, or the UI's meta).
 // Error rows are left out here, whoever calls: a capability nobody could be asked is not at 0 %.
 export function capabilityStats(rows, capabilitiesOf = {}) {
   const out = {};
@@ -1529,7 +1626,8 @@ export function capabilityStats(rows, capabilitiesOf = {}) {
       const correct = ms.filter((r) => r.correct).length;
       byMode[m] = { runs: ms.length, correct, correctPct: (correct / ms.length) * 100, wilson: wilsonInterval(correct, ms.length) };
     }
-    out[cap] = { tasks: [...new Set(sub.map((r) => r.task))], byMode, delta: deltaFor(sub) };
+    const { matched, unmatched } = inBothModes(sub);
+    out[cap] = { tasks: [...new Set(sub.map((r) => r.task))], byMode, delta: deltaFor(matched), unmatched };
   }
   return out;
 }
@@ -1615,7 +1713,8 @@ export function summarize(saved, { capabilitiesOf = null, levelsOf = null, seede
     for (const client of clientNames) {
       for (const mode of modes) {
         const sub = rows.filter((r) => r.task === task && r.client === client && r.mode === mode);
-        if (sub.length) cells.push({ task, client, mode, ...statsFor(sub), ...varianceFor(sub) });
+        // A treated variant's cell names the client it is read against, so a reader that pools cells can tell it from a model of its own.
+        if (sub.length) cells.push({ task, client, mode, ...(sub[0].baseClient ? { baseClient: sub[0].baseClient } : {}), ...statsFor(sub), ...varianceFor(sub) });
       }
     }
   }
@@ -1651,16 +1750,29 @@ export function summarize(saved, { capabilitiesOf = null, levelsOf = null, seede
     }
   }
 
-  // The headline pools the cells that have both sides. A row with no counterpart — an arm's harness
-  // rows (its comparison is `byArm`), a task that declares one mode only, a cell whose other mode
-  // was all errors — would tilt one side of the comparison while the paired line beneath it, which
-  // can only pair what both sides ran, described other rows. `unmatched` counts what was left out.
-  const matched = scored.filter((r) => byTaskClient[`${r.task}|${r.client}`]);
-  const left = scored.filter((r) => !byTaskClient[`${r.task}|${r.client}`]);
-  const unmatched = { noHarness: left.filter((r) => r.mode === "noHarness").length, harness: left.filter((r) => r.mode === "harness").length };
+  // The headline pools the cells that have both sides (`inBothModes`); otherwise the paired line
+  // beneath it, which can only pair what both sides ran, described other rows than the rates above
+  // it. An arm's own comparison is `byArm`. `unmatched` counts what was left out.
+  const { matched, unmatched } = inBothModes(scored);
+
+  // And it is over the plain clients. A treated variant is its base client's model again: pooled
+  // beside it the model counted twice, and a treatment that reaches one mode only (a note planted in
+  // what the tools return, a schema with its work field stripped) went into the harness's delta as
+  // the harness's doing. A variant's cells are in `byClient` and `byTaskClient`, and its treatment's
+  // delta is its own. A run of variants alone has nothing else to pool, and keeps its headline over
+  // them. `treated` counts the rows set aside and names their clients, or says there was nothing else.
+  const plain = matched.filter((r) => !r.baseClient);
+  const pooled = plain.length ? plain : matched;
+  const aside = plain.length ? matched.filter((r) => r.baseClient) : [];
+  const treated = {
+    noHarness: aside.filter((r) => r.mode === "noHarness").length,
+    harness: aside.filter((r) => r.mode === "harness").length,
+    clients: [...new Set(aside.map((r) => r.client))],
+    only: !plain.length && matched.length > 0,
+  };
 
   const byTask = {};
-  for (const t of taskNames) byTask[t] = deltaFor(matched.filter((r) => r.task === t));
+  for (const t of taskNames) byTask[t] = deltaFor(pooled.filter((r) => r.task === t));
 
   const byClient = {};
   for (const c of clientNames) byClient[c] = deltaFor(matched.filter((r) => r.client === c));
@@ -1671,7 +1783,7 @@ export function summarize(saved, { capabilitiesOf = null, levelsOf = null, seede
     for (const c of clientNames) {
       const stats = capabilityStats(scored.filter((r) => r.client === c), capabilitiesOf);
       for (const [cap, st] of Object.entries(stats)) {
-        (capabilities[cap] ??= { tasks: st.tasks, byClient: {} }).byClient[c] = { byMode: st.byMode, delta: st.delta };
+        (capabilities[cap] ??= { tasks: st.tasks, byClient: {} }).byClient[c] = { byMode: st.byMode, delta: st.delta, unmatched: st.unmatched };
       }
     }
   }
@@ -1721,8 +1833,9 @@ export function summarize(saved, { capabilitiesOf = null, levelsOf = null, seede
     multiple: multipleComparisons(byTaskClient),
     thermal,
     delta: {
-      overall: deltaFor(matched),
+      overall: deltaFor(pooled),
       unmatched,
+      treated,
       byTask,
       byClient,
       byTaskClient,

@@ -121,7 +121,7 @@ test("a finished run tells an outage from a model that ran out of time, and says
   assert.deepEqual(describeLost([ok, { error: "HTTP 400 from local:m: no", errorKind: "request" }], "r-1"), [], "a refusal is neither: it would be refused again");
   assert.deepEqual(describeLost([ok, lost, judge], "r-1"), ["1 transport, 1 timeout error row(s) are not the model's doing — run them again with: node src/bench.js --replay r-1 --holes"]);
   assert.deepEqual(describeLost([ok, late(44_000), late(111_000)], "r-1"), ["2 trial(s) ran out of time (2 while still writing): no answer, so not in the correct %, but counted as a failure of the model's — see what one was writing with: node src/cli.js show r-1 --trial 2"]);
-  assert.deepEqual(describeLost([late(null)], "r-1"), ["1 trial(s) ran out of time (1 before a first token): no answer, so not in the correct %, but counted as a failure of the model's — run them again under a longer limit (BENCH_TIMEOUT_MS; ARM_TIMEOUT_MS for a harness arm) with: node src/bench.js --replay r-1 --holes"]);
+  assert.deepEqual(describeLost([late(null)], "r-1"), ["1 trial(s) ran out of time (1 before a first token): no answer, so not in the correct %, but counted as a failure of the model's — run them again under a longer limit with: node src/bench.js --replay r-1 --holes --timeout <seconds> (BENCH_TIMEOUT_MS, or ARM_TIMEOUT_MS for a harness arm, sets it for every run)"]);
   const both = describeLost([lost, late(null), late(9), late()], "r-1");
   assert.equal(both.length, 2);
   // A run that was not saved can be neither shown nor filled.

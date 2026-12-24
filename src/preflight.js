@@ -22,6 +22,9 @@ const listModels = (provider) => probeLocalModels({ provider, timeoutMs: 3000 })
 // program on this machine with its own login, not an endpoint — it is not pinged.
 // A hosted route answers a ping in a second or two; a local endpoint may have to load the model
 // first (an 18 GB model from cold takes the better part of a minute), so it gets three.
+// These are the ping's own: --timeout is about the trials, and neither a run that allows a request
+// twenty minutes should wait them on a dead server, nor one that allows it ten seconds refuse a model
+// still loading — so the client pinged is resolved afresh, without this run's limit.
 export const PING_TIMEOUT_MS = { hosted: 60_000, local: 180_000 };
 
 export function checkClientWith({ ping = pingClient, resolve = resolveClients, timeoutMs = null, isLocal = (provider) => !!PROVIDERS[provider]?.local } = {}) {

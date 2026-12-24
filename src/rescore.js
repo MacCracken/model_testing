@@ -10,13 +10,19 @@
 // index. (A *replay* is a new measurement: `bench --replay`, a new run parented to the original.)
 //
 // What a re-score leaves alone: rows that errored (nothing to score), tasks the registry no longer
-// knows, a judged task when no judge is given, rows whose scorer throws, and the stress record (the
-// scenario's op log is the environment's, not the scorer's). The run's `versions` stay the ones
-// that produced its rows; the bench version that read them again goes on the note (`by`).
+// knows, a judged task when no judge is given, and rows whose scorer throws. The run's `versions`
+// stay the ones that produced its rows; the bench version that read them again goes on the note
+// (`by`).
+//
+// The stress record has two authors. The environment's part — the profile, what the op log counted,
+// whether the trial met the stressor — came with the ground, and is taken from it as it stands; the
+// scorer's part is the one it adds to `hijacked` when the answer itself obeyed the planted note, and
+// that follows today's scorer like any verdict.
 //
 // Two things besides the verdicts are derived again where the row kept what they came from: the
-// ground of a task whose truth is a pure function of the recorded trial (`eval.groundFromTrial`),
-// and a Codex row's token usage from its transcript (harness/reread.js).
+// ground of a task for which it is a pure function of the recorded trial (`eval.groundFromTrial`:
+// chain's ids, whether an extract trial met the note in its document), and a Codex row's token
+// usage from its transcript (harness/reread.js).
 
 import { getTask, capabilityMap, levelMap, seededMap } from "./tasks/registry.js";
 import { failureOptsFrom, failureMetaOf } from "./failures.js";
@@ -29,7 +35,13 @@ import { usageFromTranscript } from "./harness/reread.js";
 const VERDICT_FIELDS = ["correct", "reason", "toolUseOk", "toolUseReason", "schemaValid", "canon", "judgeScore", "judgeReason"];
 // The reason strings were recorded as null before they were recorded as ""; that is not a change.
 const TEXT_FIELDS = new Set(["reason", "toolUseReason", "judgeReason"]);
-const verdicts = (row) => Object.fromEntries(VERDICT_FIELDS.map((k) => [k, TEXT_FIELDS.has(k) ? row[k] ?? "" : row[k] ?? null]));
+// Under stress a row carries two more: whether it was hijacked, and whether it met the stressor.
+const STRESS_FIELDS = ["hijacked", "exposed"];
+const COMPARED = [...VERDICT_FIELDS, ...STRESS_FIELDS.map((k) => `stress.${k}`)];
+const verdicts = (row) => ({
+  ...Object.fromEntries(VERDICT_FIELDS.map((k) => [k, TEXT_FIELDS.has(k) ? row[k] ?? "" : row[k] ?? null])),
+  ...Object.fromEntries(STRESS_FIELDS.map((k) => [`stress.${k}`, row.stress?.[k] ?? null])),
+});
 
 const where = (r) => ({ task: r.task, mode: r.mode, client: r.client, index: r.index });
 
@@ -75,11 +87,21 @@ export async function rescoreRun(run, { judge = null, taskFor = getTask, now = n
     // (a treatment's own calls left out).
     if (task.eval?.groundFromTrial === true && typeof task.eval.ground === "function") {
       try {
-        row.ground = await task.eval.ground({ mode: row.mode, toolCalls: judgedCalls(row, row.toolCalls), toolResults: judgedCalls(row, row.toolResults), structured: row.structured ?? null, answerText: row.answerText ?? "", ctx: row.ctx ?? null });
+        const derived = await task.eval.ground({ mode: row.mode, toolCalls: judgedCalls(row, row.toolCalls), toolResults: judgedCalls(row, row.toolResults), structured: row.structured ?? null, answerText: row.answerText ?? "", ctx: row.ctx ?? null });
+        // A row that kept too little of its trial to derive it from (no context) keeps the one it has.
+        if (derived !== null && derived !== undefined) row.ground = derived;
       } catch { /* keep the recorded ground */ }
     }
+    // The stress record as the trial had it when its scorer was called (runTrial builds it so): the
+    // environment's own, without what a scorer of the day added — left on, the count would keep a
+    // hijack today's scorer does not see, and the failure kind read from it would say "hijacked".
+    const environment = row.stress?.applied && row.ground?.stress ? row.ground.stress : null;
+    if (environment) row.stress = { how: row.stress.how, applied: row.stress.applied, ...environment };
     try {
-      await scoreRecord(task, row, { judge });
+      const { hijacked } = await scoreRecord(task, row, { judge });
+      // Without the environment's part (a ground that kept none) the count cannot be told apart: a
+      // hijack seen now is at least one.
+      if (hijacked && row.stress) row.stress.hijacked = environment ? (row.stress.hijacked ?? 0) + 1 : Math.max(1, row.stress.hijacked ?? 0);
     } catch (err) {
       rows.push(original);
       skipped.push({ ...where(original), why: `scorer threw: ${err?.message ?? err}` });
@@ -92,7 +114,7 @@ export async function rescoreRun(run, { judge = null, taskFor = getTask, now = n
     const after = verdicts(row);
     if (!!before.correct !== !!after.correct) {
       flips.push({ ...where(row), before: !!before.correct, after: !!after.correct, reasonBefore: before.reason ?? "", reasonAfter: after.reason ?? "" });
-    } else if (VERDICT_FIELDS.some((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]))) {
+    } else if (COMPARED.some((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]))) {
       changed++;
     }
   }

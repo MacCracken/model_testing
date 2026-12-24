@@ -16,7 +16,8 @@
 // never filled or replayed as one). Nothing here knows about files, the registry or the network.
 
 import { seedFor } from "./tasks/gen.js";
-import { wilsonInterval, errorKindOf } from "./runner.js";
+import { wilsonInterval, rowErrorKind } from "./runner.js";
+import { MODEL_ERRORS } from "./failures.js";
 
 export const GAUGE_DEFAULTS = { up: 2, maxTrials: 16, maxReversals: 4, edge: 4 };
 
@@ -61,12 +62,12 @@ export function newStaircase({ ladder, start = null, up = GAUGE_DEFAULTS.up, max
       const visit = (seen.get(level) ?? 0) + 1;
       return { level, rung, index: instance(visit), visit };
     },
-    record(correct, { timedOut = false } = {}) {
+    record(correct, { timedOut = false, malformed = false } = {}) {
       if (stopped) return;
       const level = ladder[rung];
       const visit = (seen.get(level) ?? 0) + 1;
       seen.set(level, visit);
-      trials.push({ level, rung, index: instance(visit), correct: !!correct, ...(timedOut ? { timedOut } : {}) });
+      trials.push({ level, rung, index: instance(visit), correct: !!correct, ...(timedOut ? { timedOut } : {}), ...(malformed ? { malformed } : {}) });
       let move = 0;
       if (correct) {
         streak++;
@@ -239,10 +240,14 @@ export function estimateOf(trials, ladder) {
  * yet, and plain true where the row does not say (an arm's, or one saved before it was recorded).
  */
 function clockOf(row) {
-  if (!row.error || (row.errorKind ?? errorKindOf(row.error)) !== "timeout") return false;
+  if (rowErrorKind(row) !== "timeout") return false;
   if (!row.cutOff) return true;
   return typeof row.cutOff.ttftMs === "number" ? "writing" : "reading";
 }
+
+// What a step keeps of a trial that gave no answer, beside its miss: the clock's part, and whether the
+// reply was a tool call the server could not read.
+const missOf = (row) => ({ timedOut: clockOf(row), malformed: rowErrorKind(row) === "malformed" });
 
 /**
  * A saved gauge read again with today's `estimateOf`: every family's reading is recomputed from
@@ -255,18 +260,26 @@ export function rereadGauge(gauge, rows = null) {
   // With `rows` (a re-score), each step takes the verdict its row carries now. The levels stay the
   // ones walked: a verdict that moved would have sent the next trial elsewhere, and that trial was
   // never run — the reading is of the trials there are.
-  // The rows also say which misses were timeouts, which a walk saved before its steps did does not.
-  const verdict = new Map();
-  for (const r of rows ?? []) if (r.gauge && r.gauge.counted !== false && !r.gauge.lost && !r.gauge.refused) verdict.set(`${r.gauge.family}|${r.gauge.step}`, { correct: !!r.correct, timedOut: clockOf(r) });
+  // The rows also say which misses were timeouts and which were unreadable tool calls, which a walk
+  // saved before its steps did does not. And they say what the walk's `lost` trials were: a tool call
+  // the server could not read was filed as an outage once, and run again. It is the model's failure,
+  // so it is counted apart (`leftOut`) and never called the endpoint's.
+  const verdict = new Map(), leftOut = new Map();
+  for (const r of rows ?? []) {
+    if (!r.gauge) continue;
+    if (r.gauge.lost) { if (missOf(r).malformed) leftOut.set(r.gauge.family, (leftOut.get(r.gauge.family) ?? 0) + 1); }
+    else if (r.gauge.counted !== false && !r.gauge.refused) verdict.set(`${r.gauge.family}|${r.gauge.step}`, { correct: !!r.correct, ...missOf(r) });
+  }
   for (const [family, f] of Object.entries(gauge.byFamily)) {
     if (!Array.isArray(f.path) || !Array.isArray(f.ladder)) { byFamily[family] = f; continue; }
     const path = f.path.map((s, i) => {
       const now = verdict.get(`${family}|${i + 1}`);
-      if (!now || (now.correct === s.correct && now.timedOut === (s.timedOut ?? false))) return s;
-      const { timedOut: _timedOut, ...step } = s;
-      return { ...step, correct: now.correct, ...(now.timedOut ? { timedOut: now.timedOut } : {}) };
+      if (!now || (now.correct === s.correct && now.timedOut === (s.timedOut ?? false) && now.malformed === (s.malformed ?? false))) return s;
+      const { timedOut: _timedOut, malformed: _malformed, ...step } = s;
+      return { ...step, correct: now.correct, ...(now.timedOut ? { timedOut: now.timedOut } : {}), ...(now.malformed ? { malformed: true } : {}) };
     });
-    byFamily[family] = { ...f, path, ...estimateOf(path, f.ladder) };
+    const out = leftOut.get(family) ?? 0;
+    byFamily[family] = { ...f, path, ...(out ? { lost: Math.max(0, (f.lost ?? 0) + (f.leftOut ?? 0) - out), leftOut: out } : {}), ...estimateOf(path, f.ladder) };
   }
   return { ...gauge, byFamily };
 }
@@ -282,7 +295,9 @@ const capText = (text, n) => { const t = String(text ?? "").replace(/\s+/g, " ")
  * (what that index rule makes every trial ask, kept on the result and printed with it).
  * `runOne({ task, mode, client, index, seed, signal })` runs and scores one trial and resolves to
  * its row (the bench's runTrial does). What a row means to the walk:
- *   a pass or a miss        is counted, and so is a timeout, as a miss;
+ *   a pass or a miss        is counted, and so are, as misses, a timeout and a tool call the server
+ *                           could not read ("malformed"): the model's own failures to deliver
+ *                           (`MODEL_ERRORS` in failures.js);
  *   an outage               (a transport, bench or cancelled error) says nothing about the model:
  *                           the row is kept and tagged `gauge.lost`, the walk does not move and the
  *                           same trial is run again — three in a row end that family ("endpoint")
@@ -294,17 +309,20 @@ const capText = (text, n) => { const t = String(text ?? "").replace(/\s+/g, " ")
  * Every row carries `gauge: { family, level, step, visit, counted }`. Families run up to `parallel`
  * at a time (a family named twice is walked once); a family's own trials are sequential, since
  * each decides the next. `deadline` (ms since the epoch) ends every walk between trials
- * ("budget"). Never throws for a trial's sake.
+ * ("budget": the minutes), and so does `cap`, the cost cap the walks share (`costCap` in prices.js),
+ * once it allows no further trial and none is in flight that could end cheaper than feared ("cost").
+ * Never throws for a trial's sake.
  *
- * Resolves to { rows, gauge: { mode, instanceSeed, settings, byFamily }, partial }.
+ * Resolves to { rows, gauge: { mode, instanceSeed, settings, byFamily }, partial, capped }.
  */
-export async function runGauge({ client, families, mode = "harness", instanceSeed, runOne, parallel = 1, maxTrials = GAUGE_DEFAULTS.maxTrials, maxReversals = GAUGE_DEFAULTS.maxReversals, up = GAUGE_DEFAULTS.up, edge = GAUGE_DEFAULTS.edge, start = {}, deadline = null, signal = null, onEvent = null, now = () => Date.now() } = {}) {
+export async function runGauge({ client, families, mode = "harness", instanceSeed, runOne, parallel = 1, maxTrials = GAUGE_DEFAULTS.maxTrials, maxReversals = GAUGE_DEFAULTS.maxReversals, up = GAUGE_DEFAULTS.up, edge = GAUGE_DEFAULTS.edge, start = {}, deadline = null, cap = null, signal = null, onEvent = null, now = () => Date.now() } = {}) {
   if (typeof runOne !== "function") throw new Error("runGauge needs runOne({ task, mode, client, index, seed })");
   const seed = Number.isInteger(Number(instanceSeed)) && instanceSeed !== null && instanceSeed !== undefined ? Number(instanceSeed) >>> 0 : Math.floor(Math.random() * 2 ** 31);
   // One walk a family: a second one would run the same trials again under the same keys.
   const wanted = families.filter((f, i) => families.findIndex((g) => g.family === f.family) === i);
   const rows = [];
   const byFamily = {};
+  const inFlight = new Set(); // the trials running now, over every family
   let partial = false;
 
   const walk = async (fam) => {
@@ -316,20 +334,22 @@ export async function runGauge({ client, families, mode = "harness", instanceSee
     while (!stairs.done) {
       if (signal?.aborted) { stairs.stop("cancelled"); break; }
       if (deadline !== null && now() >= deadline) { stairs.stop("budget"); break; }
+      // Asked again from the top once another walk's trial has ended: the clock and the signal too.
+      if (cap && !cap.may()) { if (inFlight.size) { await Promise.race(inFlight); continue; } stairs.stop("cost"); break; }
       const step = stairs.next();
       let task;
       try { task = fam.taskFor(step.level); } catch (err) { stairs.stop(`no task for level ${step.level}: ${err?.message ?? err}`); break; }
       if (!task?.[mode]) { stairs.stop(`${task?.name ?? fam.family} declares no ${mode} spec`); break; }
       onEvent?.({ type: "trial-start", family: fam.family, task: task.name, mode, client: client.name, level: step.level, index: step.index });
-      let row;
-      try {
-        row = await runOne({ task, mode, client, index: step.index, seed: seedFor(seed, task.name, step.index), signal });
-      } catch (err) {
-        row = { task: task.name, mode, client: client.name, model: client.model ?? client.name, index: step.index, correct: false, reason: "", error: String(err?.message ?? err), errorKind: "bench" };
-      }
+      cap?.begin(); // before anything is awaited: two walks waiting on one answer must not both take it
+      const trial = (async () => runOne({ task, mode, client, index: step.index, seed: seedFor(seed, task.name, step.index), signal }))()
+        .catch((err) => ({ task: task.name, mode, client: client.name, model: client.model ?? client.name, index: step.index, correct: false, reason: "", error: String(err?.message ?? err), errorKind: "bench" }))
+        .then((r) => { inFlight.delete(trial); cap?.end(r); return r; });
+      inFlight.add(trial);
+      const row = await trial;
       row.gauge = { family: fam.family, level: step.level, step: stairs.trials.length + 1, visit: step.visit, counted: false };
       rows.push(row);
-      const kind = row.error ? row.errorKind ?? errorKindOf(row.error) ?? "bench" : null; // a row saved by an older runner names no kind
+      const kind = rowErrorKind(row);
       // A judge's failure is the judge's (failures.js files it as infra): its timeout is not the model's miss.
       const judges = row.errorSource === "judge" || /^judge /.test(String(row.error ?? ""));
       if (kind === "request" && !judges) {
@@ -341,7 +361,7 @@ export async function runGauge({ client, families, mode = "harness", instanceSee
         stairs.stop("refused");
         break;
       }
-      if (kind && (kind !== "timeout" || judges)) {
+      if (kind && (!MODEL_ERRORS.includes(kind) || judges)) {
         // Not the model's doing: the walk does not move, and the same trial is tried again. The
         // row says so itself, so a reader of the rows can tell it from the attempt that counted.
         row.gauge.lost = true;
@@ -352,7 +372,7 @@ export async function runGauge({ client, families, mode = "harness", instanceSee
       }
       infra = 0;
       row.gauge.counted = true;
-      stairs.record(!!row.correct, { timedOut: clockOf(row) });
+      stairs.record(!!row.correct, missOf(row));
       onEvent?.({ type: "trial", family: fam.family, level: step.level, result: row, counted: true });
     }
     if (stairs.stopped === "cancelled" || stairs.stopped === "budget") partial = partial || stairs.stopped === "cancelled";
@@ -369,7 +389,7 @@ export async function runGauge({ client, families, mode = "harness", instanceSee
   await Promise.all(workers);
 
   const ordered = Object.fromEntries(wanted.filter((f) => byFamily[f.family]).map((f) => [f.family, byFamily[f.family]]));
-  return { rows, gauge: { client: client.name, mode, instanceSeed: seed, settings: { up, maxTrials, maxReversals, edge }, byFamily: ordered }, partial };
+  return { rows, gauge: { client: client.name, mode, instanceSeed: seed, settings: { up, maxTrials, maxReversals, edge }, byFamily: ordered }, partial, capped: Object.values(ordered).some((f) => f.stopped === "cost") };
 }
 
 // ---- the table -------------------------------------------------------------------------------------
@@ -385,16 +405,17 @@ const fmtLevel = (v) => (v === null || v === undefined ? "—" : Number.isIntege
 
 /**
  * Why a walk ended, when that is not one of its own rules (reversals, the trial budget, an edge of
- * the ladder): "budget", "cancelled", "endpoint", "refused at 32000: HTTP 400 …", a missing spec.
+ * the ladder): "budget" (its minutes), "cost cap reached", "cancelled", "endpoint", "refused at 32000: HTTP 400 …", a missing spec.
  * Empty for a walk that ended on its own. Every surface that prints a reading prints this beside it.
  */
 export function stopNote(r) {
   if (!r?.stopped || ["reversals", "trials", "ceiling", "floor"].includes(r.stopped)) return "";
+  if (r.stopped === "cost") return "cost cap reached";
   return r.stopped === "refused" && r.refused ? `refused at ${fmtLevel(r.refused.level)}: ${capText(r.refused.error, 100)}` : String(r.stopped);
 }
 
 /** What a reading decided by timeouts is worth, and what to do about it: under the table, and on the page. */
-export const CLOCK_ADVICE = "a timeout is a miss, but the reading it decided is of the serving speed too: walk again with a longer limit (BENCH_TIMEOUT_MS for a request, ARM_TIMEOUT_MS for a harness arm's trial) to see where the model itself breaks";
+export const CLOCK_ADVICE = "a timeout is a miss, but the reading it decided is of the serving speed too: walk again with a longer limit (--timeout <seconds>; BENCH_TIMEOUT_MS, or ARM_TIMEOUT_MS for a harness arm's trial, sets it for every run) to see where the model itself breaks";
 
 /** The same for a reply that was under way: more time is not the first thing to try. */
 export const WRITING_ADVICE = "a model still writing when the clock ran out had read its prompt and had not stopped: see what it was writing (show <run> --trial <n>) before giving it longer — one that goes round in circles does so at any limit";
@@ -424,6 +445,22 @@ export function clockAdvice(r) {
   return [late.some((t) => t.timedOut !== "writing") ? CLOCK_ADVICE : "", late.some((t) => t.timedOut === "writing") ? WRITING_ADVICE : ""].filter(Boolean);
 }
 
+/**
+ * How many of a walk's misses were tool calls the server could not read: "2 of 3 misses were tool calls
+ * the server could not read", or empty. The model's own failure, and so a miss, but of writing a call
+ * and not of the task at that level — beside the reading for the reason a timeout is. And how many a
+ * walk of the days before they were counted ran again instead (`leftOut` in `rereadGauge`): that
+ * reading is without a miss it would have today, so it may be too high.
+ */
+export function callNote(r) {
+  const misses = (r?.path ?? []).filter((t) => !t.correct), n = misses.filter((t) => t.malformed).length;
+  const calls = (k) => (k === 1 ? "a tool call" : `${k} tool calls`);
+  return [
+    n ? `${n} of ${misses.length} ${misses.length === 1 ? "miss" : "misses"} ${n === 1 ? "was a tool call" : "were tool calls"} the server could not read` : "",
+    r?.leftOut ? `${calls(r.leftOut)} the server could not read ${r.leftOut === 1 ? "was" : "were"} run again and not counted: a walk today counts ${r.leftOut === 1 ? "it as a miss" : "them as misses"}` : "",
+  ].filter(Boolean).join("; ");
+}
+
 /** What to do about a break the walk cannot tell from a steady slip rate. */
 export const STEADY_ADVICE = "one miss turns a walk back, so a model that slips now and then at every level can read as breaking at one: walk again with --trials 24 --reversals 8, or run two levels at a fixed count, before taking that level for its limit";
 
@@ -432,9 +469,9 @@ export function steadyNote(r) {
   return Number.isFinite(r?.steady) ? `or no break: a steady ${r.steady}% right fits this walk too` : "";
 }
 
-/** Everything that belongs beside a reading: why the walk was cut, its timeouts, a break it cannot show. */
+/** Everything that belongs beside a reading: why the walk was cut, its timeouts, its unreadable tool calls, a break it cannot show. */
 export function notesBeside(r) {
-  return [r?.trials ? stopNote(r) : "", clockNote(r), steadyNote(r)].filter(Boolean); // a family with no trial says why in its reading already
+  return [r?.trials ? stopNote(r) : "", clockNote(r), callNote(r), steadyNote(r)].filter(Boolean); // a family with no trial says why in its reading already
 }
 
 /**
@@ -490,7 +527,7 @@ export function describeGauge(gauge) {
 /**
  * The families of a saved gauge whose walk a second one could finish: cut by an outage or by hand
  * ("endpoint", "cancelled"), or never started. A walk that ended on its own rule or on a refusal
- * would end there again, and a budget is a planned stop: those are read as they stand.
+ * would end there again, and a budget of minutes or a cost cap is a planned stop: those are read as they stand.
  */
 export function unfinishedFamilies(run) {
   const by = run?.gauge?.byFamily ?? {};
@@ -523,6 +560,9 @@ export function gaugeArgs(run, { families = null } = {}) {
   if (Number.isInteger(s.maxReversals) && s.maxReversals !== GAUGE_DEFAULTS.maxReversals) args.push("--reversals", String(s.maxReversals));
   const starts = Object.entries(g?.start ?? {}).filter(([f]) => fams.includes(f));
   if (starts.length) args.push("--start", starts.map(([f, l]) => `${f}=${l}`).join(","));
+  // The limit it was given decided its timeouts, so its misses. (What it may cost or take is the
+  // business of whoever walks it again, as with --budget: --max-cost is not in the line.)
+  if (Number.isFinite(g?.timeoutSec)) args.push("--timeout", String(g.timeoutSec));
   // The model's knobs are part of what was walked: the same line without them gauges another setting.
   for (const [k, v] of Object.entries(c.modelParams ?? {})) {
     if (v === null || v === undefined) continue;
@@ -538,4 +578,183 @@ export function gaugeCommand(run, opts = {}) {
   const args = gaugeArgs(run, opts);
   // Quoted only where a shell would otherwise split or expand the word (a JSON model parameter).
   return args ? `node src/cli.js ${args.map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`)).join(" ")}` : null;
+}
+
+// ---- gauges side by side -------------------------------------------------------------------------------
+//
+// Several models walked up one ladder, or a checkpoint and its parent: which breaks higher, and by
+// how much. `cli ladders`, `compare` of two gauge runs, the card's --against and the page all print
+// what is worked out here, from the readings above and never from a reading of their own.
+
+/**
+ * Did this walk end by itself? On one of its own rules (reversals, the trial budget, an end of the
+ * ladder), or on a refusal, which a second walk would meet again. One stopped by an outage, by hand,
+ * by --budget's minutes or by its cost cap says how far it had got when something else ended it, so it stands for a
+ * family only where no walk of it ended by itself. A walk with no counted trial reads as nothing.
+ */
+export const walkEnded = (r) => !!r?.trials && ["reversals", "trials", "ceiling", "floor", "refused"].includes(r.stopped);
+
+/**
+ * One reading a family out of many saved gauges, any order: the newest walk that ended by itself
+ * (`walkEnded`), else the newest that counted a trial, else the newest there is. `gauges` are
+ * `{ runId, createdAt, client, gauge, rows?, params?, limit? }` (`params` the model's knobs of that run,
+ * `limit` its time limit in words where it was not the default); `client` and `mode` narrow them.
+ * → { family: the reading, with runId, at, instanceSeed, params, limit }.
+ */
+export function newestReadings(gauges, { client = null, mode = null } = {}) {
+  const rank = (r) => (walkEnded(r) ? 2 : r.trials ? 1 : 0);
+  const out = {};
+  for (const g of [...gauges].sort((a, b) => String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? "")))) {
+    if (client && (g.client ?? g.gauge?.client ?? client) !== client) continue;
+    if (mode && (g.gauge?.mode ?? mode) !== mode) continue;
+    for (const [family, r] of Object.entries(rereadGauge(g.gauge, g.rows ?? null)?.byFamily ?? {})) {
+      if (out[family] && rank(r) < rank(out[family])) continue;
+      out[family] = { ...r, runId: g.runId ?? null, at: g.createdAt ?? null, instanceSeed: g.gauge.instanceSeed ?? null, params: g.params ?? {}, limit: g.limit ?? null };
+    }
+  }
+  return out;
+}
+
+// A level short enough for a column: sizes in thousands (57600 → "57.6k"), the rest as they are.
+const shortNumber = (v) => (v >= 1000 ? `${Math.round(v / 100) / 10}k` : String(v));
+
+/**
+ * A reading short enough for a column: "clears >= 12", "breaks 8.5 (7.4-10.8)", "above 8", "below
+ * 4", "under 2" (the bottom of the ladder), "-" where there is none. A band the walk could not
+ * bound keeps the ladder's end with the sign that says so: "(7.8-12+)", "(<2-5)".
+ */
+export function shortReading(r) {
+  if (!r?.trials || !r.ladder?.length || !r.position) return "-";
+  const top = r.ladder[r.ladder.length - 1], bottom = r.ladder[0];
+  if (r.position === "over") return `clears >= ${shortNumber(top)}`;
+  if (r.position === "under") return `under ${shortNumber(bottom)}`;
+  if (r.position !== "on") return `${r.position} ${shortNumber(r.breaks)}`;
+  return `breaks ${shortNumber(r.breaks)} (${r.band.openLow ? `<${shortNumber(bottom)}` : shortNumber(r.band.low)}-${r.band.openHigh ? `${shortNumber(top)}+` : shortNumber(r.band.high)})`;
+}
+
+// What stands beside a reading (`notesBeside`), as one letter each, and what the letters mean.
+const MARKS = {
+  c: "cut: an outage, a stop by hand, a budget, a cost cap or the like ended the walk before its own rules did, so it says how far it got",
+  r: "the route refused a request, and would again: the walk says how far it got",
+  t: "a miss there was a timeout: the reading is of the time allowed too, not of the model alone",
+  m: "a tool call there could not be read by the server: the reading is of the model's way of writing one too, not of the task alone (an older walk left it out)",
+  s: "or no break at all: a steady rate of slips fits the walk as well",
+};
+const OPEN_MARK = "a band with + or < is not bounded on that side: the break may lie past that end of the ladder";
+export function readingMarks(r) {
+  // Whatever `stopNote` names but a refusal is a cut, not a list of them: `walkEnded` ranks such a
+  // walk under every finished one, and a reading ranked as cut must not stand unmarked.
+  const refused = r?.stopped === "refused";
+  return [stopNote(r) && !refused ? "c" : "", refused ? "r" : "", clockNote(r) ? "t" : "", callNote(r) ? "m" : "", steadyNote(r) ? "s" : ""].join("");
+}
+
+/**
+ * Two readings of one family: where `b` breaks against `a`.
+ *   "higher" / "lower"  the bands do not meet; `by` is the distance between the two readings, and
+ *                       `atLeast` says it is a bound (a side that clears the ladder, or breaks
+ *                       above or below what its walk visited, is a bound itself);
+ *   "undecided"         the bands meet, which is neither better nor equal. A side the walk could not
+ *                       bound reaches as far as it likes that way, so "clears" against "above 8" is
+ *                       undecided, and so is a break low on the ladder whose band is open above;
+ *   "same"              both clear a ladder with the same top, or both are under the same bottom:
+ *                       this ladder does not tell them apart;
+ *   "missing"           one side has no reading; `missing` says which ("a", "b" or "both").
+ * A break that a steady rate of slips explains as well (`steady`) may be no break, so its side is
+ * open above: nothing is called better than a reading that is not sure there is a limit.
+ * `why` is the reason in words for a verdict that is no distance. `sameInstances`: the two
+ * were gauged on one instance seed, so their trials pair at the levels both visited; false: the
+ * readings compare, the trials do not; null where a side does not say.
+ */
+export function compareReadings(a, b) {
+  const seeds = [a?.instanceSeed, b?.instanceSeed];
+  const sameInstances = seeds.every(Number.isInteger) ? seeds[0] === seeds[1] : null;
+  const has = [a, b].map((r) => shortReading(r) !== "-");
+  if (!has[0] || !has[1]) return { verdict: "missing", missing: has[0] ? "b" : has[1] ? "a" : "both", sameInstances };
+  const top = [a, b].map((r) => r.ladder[r.ladder.length - 1]), bottom = [a, b].map((r) => r.ladder[0]);
+  const both = (position) => a.position === position && b.position === position;
+  if (both("over") && top[0] === top[1]) return { verdict: "same", why: "both clear the ladder", sameInstances };
+  if (both("under") && bottom[0] === bottom[1]) return { verdict: "same", why: "both are under the ladder", sameInstances };
+  const over = (r) => r.position === "over" || r.position === "above", under = (r) => r.position === "under" || r.position === "below";
+  const low = (r) => (under(r) || r.band.openLow ? -Infinity : r.band.low), high = (r) => (over(r) || r.band.openHigh ? Infinity : r.band.high);
+  const verdict = low(b) > high(a) ? "higher" : low(a) > high(b) ? "lower" : "undecided";
+  if (verdict === "undecided") return { verdict, why: both("over") ? `their ladders end at ${shortNumber(top[0])} and ${shortNumber(top[1])}` : "the bands meet", sameInstances };
+  const [less, more] = verdict === "higher" ? [a, b] : [b, a];
+  if (steadyNote(less)) return { verdict: "undecided", why: `the lower one may be no break: a steady ${less.steady}% right fits it`, sameInstances };
+  return { verdict, by: Math.round(10 * (more.breaks - less.breaks)) / 10, atLeast: over(more) || under(less), sameInstances };
+}
+
+/** A verdict of `compareReadings` in words; `a` and `b` are the sides as the surface names them. */
+export function describeVerdict(v, { a = "A", b = "B" } = {}) {
+  if (v.verdict === "missing") return v.missing === "both" ? "neither gauged" : `${v.missing === "a" ? b : a} only`;
+  if (v.verdict === "same" || v.verdict === "undecided") return `${v.verdict === "same" ? "no difference" : "undecided"}: ${v.why}`;
+  return `${v.verdict} by ${shortNumber(v.by)}${v.atLeast ? " or more" : ""}`;
+}
+
+/**
+ * Readings side by side. `columns` are `{ name, readings: { family: reading } }` (as
+ * `newestReadings` gives them); the first is the one the others are set against. `families` picks
+ * the rows and their order (default: every family a column has, by name).
+ * → { columns: [name], rows: [{ family, cells: [{ text, marks, reading }], against: [null, verdict…] }] }.
+ */
+export function ladderTable(columns, { families = null } = {}) {
+  const names = families ?? [...new Set(columns.flatMap((c) => Object.keys(c.readings)))].sort();
+  return {
+    columns: columns.map((c) => c.name),
+    rows: names.map((family) => {
+      const cells = columns.map((c) => { const reading = c.readings[family] ?? null; return { text: shortReading(reading), marks: readingMarks(reading), reading }; });
+      return { family, cells, against: cells.map((c, i) => (i ? compareReadings(cells[0].reading, c.reading) : null)) };
+    }),
+  };
+}
+
+/** What a reader of a table needs under it: its marks, the knobs and the time limit a column was gauged with, and which families met other instances. */
+export function ladderNotes(table) {
+  const cells = table.rows.flatMap((r) => r.cells);
+  const L = Object.entries(MARKS).filter(([m]) => cells.some((c) => c.marks.includes(m))).map(([m, words]) => `[${m}] ${words}`);
+  if (cells.some((c) => /\(<|\+\)$/.test(c.text))) L.push(OPEN_MARK);
+  const grouped = (pairs) => { const m = new Map(); for (const [k, family] of pairs) m.set(k, [...(m.get(k) ?? []), family]); return [...m]; };
+  table.columns.forEach((name, i) => {
+    // The model's knobs are part of what was walked: a column gauged with some is another setting.
+    const knobs = (r) => Object.entries(r.cells[i].reading?.params ?? {}).filter(([, v]) => v !== null && v !== undefined).map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`).join(", ");
+    for (const [set, families] of grouped(table.rows.map((r) => [knobs(r), r.family]).filter(([k]) => k))) L.push(`${name} was gauged with ${set}: ${families.join(", ")}`);
+    // So is the time it was given: what one side was allowed fifteen minutes for, the other had to answer in five.
+    for (const [limit, families] of grouped(table.rows.map((r) => [r.cells[i].reading?.limit, r.family]).filter(([k]) => k))) L.push(`${name} was gauged under a time limit of ${limit}: ${families.join(", ")}`);
+    const apart = table.rows.filter((r) => r.against[i]?.sameInstances === false && r.against[i].verdict !== "missing").map((r) => [`#${r.cells[0].reading.instanceSeed} and #${r.cells[i].reading.instanceSeed}`, r.family]);
+    for (const [seeds, families] of grouped(apart)) L.push(`${table.columns[0]} and ${name} met different instances (${seeds}) in ${families.join(", ")}: the readings compare, no trial pairs`);
+  });
+  return L;
+}
+
+// One column against the first, by verdict: the two that name a difference always, the rest where there are any.
+function againstLines(table, i) {
+  const [a, b] = [table.columns[0], table.columns[i]];
+  const of = (verdict) => table.rows.map((r) => ({ family: r.family, v: r.against[i] })).filter((x) => x.v.verdict === verdict);
+  const by = (verdict) => of(verdict).map((x) => `${x.family} ${describeVerdict(x.v).replace(/^\w+ /, "")}`).join(", ") || "none";
+  const L = [`${b} against ${a}`, `  breaks higher  ${by("higher")}`, `  breaks lower   ${by("lower")}`];
+  for (const [verdict, label] of [["undecided", "undecided    "], ["same", "no difference"]]) {
+    const all = of(verdict);
+    for (const why of new Set(all.map((x) => x.v.why))) L.push(`  ${label}  ${all.filter((x) => x.v.why === why).map((x) => x.family).join(", ")} — ${why}`);
+  }
+  const missing = of("missing");
+  for (const side of ["a", "b"]) { const only = missing.filter((x) => x.v.missing === side); if (only.length) L.push(`  not compared   ${only.map((x) => x.family).join(", ")} — ${side === "a" ? a : b} has no reading`); }
+  return L;
+}
+
+/**
+ * The table as text: a row a family, a column a model, the notes that belong to it, and what the
+ * comparison comes to — a block per further column against the first, or (`beside`, for two columns)
+ * the verdict at the end of each row and one line that counts them.
+ */
+export function describeLadders(table, { beside = false } = {}) {
+  if (!table.rows.length) return "no family was gauged";
+  const [a, b] = table.columns;
+  const text = (c) => `${c.text}${c.marks ? ` [${c.marks}]` : ""}`;
+  const lines = [["family", ...table.columns, ...(beside ? [`${b} against ${a}`] : [])], ...table.rows.map((r) => [r.family, ...r.cells.map(text), ...(beside ? [describeVerdict(r.against[1], { a, b })] : [])])];
+  const widths = lines[0].map((_, i) => Math.max(...lines.map((l) => l[i].length)));
+  const L = lines.map((l) => l.map((c, i) => c.padEnd(widths[i])).join("  ").trimEnd());
+  const notes = ladderNotes(table);
+  if (notes.length) L.push("", ...notes);
+  if (beside) { const n = (verdict) => table.rows.filter((r) => r.against[1].verdict === verdict).length; L.push("", `${b} breaks higher than ${a} on ${n("higher")}, lower on ${n("lower")}, undecided on ${n("undecided")} (neither is called better), no difference on ${n("same")}${n("missing") ? `, not compared on ${n("missing")}` : ""}`); }
+  else for (let i = 1; i < table.columns.length; i++) L.push("", ...againstLines(table, i));
+  return L.join("\n");
 }

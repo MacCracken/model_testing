@@ -20,13 +20,14 @@
 
 import "./env.js";
 import { families as allFamilies, capabilityMap, levelMap } from "./tasks/registry.js";
-import { resolveClients, endpointsFor, whyUnresolved } from "./providers/index.js";
+import { resolveClients, expandServed, endpointsFor, whyUnresolved, limitsOf, describeLimits } from "./providers/index.js";
 import { runTrial, summarize, isStructuredMode, MODE_NAMES, trialKey } from "./runner.js";
 import { runGauge, describeGauge, describeEstimate, notesBeside, unfinishedFamilies, GAUGE_DEFAULTS } from "./gauge.js";
 import { preflight, checkClientWith } from "./preflight.js";
 import { resolve } from "node:path";
 import { newRunId, saveRun, resultsRoot } from "./results.js";
-import { pricingFor } from "./prices.js";
+import { pricingFor, costCapFor, describeCap, describeReached } from "./prices.js";
+import { flagNumber } from "./args.js";
 import { describeCutOff } from "./failures.js";
 import { benchVersions } from "./version.js";
 import { thermalState, sampleEnvironment } from "./thermal.js";
@@ -34,7 +35,8 @@ import { lineageOf } from "./lineage.js";
 import { modelParamsFrom, resolveJudge } from "./bench.js";
 
 const USAGE = `usage: node src/cli.js gauge <client> [--families a,b | all] [--mode harness] [--trials 16] [--reversals 4]
-                                [--budget <minutes>] [--instance-seed N] [--parallel N] [--start family=level,…]
+                                [--budget <minutes>] [--max-cost <amount>] [--timeout <seconds>] [--instance-seed N] [--parallel N]
+                                [--start family=level,…]
                                 [--temperature T] [--seed S] [--effort level] [--model-param k=v] [--judge provider:model]
                                 [--json] [--no-save] [--no-preflight] [--list]`;
 
@@ -64,6 +66,9 @@ export function parseGaugeArgs(argv) {
       case "--trials": args.trials = num(a, value(a, i++), { min: 2, integer: true }); break;
       case "--reversals": args.reversals = num(a, value(a, i++), { min: 1, integer: true }); break;
       case "--budget": args.budget = num(a, value(a, i++), { min: 0.01 }); break;
+      // The same two limits as a bench run's, read by its rule (args.js).
+      case "--timeout": args.timeout = flagNumber(a, value(a, i++)); break;
+      case "--max-cost": args.maxCost = flagNumber(a, value(a, i++)); break;
       case "--instance-seed": args.instanceSeed = num(a, value(a, i++), { min: 0, integer: true }); break;
       case "--parallel": args.parallel = num(a, value(a, i++), { min: 1, integer: true }); break;
       case "--start": args.start = Object.fromEntries(value(a, i++).split(",").map((p) => { const [f, l, more] = p.split("=").map((x) => x.trim()); if (!f || !l || more !== undefined) throw new Error(`--start takes family=level pairs, got "${p}"`); return [f, l]; })); break;
@@ -149,12 +154,15 @@ export async function gaugeMain(argv, { log = console.log, error = console.error
   const mode = args.mode ?? "harness";
   if (!MODE_NAMES.includes(mode)) { error(`--mode must be one of ${MODE_NAMES.join(", ")}, got "${mode}"`); return 1; }
 
-  let modelParams, clients, judge;
+  let modelParams, clients, judge, served;
   try {
     modelParams = modelParamsFrom(args);
-    clients = resolveClients(target, { modelParams });
-    judge = resolveJudge(args.judge);
+    // A bare local provider is what its server lists now — one client when it holds one model.
+    served = await expandServed(target);
+    clients = served.spec.length ? resolveClients(served.spec, { modelParams, timeoutMs: args.timeout ? Math.max(1, Math.round(args.timeout * 1000)) : null }) : [];
+    judge = resolveJudge(args.judge); // under a limit of its own (bench.js)
   } catch (err) { error(err.message); return 1; }
+  if (served.unread.length) { error(served.unread.map((u) => `${u.spec}: ${u.why}`).join("\n")); return 1; }
   if (clients.length !== 1) { error(clients.length ? `a gauge walks one client at a time — "${target}" resolves to ${clients.length} (${clients.map((c) => c.name).join(", ")})` : `no client resolved for "${target}" — ${whyUnresolved(target) ?? "check the name and its key or endpoint"}`); return 1; }
   const client = clients[0];
   if (client.structuredOnly && !isStructuredMode(mode)) { error(`${client.name} is a harness arm: it runs the structured modes only`); return 1; }
@@ -164,7 +172,11 @@ export async function gaugeMain(argv, { log = console.log, error = console.error
   if (!chosen.length) { error(`nothing to gauge: no chosen family declares a ${mode} spec`); return 1; }
   const { start, problems: badStart } = resolveStart(args.start, chosen);
   if (badStart.length) { error(badStart.join("\n")); return 1; }
+  let cap = null;
+  if (args.maxCost) try { cap = costCapFor(args.maxCost, clients); } catch (err) { error(err.message); return 1; }
   const quiet = !!args.json;
+  const limits = limitsOf(clients);
+  if (!quiet) for (const line of describeLimits(limits)) log(`limit  ${line}`);
   if (!quiet) for (const s of skipped) log(`skip  ${s.family}: ${s.why}`);
 
   // Ask first, as any run does: the model's endpoint, and the webserver when a family runs against it.
@@ -191,10 +203,11 @@ export async function gaugeMain(argv, { log = console.log, error = console.error
   const startedAt = new Date();
   const maxTrials = args.trials ?? GAUGE_DEFAULTS.maxTrials;
   const maxReversals = args.reversals ?? GAUGE_DEFAULTS.maxReversals;
-  const { rows, gauge, partial } = await runGauge({
+  const { rows, gauge, partial, capped } = await runGauge({
     client, families: chosen, mode, instanceSeed: Number.isInteger(args.instanceSeed) ? args.instanceSeed : null,
     parallel: args.parallel ?? 1, maxTrials, maxReversals, start,
     deadline: args.budget ? Date.now() + Math.round(args.budget * 60_000) : null,
+    cap,
     signal: controller.signal,
     runOne: async ({ task, index, seed, signal }) => {
       let env = null;
@@ -216,7 +229,9 @@ export async function gaugeMain(argv, { log = console.log, error = console.error
 
   const taskNames = [...new Set(rows.map((r) => r.task))];
   const summary = summarize(rows, { capabilitiesOf: capabilityMap(taskNames), levelsOf: levelMap(taskNames) });
-  const status = interrupted ? "cancelled" : partial ? "partial" : "done";
+  // "budget": the cost cap ended a walk — the word a matrix run is saved under for it. (A walk's
+  // minutes, --budget, are one of its settings: a gauge they end is "done", as it always was.)
+  const status = interrupted ? "cancelled" : capped ? "budget" : partial ? "partial" : "done";
   const id = newRunId();
   const walked = Object.values(gauge.byFamily);
   const run = {
@@ -232,7 +247,8 @@ export async function gaugeMain(argv, { log = console.log, error = console.error
       instanceSeed: gauge.instanceSeed, modelParams, judge: judge?.name ?? null,
       // The walk's own settings. `count` above is the highest trial index any level reached, which
       // is all a matrix reader needs; it is not a plan — the plan is the walk, below.
-      gauge: { ...gauge.settings, families: chosen.map((f) => f.family), budgetMin: args.budget ?? null, ...(Object.keys(start).length ? { start } : {}) },
+      gauge: { ...gauge.settings, families: chosen.map((f) => f.family), budgetMin: args.budget ?? null, ...(Object.keys(start).length ? { start } : {}), ...(args.timeout ? { timeoutSec: args.timeout } : {}) },
+      limits, maxCost: args.maxCost ?? null,
       lineage: lineageOf([client.name]), endpoints: endpointsFor([client.name]),
     },
     // What this run set out to do is what it walked: every trial once, in the order the staircases
@@ -250,8 +266,10 @@ export async function gaugeMain(argv, { log = console.log, error = console.error
         return `${f.family}: the request was refused at ${f.refused?.task ?? f.refused?.level} — ${f.refused?.error ?? "no reason given"} — the walk ended there after ${f.trials} trial(s); asking again would get the same answer${!f.trials && fam && under !== undefined ? ` (--start ${f.family}=${spell(fam, under)} starts under it)` : ""}`;
       }),
       ...walked.filter((f) => f.stopped === "budget").map((f) => `${f.family}: the ${args.budget}-minute budget ended the walk after ${f.trials} trial(s)`),
+      ...walked.filter((f) => f.stopped === "cost").map((f) => `${f.family}: the cost cap ended the walk after ${f.trials} trial(s) (${describeReached(cap)})`),
     ],
     progress: { completed: rows.length, total: rows.length },
+    ...(cap ? { spent: cap.spent() } : {}),
     summary,
     gauge,
     rows,
@@ -268,8 +286,12 @@ export async function gaugeMain(argv, { log = console.log, error = console.error
     // The families whose walk did not end on its own rule, by name: a queue reads this line and walks them again.
     const cut = unfinishedFamilies(run);
     const left = cut.length ? ` — not finished: ${cut.join(", ")}` : "";
+    if (cap) {
+      const ended = walked.filter((f) => f.stopped === "cost").map((f) => f.family);
+      log(`\n${describeCap(cap, { judge: judge?.name ?? null, cutShort: interrupted || partial, reached: ended.length ? `it ended the walk${ended.length === 1 ? "" : "s"} of ${ended.join(", ")}${args.noSave ? "" : `; the run is saved as "${status}"`}` : null }).join("\n")}`);
+    }
     if (interrupted) log(`\ninterrupted: the walk was stopped${left}; what it reached is saved as "cancelled" (instances #${gauge.instanceSeed})`);
-    else if (partial) log(`\npartial: an endpoint stopped answering mid-walk${left}; the run is saved as "partial" (instances #${gauge.instanceSeed})`);
+    else if (partial) log(`\npartial: an endpoint stopped answering mid-walk${left}; the run is saved as "${status}" (instances #${gauge.instanceSeed})`);
   }
   return interrupted ? 130 : partial ? 2 : 0;
 }

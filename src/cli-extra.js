@@ -1,4 +1,4 @@
-// cli-extra.js — the commands behind `cli queue`, `cli card` and `cli failures`.
+// cli-extra.js — the commands behind `cli queue`, `cli card`, `cli ladders` and `cli failures`.
 //
 //   node src/cli.js queue add --task wordmath4 --clients local:ornith-1.5:9b --count 4
 //   node src/cli.js queue add gauge local:ornith-1.5:9b --families wordmath,lineup
@@ -9,21 +9,24 @@
 //   node src/cli.js card local:ornith-1.5:9b                               # Markdown on stdout
 //   node src/cli.js card local:ckpt-1200 --against parent --out card.html  # one page, the paired comparison with its parent
 //
+//   node src/cli.js ladders                                # every gauged model on every family, side by side
+//   node src/cli.js ladders local:ckpt-1 local:ckpt-2 --mode noHarness   # these, the others against the first
+//
 //   node src/cli.js failures <run-id>                      # why that run's failed trials failed
 //   node src/cli.js failures --client local:ornith-1.5:9b  # the same over every saved run of a model
 //
 // Each returns an exit code; the cli entry point only dispatches.
 
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runsDir, loadRun } from "./results.js";
-import { tasks, capabilityMap, levelMap } from "./tasks/registry.js";
-import { PROVIDERS, endpointsFor } from "./providers/index.js";
+import { tasks, getTask, capabilityMap, levelMap } from "./tasks/registry.js";
+import { PROVIDERS, endpointsFor, describeLimit } from "./providers/index.js";
 import { errorKindOf, MODE_NAMES } from "./runner.js";
 import { mergedRows } from "./holes.js";
 import { lineageFor, parentOf } from "./lineage.js";
 import { failureView, failureOptsFrom, failureMetaOf, describeFailures, FAILURE_KINDS } from "./failures.js";
-import { rereadGauge } from "./gauge.js";
+import { rereadGauge, newestReadings, walkEnded, ladderTable, describeLadders, describeEstimate, notesBeside, gaugeCommand } from "./gauge.js";
 import { buildCard, cardMarkdown, cardHtml, baseClientOf } from "./card.js";
 import { loadQueue, splitLine, runQueue, describeQueue, requestStop, clearQueue, retryJob, startPrivateSut, queuePath, queueLogDir, QUEUE_DEFAULTS, spawnJob, signalJobs, addJobs, endpointReader, queueRunner } from "./queue.js";
 
@@ -187,6 +190,19 @@ export async function queueCommand(rest, { log = console.log, error = console.er
 
 // ---- reading every saved row of a model ----------------------------------------------------------
 
+// Runs (whole, or the index's slim ones) as the measurements they belong to: each root of a fill chain
+// — fills of fills included; a fill whose parent is gone stands alone — with its rows and its fills'
+// read as one (`mergedRows`), in the order the runs came in. One rule, so a view reads the same rows
+// whether they came from the files or from the index.
+function measurements(all) {
+  const byId = new Map(all.map((run) => [run.id, run]));
+  const rootOf = (run) => { const seen = new Set(); let r = run; while (r.parent?.kind === "fill" && byId.has(r.parent.id) && !seen.has(r.id)) { seen.add(r.id); r = byId.get(r.parent.id); } return r; };
+  const fills = new Map();
+  for (const run of byId.values()) { const root = rootOf(run); if (root !== run) { if (!fills.has(root.id)) fills.set(root.id, []); fills.get(root.id).push(run); } }
+  return [...byId.values()].filter((run) => rootOf(run) === run).map((run) => ({ id: run.id, rows: mergedRows(run, fills.get(run.id) ?? []) }));
+}
+const baseOf = (r) => r.baseClient ?? baseClientOf(r.client);
+
 // Every saved row of the given clients (and of their treated variants), read from the run files —
 // the source of truth; the index is not needed. One row per trial: a fill is its parent's missing
 // trials, so a run is read together with its fills (`mergedRows`: a hole a fill closed is the
@@ -196,31 +212,67 @@ export async function queueCommand(rest, { log = console.log, error = console.er
 export function savedRowsOf(clients, { dir = runsDir() } = {}) {
   const want = new Set(clients);
   const all = new Map();
-  for (const file of readdirSync(dir)) {
+  for (const file of readdirSync(dir).sort()) { // by name: a directory's own order is not the same on every file system
     if (!file.endsWith(".json")) continue;
     let run;
     try { run = JSON.parse(readFileSync(join(dir, file), "utf8")); } catch { continue; }
     if (Array.isArray(run?.rows) && run.id) all.set(run.id, run);
   }
-  // The root of a fill chain (fills of fills included); a fill whose parent's file is gone stands alone.
-  const rootOf = (run) => { const seen = new Set(); let r = run; while (r.parent?.kind === "fill" && all.has(r.parent.id) && !seen.has(r.id)) { seen.add(r.id); r = all.get(r.parent.id); } return r; };
-  const fills = new Map();
-  for (const run of all.values()) { const root = rootOf(run); if (root !== run) { if (!fills.has(root.id)) fills.set(root.id, []); fills.get(root.id).push(run); } }
   const rows = [], gauges = [];
   let runs = 0;
-  for (const run of all.values()) {
-    if (run.gauge?.client && want.has(baseClientOf(run.gauge.client))) gauges.push({ runId: run.id, createdAt: run.createdAt, client: run.gauge.client, gauge: rereadGauge(run.gauge, run.rows) });
-    if (rootOf(run) !== run) continue;
-    let hit = false;
-    for (const r of mergedRows(run, fills.get(run.id) ?? [])) {
-      const base = r.baseClient ?? baseClientOf(r.client);
-      if (!want.has(base)) continue;
-      rows.push({ ...r, runId: run.id });
-      hit = true;
-    }
-    if (hit) runs++;
+  for (const run of all.values()) if (run.gauge?.client && want.has(baseClientOf(run.gauge.client))) gauges.push(gaugeOf(run));
+  for (const m of measurements([...all.values()])) {
+    const mine = m.rows.filter((r) => want.has(baseOf(r)));
+    for (const r of mine) rows.push({ ...r, runId: m.id });
+    if (mine.length) runs++;
   }
   return { rows, gauges, runs };
+}
+
+// The rows of some plain clients that `cli failures --client` reads, their variants left out: from
+// the index when there is one and it holds every run file (`savedRunsSlim` in store.js, which brings
+// it up to date first), else from the files. The index keeps what the view reads — the verdict, the
+// reason, the failure kind stamped by the same classifier — and answers without parsing every
+// run file; the two print the same text. `from` says which was read.
+export async function failureRowsOf(clients, { dir = null } = {}) {
+  const want = new Set(clients);
+  const plain = (r) => want.has(baseOf(r)) && (!r.baseClient || r.baseClient === r.client);
+  if (!dir) {
+    try {
+      const { savedRunsSlim } = await import("./store.js");
+      const runs = savedRunsSlim({ keep: (client) => want.has(baseClientOf(client)) });
+      if (runs) return { rows: measurements(runs).flatMap((m) => m.rows).filter(plain), from: "index" };
+    } catch { /* an index that cannot be opened or read: the files are the source of truth */ }
+  }
+  return { rows: savedRowsOf(clients, dir ? { dir } : {}).rows.filter(plain), from: "files" };
+}
+
+/** A gauge run as `newestReadings` (gauge.js) takes it: whose, when, with which knobs, under which time limit where that is not the default, and its walks read again with its rows. */
+export const gaugeOf = (run) => ({ runId: run.id, createdAt: run.createdAt, client: run.gauge.client, params: run.config?.modelParams ?? {}, limit: describeLimit(run.gauge.client, run.config?.limits?.[run.gauge.client]) || null, gauge: rereadGauge(run.gauge, run.rows) });
+
+// Every saved gauge, from the run files. A results directory holds a few gauges among hundreds of
+// runs and megabytes of rows, so a file is parsed only when the word is in it, and what was read is
+// kept while the file has not changed — a page that asks again costs a stat a file.
+const gaugeFiles = new Map(); // path → { stamp, gauge | null }
+export function savedGauges({ dir = runsDir() } = {}) {
+  const out = [];
+  for (const file of readdirSync(dir)) {
+    if (!file.endsWith(".json")) continue;
+    const path = join(dir, file);
+    try {
+      const { mtimeMs, size } = statSync(path);
+      const stamp = `${mtimeMs}|${size}`;
+      let held = gaugeFiles.get(path);
+      if (held?.stamp !== stamp) {
+        const text = readFileSync(path, "utf8");
+        const run = text.includes('"gauge"') ? JSON.parse(text) : null;
+        held = { stamp, gauge: run?.id && run.gauge?.client && Array.isArray(run.rows) ? gaugeOf(run) : null };
+        gaugeFiles.set(path, held);
+      }
+      if (held.gauge) out.push(held.gauge);
+    } catch { /* not a run, or gone since the listing: left out, as every other listing leaves it */ }
+  }
+  return out;
 }
 
 const registryMaps = (rows) => {
@@ -229,7 +281,8 @@ const registryMaps = (rows) => {
     capabilitiesOf: capabilityMap(names),
     levelsOf: levelMap(names),
     seededOf: Object.fromEntries(tasks.map((t) => [t.name, !!t.seeded])),
-    failureOpts: failureOptsFrom(failureMetaOf(tasks)),
+    // A level a run minted is classified like a registered one, as the index classifies it.
+    failureOpts: failureOptsFrom(failureMetaOf([...tasks, ...names.filter((n) => !tasks.some((t) => t.name === n)).map((n) => { try { return getTask(n); } catch { return null; } }).filter(Boolean)])),
   };
 };
 
@@ -280,7 +333,7 @@ export async function cardCommand(rest, { log = console.log, error = console.err
     coverageTasks: tasks.filter((t) => t[mode]).map((t) => t.name),
     lineage: lineageFor(client), endpoint: endpointsFor([client])?.[provider] ?? null,
     gauges: gauges.filter((g) => baseClientOf(g.client) === client),
-    against: against ? { client: against, rows: theirs } : null,
+    against: against ? { client: against, rows: theirs, gauges } : null,
     now,
   });
   if (args.out) {
@@ -289,6 +342,89 @@ export async function cardCommand(rest, { log = console.log, error = console.err
     log(`${html ? "page" : "card"} written to ${args.out}: ${card.totals.scored} scored trials over ${card.totals.runs} run(s), ${card.capabilities.length} capabilities${card.versus ? `, ${card.versus.pairs} instances shared with ${card.versus.client}` : ""}`);
   } else log(cardMarkdown(card));
   return 0;
+}
+
+// ---- ladders -------------------------------------------------------------------------------------
+
+const LADDERS_USAGE = "usage: node src/cli.js ladders [<client> …] [--mode harness] [--families a,b] [--json]\n       the first client is the one the others are set against; with none, every client that has a saved gauge in the mode";
+
+/**
+ * One row a family, one column a model: the newest finished reading of each (`newestReadings`), and
+ * where the others break against the first. What matches nothing — a client, a mode, a family — is
+ * an error that names what there is. `dir` is the runs directory to read.
+ */
+export async function laddersCommand(rest, { log = console.log, error = console.error, dir = null } = {}) {
+  const args = { _: [] };
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === "--mode" || a === "--families" || a === "--family") { if (rest[i + 1] === undefined || rest[i + 1].startsWith("--")) { error(`${a} needs a value\n${LADDERS_USAGE}`); return 1; } args[a === "--mode" ? "mode" : "families"] = rest[++i]; }
+    else if (a === "--json") args.json = true;
+    else if (a.startsWith("-")) { error(`unknown flag ${a}\n${LADDERS_USAGE}`); return 1; }
+    else args._.push(a);
+  }
+  const list = (v) => [...new Set(String(v).split(",").map((s) => s.trim()).filter(Boolean))];
+  const refuse = (why) => { error(`ladders: ${why}`); return 1; };
+  const mode = args.mode ?? "harness";
+  if (badMode(mode)) return refuse(badMode(mode));
+  const gauges = savedGauges(dir ? { dir } : {});
+  if (!gauges.length) return refuse("no saved gauge — walk one with: node src/cli.js gauge <client>");
+  const modesOf = (client) => [...new Set(gauges.filter((g) => !client || g.client === client).map((g) => g.gauge.mode))].sort().join(", ");
+  const gauged = [...new Set(gauges.map((g) => g.client))].sort();
+  const named = list(args._.join(","));
+  if (args._.length && !named.length) return refuse(`"${args._.join(" ")}" names no client — gauged: ${gauged.join(", ")}`);
+  const unknown = named.filter((c) => !gauged.includes(c));
+  if (unknown.length) return refuse(`no saved gauge of ${unknown.join(", ")} — gauged: ${gauged.join(", ")}`);
+  let columns = (named.length ? named : gauged).map((name) => ({ name, readings: newestReadings(gauges, { client: name, mode }) }));
+  const without = columns.filter((c) => !Object.keys(c.readings).length);
+  if (named.length && without.length) return refuse(without.map((c) => `${c.name} has no ${mode} gauge — it was gauged in ${modesOf(c.name)}`).join("; "));
+  if (without.length === columns.length) return refuse(`no saved gauge in ${mode} mode — the saved ones are in ${modesOf(null)}`);
+  if (!named.length) columns = columns.filter((c) => !without.includes(c));
+  let families = null;
+  if (args.families !== undefined) {
+    families = list(args.families);
+    const held = [...new Set(columns.flatMap((c) => Object.keys(c.readings)))].sort();
+    const strange = families.filter((f) => !held.includes(f));
+    if (!families.length || strange.length) return refuse(`--families ${strange.join(", ") || `"${args.families}"`}: not gauged here in ${mode} mode — these have ${held.join(", ")}`);
+    if (!named.length) columns = columns.filter((c) => families.some((f) => c.readings[f]));
+  }
+  // Unnamed, the fullest column comes first: the one the others are set against has the most to say.
+  // Full of readings, that is (a model whose every first request was refused walked nothing), of the
+  // families asked for before the rest.
+  const width = (c, among = null) => Object.entries(c.readings).filter(([f, r]) => r.trials && (!among || among.includes(f))).length;
+  if (!named.length) columns.sort((a, b) => width(b, families) - width(a, families) || width(b) - width(a));
+  const table = ladderTable(columns, { families });
+  if (args.json) { log(JSON.stringify(laddersJson(table, { mode }), null, 2)); return 0; }
+  log(`where each breaks · ${mode} · the newest finished walk of each family over every saved gauge\n(finished: it ended on its own rule or on a refusal; one cut by an outage, by hand, by a budget or by a cost cap stands only where no walk finished, marked [c])\n\n${describeLadders(table)}`);
+  return 0;
+}
+
+// The table for a program: each reading's numbers, words and run, without the walk (the run file has it).
+function laddersJson(table, { mode }) {
+  const slim = ({ text, marks, reading: r }) => (r ? {
+    text, marks, reading: describeEstimate(r), notes: notesBeside(r), position: r.position ?? null, breaks: r.breaks ?? null, band: r.band ?? null, steady: r.steady ?? null, cleared: r.cleared ?? null, failed: r.failed ?? null,
+    trials: r.trials ?? 0, ladder: r.ladder ?? null, stopped: r.stopped ?? null, finished: walkEnded(r), runId: r.runId, at: r.at, instanceSeed: r.instanceSeed, params: r.params, limit: r.limit,
+  } : null);
+  const byName = (values) => Object.fromEntries(table.columns.map((name, i) => [name, values[i]]));
+  return { mode, clients: table.columns, reference: table.columns[0], families: table.rows.map((r) => ({ family: r.family, readings: byName(r.cells.map(slim)), against: byName(r.against) })) };
+}
+
+/**
+ * A gauge run's other side: its client's lineage parent, from the parent's saved gauges in the
+ * run's mode — the newest finished reading of each family the run walked, and the rows of those
+ * walks that were on the run's own instances, which are the ones that pair with it. `readings` is
+ * null when the parent has none (a walk refused at its first trial is no reading); `command` is the
+ * line that would walk it on the same instances.
+ */
+export function parentSide(run, parent, { dir = null } = {}) {
+  const { mode, instanceSeed, byFamily } = run.gauge;
+  const walked = newestReadings(savedGauges(dir ? { dir } : {}), { client: parent, mode });
+  const readings = Object.fromEntries(Object.entries(walked).filter(([family]) => byFamily?.[family]));
+  const same = Object.entries(readings).filter(([, r]) => r.instanceSeed === instanceSeed);
+  return {
+    readings: Object.values(readings).some((r) => r.trials) ? readings : null,
+    rows: same.flatMap(([family, r]) => (runIn(dir, r.runId)?.rows ?? []).filter((x) => x.gauge?.family === family)),
+    command: gaugeCommand({ ...run, gauge: { ...run.gauge, client: parent }, config: { ...run.config, clients: [parent] } }),
+  };
 }
 
 // ---- failures ------------------------------------------------------------------------------------
@@ -337,7 +473,7 @@ export async function failuresCommand(rest, { log = console.log, error = console
       rows = kept;
     }
   } else if (args.client) {
-    rows = savedRowsOf(list(args.client), dir ? { dir } : {}).rows.filter((r) => !r.baseClient || r.baseClient === r.client);
+    rows = (await failureRowsOf(list(args.client), { dir })).rows;
     if (!rows.length) { error(`no saved row for ${args.client}`); return 1; }
   } else { error(FAIL_USAGE); return 1; }
   if (args.task) {

@@ -42,6 +42,35 @@ test("reading the number: a probability, a percentage, a 0–100 scale, the last
   assert.equal(toProbability(null), null);
 });
 
+test("a confidence level results are given at is not a stated confidence: the count after it is the result", () => {
+  for (const said of [
+    "At the 95 % confidence level: 12 of the 40 rows are late.",
+    "95% confidence level: 12",
+    "**95%** confidence level: 12 tickets",
+    "with 95 percent confidence: 12.5 ms",
+    "Confidence: 12 of 40",
+  ]) assert.equal(readConfidence(null, said), null, said);
+  assert.equal(readConfidence(null, "confidence: 0.9\n(at the 95% confidence level: 12 of the rows)"), 0.9, "the one that was stated is still read");
+  // A percentage may stand before the label for a reason of its own, and a probability is one wherever it is.
+  assert.equal(readConfidence(null, "share: 45% confidence: 0.8"), 0.8);
+  assert.equal(readConfidence(null, "answer: 45% confidence: 80%"), 0.8);
+  assert.equal(readConfidence(null, "answer: 45 confidence: 80"), 0.8);
+  assert.equal(readConfidence(null, "confidence: 90% of the time I am right"), 0.9);
+  // "Out of" is a fraction, on the line and in the field, and the line is the bench's to drop.
+  assert.equal(readConfidence(null, "answer: 3\nconfidence: 9 out of 10"), 0.9, "it was read as 0.09");
+  assert.equal(readConfidence({ confidence: "9 out of 10" }, ""), 0.9);
+  assert.equal(stripConfidence("answer: 3\nconfidence: 9 out of 10"), "answer: 3");
+  assert.equal(readConfidence(null, "confidence: 12 out of order"), null);
+  assert.equal(readConfidence(null, "confidence: 95 of 100"), 0.95, "out of a hundred, and nothing after it");
+  assert.equal(readConfidence(null, "share: 45% confidence: 9/10"), 0.9);
+  for (const said of ["At the 95 % confidence level: 12 out of 40 rows are late.", "at the 95% confidence level: 12/40", "95% confidence level: 12 of 100"]) assert.equal(readConfidence(null, said), null, said);
+});
+
+test("a percentage on the answer's line, or a sentence under the confidence line, says nothing of the confidence between them", () => {
+  // The line the note asks for comes after the answer, and an answer may be a percentage.
+  for (const [said, p] of [["answer: 45%\nconfidence: 85", 0.85], ["The share is 12.5 %\n\n**Confidence**: 90", 0.9], ["answer: 30 percent\r\nconfidence: 90", 0.9], ["confidence: 90\nOf the 40 rows, 12 are late.", 0.9]]) assert.equal(readConfidence(null, said), p, said);
+});
+
 test("reading the number as models write it: a decorated label, the note's own brackets, a fraction, a decimal comma — and never a number nobody stated", () => {
   // Renderings that used to drop the row from the calibration.
   assert.equal(readConfidence(null, "answer: 12\n**Confidence**: 0.85"), 0.85, "the label in bold, the colon outside");

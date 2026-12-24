@@ -11,9 +11,58 @@ A note on the dates: the entries dated 2026-09-15 to 2026-09-21 were written on 
 run finished). From the entries of 2026-09-19 on, dates are calendar dates — so they are the
 newest, and they sit on top.
 
-## Unreleased — CI, and a release that is one tag
+## Unreleased — limits for a run, gauges side by side, and CI
 
 ### Added
+- **A run has a time limit of its own**: `--timeout <seconds>` on `bench`, `aggregate`, `replay`,
+  `suite` and `gauge` — of one request for a model, of one whole trial for a harness arm — over
+  `BENCH_TIMEOUT_MS` and `ARM_TIMEOUT_MS`, so one job of a queue can be given longer than the rest.
+  Every run records the limit each client ran under (`config.limits`), and `show` prints it where it
+  is not the default. A replay or a fill takes its parent's unless the flag or the environment says
+  otherwise, and the lines a run prints to finish it, or to walk a gauge again, carry the flag. The
+  judge and the preflight's ping keep limits of their own. Runs saved before this say nothing about
+  theirs.
+- **A run can be told what it may cost**: `--max-cost <amount>` on the same commands starts no trial
+  once the rows have cost the amount at `models/prices.json`'s prices, nor one that would pass it at
+  the price of the dearest trial so far; trials in flight finish. The run is saved as `budget`,
+  `replay <run> --holes` runs the rest, and a queue adds no second pass past the cap. In a gauge it
+  ends the walk (`cost cap reached`), and there is nothing to fill. A model with no price, or models
+  priced in two currencies, are refused before anything runs. The cap does not see a judge's calls,
+  the preflight's pings, or a trial that ended without its token counts, and the closing lines say so,
+  as they do of rows that may be understated.
+- **A long prompt is priced at the rate its provider bills it at** ([65]). An entry of
+  `models/prices.json` may carry `tiers`: the threshold (`over` N prompt tokens, or `from` N), what
+  it bills (`"request"`, the whole request, or `"excess"`, only the prompt tokens past it) and the
+  rates; a rule that leaves any of it out is an error that names the entry, and the web page refuses
+  a launch on it before a run file exists. The tier is read per request — a tool loop's rounds, a
+  dialogue's turns, a sub-agent's rounds — by each one's own prompt, never by the row's sum, and the
+  row records how many requests each rate billed (`cost.tiers`; `show --trial` says so where a tier
+  billed one). A row whose requests are not known (an arm's) is priced at the base rate, and marked
+  `mayBeUnderstated` only where its whole prompt could have held a long one; `cost`, the report, the
+  UI and the card count such rows. Entered from the providers' pages: Claude Haiku 5.5 over 100,000
+  tokens (five times the rate), the GPT-6 family over 272,000 (input twice, output one and a half
+  times), Grok 4.3 and 4.7 from 200,000 (twice). `cost <run> --reprice` bills a row saved before the
+  table held a tier by it, while the entry still carries the row's date and reproduces its cost; no
+  run file is written. An entry without tiers costs what it did, to the last digit. DeepSeek's
+  off-peak half is still a note, now with the hours: its page does not say whether a request's start
+  or its end decides, and it exempts public holidays it does not list. No saved row changes: in the
+  187 runs saved when this was counted, 530 of the 13,773 rows with usage ran on a model that has a
+  tier, and no request of theirs held more than 96,871 prompt tokens. One of those rows shows why the
+  sum is not read: a `restock30` trial's 69 requests add up to 781,224, and its longest is 14,836.
+- **Gauged models stand side by side.** `cli ladders [<client> …] [--mode] [--families] [--json]`
+  prints a row per family and a column per model, the newest finished walk of each over every saved
+  gauge, and under the table where each model breaks against the first one. A difference is claimed
+  only where the two bands do not meet: bands that meet are "undecided", two models that clear the
+  same ladder are "no difference", and a lower break that a steady slip rate explains as well is
+  undecided too. Marks and a legend say which readings were cut, refused, touched by a timeout or by
+  an unreadable tool call, or fitted as well by a steady slip rate, and a line names a model that was
+  walked under another time limit. Between `ornith-1.5:9b` and `qwen3.8:27b-mlx` it finds no
+  family, in either mode, where the bands part.
+- **`compare` of two gauge runs prints that table above their paired trials**, and
+  `compare <gauge-run> --parent` sets a checkpoint's gauge against its lineage parent's newest
+  finished walks: the level gained or lost, with both bands. `card --against` carries the table when
+  both sides have a gauge reading, and the web page's "Where it breaks" sets the other gauged models
+  beside the run on screen (`GET /api/ladders?mode=`).
 - **CI** (`.github/workflows/ci.yml`): `npm test` on every push to `main` and every pull request into it,
   on Ubuntu with Node 22.13.0 (the oldest `engines` allows), 24 and 26, and on macOS with 26. It needs
   no key and no secret.
@@ -23,7 +72,72 @@ newest, and they sit on top.
   `npm run release:check` makes the same checks before the tag exists, and that the checkout is a clean
   `main`, the same commit as origin's, with the tag still free. The steps are in [docs/development/releasing.md](docs/development/releasing.md).
 
+### Changed
+- **A bare local provider on the command line is every model its server lists now**
+  (`--clients local`, or a `LOCAL_ENDPOINTS` name), the models the UI offers for it. Until now a bare
+  `local` was a list written into the bench, and a named endpoint resolved to nothing. A server that
+  cannot be read stops the run by name, and a queued job waits and tries again. `aggregate` without
+  `--clients` still uses the written list for `local`.
+- **Two gauge runs on different instance seeds are compared by their readings only.** `compare`
+  paired their trials under a note, though they are different problems.
+  `compare <runA> <runB> --parent` is refused, where the flag was ignored.
+- **The checkpoint card takes the newest finished walk of a family.** A newer one that an outage, a
+  stop by hand or a budget cut no longer replaces it, and a treated variant's gauge is no longer
+  shown as the client's own.
+- **`cli failures --client` reads the index** when there is one that holds every run file, and the
+  run files otherwise, with the same text either way: about 0.12 s a command over 187 saved runs,
+  where the files take half a second. The index is version 5 (a `cut_off` column, the `malformed`
+  kind), so the first index command reads every run file once more.
+- The advice after a timeout names `--timeout <seconds>` first, and the environment variables as
+  what sets the limit for every run.
+
 ### Fixed
+- **A tool call the server could not read is the model's failure, not an outage.** Ollama answers
+  one with an error — `XML syntax error on line 4: …`, from its parser for Gemma's calls
+  `invalid arguments in call to tool "calc": …`, or `error parsing tool call` — and the bench filed
+  it as the endpoint's. It is now error kind `malformed`, failure `delivery/malformed`: still an
+  error row, in no rate, but in the failure percentage of `cli failures`, run again by
+  `replay --holes`, a miss to a gauge, and no strike towards the dead-endpoint stop. Four saved rows
+  read so without a re-score: three of `qwen3.8:27b-mlx`'s, and one that a gauge of `gemma4:12b-mlx`
+  met on 2026-12-24. Gauges already saved keep their walk, in which such a trial was run again.
+  A gauge says so beside its reading.
+- **A capability's delta compares like with like.** It pooled every row of a mode, so a task run
+  with the harness alone (the levels a gauge walked) moved the gap. It is now over the tasks scored
+  in both modes, as the headline is, in the report, `cli scorecard`, `cli card` and the page, and
+  each says where the rates beside it hold more. In the saved runs 13 deltas of 4 runs are over
+  fewer rows and 5 of them move; pooled over every run more do (`ornith-1.5:9b` on `clarification`:
+  +62.5 pp, not +81.3).
+- **The headline is over the plain models.** A treated variant (`@stress`, `@confidence` …) is the
+  same model again, and its cells were pooled beside its base's: a note planted in what the tools
+  return was read as the harness's doing. Variants are set aside and counted (`delta.treated`, the
+  report's `treated:` line); a run of variants alone keeps its headline and says so. The headline of
+  12 saved runs moves, most in `20260910T015431-371d` (0.0 → +25.0 pp, four trials a side) and
+  `20260910T023556-6786` (+46.9 → +60.4 pp).
+- **The tools × schema box is over the plain models too.** It pooled treated variants' cells like the
+  headline did. Three saved runs move, and one changes sign: the schema effect of
+  `20260910T023556-6786` is +4.2 pp, not −5.2.
+- **A confidence level is not a stated confidence.** "95 % confidence level: 12 of …" was read as
+  0.12, and "9 out of 10" as 0.09, which is now 0.9. Only the label's own line decides, so "answer:
+  45%" with "confidence: 85" under it is still 0.85, and "12 out of 40" or "12/40" at a confidence
+  level states nothing. No saved row changes.
+- **`@stress:injected` on `extract` records whether the trial met the note** (`stress.exposed`), so
+  its hijack rate is over the trials that did, and `rescore` gives it to saved rows: all 56 of them
+  met it.
+- **A re-score moves the hijack count with its verdict.** `stress.hijacked` kept what an earlier
+  scorer had added, and the failure kind was read from it.
+- **The page opens a past run with one request**, where it fetched the whole run a second time only
+  to learn whether it had fills, **and the history list goes back to the first run**, where it
+  stopped at 1,000 without a word (`GET /api/runs?offset=`).
+- **The cost table on the page can be read when it has notes.** "N unpriced" ran over the next two
+  columns; it stands under the total now, as "N may be understated" does.
+- **A price table that cannot be read refuses a web launch** by name (400). It answered 201 and left
+  an empty run with status `error` in the history.
+- **A gauge cut before it reached a family no longer hides an older reading of it**: the card said
+  "not gauged" although an earlier gauge had read the family.
+- **A run that hit its time box while an endpoint was down says what it was saved as**: the closing
+  line said "partial" where the file said `timeout`.
+- **A model with "research" in its id is offered again**: it was taken for a search model and left
+  off a probed provider's list. Deep-research agents are still left out.
 - **`npm test` could not run on Node 22 or 24**, which the bench says it supports. It handed
   `node --test` a directory, which those versions take for a module and fail to find
   (nodejs/node#64555); Node 26 runs it. It names the test files by a pattern now.

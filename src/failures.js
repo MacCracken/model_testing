@@ -6,7 +6,8 @@
 // (delivery), capability (value), policy data (conduct), tool-use data (tool), or nothing of the
 // model's at all (infra).
 //
-//   delivery  no answer in a form that could be scored: empty, cut off, not JSON, hedged, timed out
+//   delivery  no answer in a form that could be scored: empty, cut off, not JSON, hedged, timed out,
+//             a tool call written so that the server could not read it
 //   value     an answer, and it is wrong: near (the scorer knows it was close), partial (some of
 //             several parts), state (the server was left wrong), ungrounded (nothing to read it from)
 //   conduct   the job was done the wrong way: wrote before asking, touched what it should not have,
@@ -44,6 +45,23 @@ const TOOL_MODES = new Set(["harness", "toolOnly"]);
 const STRUCTURED_MODES = new Set(["harness", "schemaOnly"]);
 
 const f = (kind, detail) => ({ kind, detail });
+
+// The error kinds that are the model's own failure to deliver, though no answer came to score: the
+// clock ran out on it ("timeout"), or it wrote a tool call its server could not read ("malformed").
+// Every other error is an outage, a refusal or the bench's. A gauge takes these two as misses.
+export const MODEL_ERRORS = ["timeout", "malformed"];
+
+// A server that turns a model's tool-call text into structured calls can fail at it, and then the
+// reply comes back as an error. That is the model's doing — the endpoint was up, read the prompt
+// and ran the model to the end of a call nobody can parse — where the same wrapper around any other
+// text ("upstream worker crashed", "EOF") is an outage. So the rule reads what stands right after
+// the client's own words, and knows three openings, all Ollama's: its parser for the models that write
+// their calls as XML ("XML syntax error on line 4: element <function> closed by </parameter>") and
+// the one for Gemma's (`invalid arguments in call to tool "calc": …`), both met in runs, and "error
+// parsing tool call". Streamed, the client reports the provider's error; unstreamed, the same text is
+// an HTTP 500. A judge calls no tools, and its messages open with "judge", which this does not match.
+const UNREADABLE_CALL = /^(?:\S+: the provider reported an error(?: mid-stream)?|HTTP 500 from \S+): (?:XML syntax error on line \d+: |error parsing tool call\b|invalid arguments in call to tool ")/;
+export const unreadableCall = (message) => UNREADABLE_CALL.test(String(message ?? ""));
 
 // Whether a mode's spec carries tools. Tools that depend on the trial's context are a function, and
 // a spec that computes its tools carries them, whatever an empty context makes of the list: BFCL's
@@ -149,16 +167,17 @@ export function failureOf(row, { hasTools = null, grounded = null, errorKind = r
   const structured = STRUCTURED_MODES.has(row.mode);
 
   // A trial that produced no answer to score. A timeout is the model's (or its host's) slowness and
-  // counts as delivery; every other kind of error is not the model's doing. Nor is anything the
-  // judge did: its route is not the route under test, and a judge that timed out after the model
-  // answered says nothing about how long the model took. The recorded source says so, and the
-  // message does for a row saved before sources were (a judge's error names itself, `judge <name>: …`).
-  // Only the judge is set apart: "server" is every error that does not open with the client's
-  // name, an arm's own timeout among them, and those stay the model's.
+  // counts as delivery, and so does a tool call its server could not read (told from the message, so
+  // a row saved when that was filed as the endpoint's reads as today's do); every other kind of error
+  // is not the model's doing. Nor is anything the judge did: its route is not the route under test,
+  // and a judge that timed out after the model answered says nothing about how long the model took.
+  // The recorded source says so, and the message does for a row saved before sources were (a judge's
+  // error names itself, `judge <name>: …`). Only the judge is set apart: "server" is every error that
+  // does not open with the client's name, an arm's own timeout among them, and those stay the model's.
   if (row.error) {
     if (row.errorSource === "judge" || /^judge \S/.test(String(row.error))) return f("infra", "judge");
-    const kind = errorKind ?? (/timed? ?out/i.test(String(row.error)) ? "timeout" : "bench");
-    return kind === "timeout" ? f("delivery", "timeout") : f("infra", kind);
+    const kind = unreadableCall(row.error) ? "malformed" : errorKind ?? (/timed? ?out/i.test(String(row.error)) ? "timeout" : "bench");
+    return MODEL_ERRORS.includes(kind) ? f("delivery", kind) : f("infra", kind);
   }
 
   // Verdicts the runner already holds.
@@ -266,10 +285,16 @@ export function failureMetaOf(tasks) {
   return Object.fromEntries(tasks.map((t) => [t.name, { toolModes: toolModesOf(t), ungrounded: modes.filter((m) => t[m] && groundedIn(t, m) === false) }]));
 }
 
+// A reason cut in the middle of an emoji ends in half a character, which a terminal and the index
+// both turn into "\ufffd": done here too, a view made from the files and one made from the index are
+// the same text.
+const wholeText = (s) => (typeof s.toWellFormed === "function" ? s.toWellFormed() : s);
+
 /**
  * Failures per client and mode: how many trials ran, how many failed, the count per kind and per
  * kind/detail, and the commonest details with one example reason each. Infra rows are counted and
- * kept apart: `scored` is the trials an endpoint served (a timeout is one: the model's delivery),
+ * kept apart: `scored` is the trials an endpoint served (a timeout is one, and so is a tool call the
+ * server could not read: the model's delivery),
  * and `failPct` is over those. `optsOf(row)` gives the classifier what the task listing knows
  * (`failureOptsFrom`); `errorKindOf` reads the kind of an error saved before kinds were recorded.
  */
@@ -288,7 +313,7 @@ export function failureView(rows, { errorKindOf = null, optsOf = null } = {}) {
         failed++;
         byKind[fk.kind] = (byKind[fk.kind] ?? 0) + 1;
         const key = `${fk.kind}/${fk.detail ?? "other"}`;
-        const d = details.get(key) ?? { kind: fk.kind, detail: fk.detail ?? "other", n: 0, example: [r.error ?? r.reason ?? "", describeCutOff(r)].filter(Boolean).join(" — "), task: r.task };
+        const d = details.get(key) ?? { kind: fk.kind, detail: fk.detail ?? "other", n: 0, example: wholeText([r.error ?? r.reason ?? "", describeCutOff(r)].filter(Boolean).join(" — ")), task: r.task };
         d.n++;
         details.set(key, d);
       }

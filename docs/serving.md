@@ -31,11 +31,11 @@ Notes that matter for this bench:
   `--served-model-name`; llama.cpp: the file name unless `--alias`; MLX: the path; Ollama: the
   created name). `node src/cli.js list` shows what each endpoint reports.
 - **Thinking models** may spend the whole token budget reasoning on a free-form answer; a local
-  endpoint gets five minutes per request by default (a hosted route two), `BENCH_TIMEOUT_MS`
-  sets either, and the runtime's own reasoning-effort knob (`--effort none`) is the better lever
-  than `--model-param`. A real-harness arm (Claude Code, Codex, Pi, Thoth) is timed per trial,
-  the whole agent run, by `ARM_TIMEOUT_MS` (five minutes when unset); `BENCH_TIMEOUT_MS` has no
-  bearing on it.
+  endpoint gets five minutes per request by default (a hosted route two), `BENCH_TIMEOUT_MS` sets
+  either, or `--timeout <seconds>` for one run, and the runtime's own reasoning-effort knob
+  (`--effort none`) is the better lever than `--model-param`. A real-harness arm (Claude Code,
+  Codex, Pi, Thoth) is timed per trial, the whole agent run, by `--timeout` or `ARM_TIMEOUT_MS`
+  (five minutes when neither is given); `BENCH_TIMEOUT_MS` has no bearing on it.
 - **Another machine can serve.** The address in `LOCAL_ENDPOINTS` is any http(s) URL, so a
   desktop or a server on the network hosts the model while the bench runs here: start the runtime
   bound to every interface (`--host 0.0.0.0`; vLLM and MLX bind so by default), name its LAN
@@ -70,19 +70,19 @@ LOCAL_ENDPOINTS=vllm=http://127.0.0.1:8000/v1;llamacpp=http://192.168.1.80:8080/
 ```
 
 Each name becomes a provider like `local`: no key, models probed live from its `/v1/models`, marked
-offline in the UI when the server is down. Clients are `<name>:<model>` — `vllm:my-ckpt-2000`; an
-endpoint has no default models, so a bare `vllm` resolves to nothing and the error says to name
-one. A name never shadows a built-in provider. An address may be the server's root
-(`http://127.0.0.1:8000`), its `/v1` or the full `/v1/chat/completions` route, and a bare
+offline in the UI when the server is down. Clients are `<name>:<model>` — `vllm:my-ckpt-2000`; a
+bare `vllm` on the command line is every model that server lists at that moment, and an error when
+the list cannot be read. A name never shadows a built-in provider. An address may be the server's
+root (`http://127.0.0.1:8000`), its `/v1` or the full `/v1/chat/completions` route, and a bare
 `host:port` is read as http; a part of the value that names no endpoint is left out, and
 `node src/cli.js list` says which.
 
 The price table (`models/prices.json`) prices the names above at 0 by a wildcard on the route —
 `vllm:*`, `llamacpp:*`, `mlx:*`, and `local:*` for Ollama — and a route's wildcard is matched
 before a bare model id, so `vllm:openai/gpt-oss-20b` costs nothing even though a hosted entry is
-keyed on that id. An endpoint under another name (`desk`) has no such entry: add `desk:*`, or
-its rows run unpriced — or at the hosted entry's rate, when the id it serves is one a hosted
-entry is keyed on.
+keyed on that id. An endpoint under another name (`desk`) has no such entry: add `desk:*`, or its
+rows run unpriced — or at the hosted entry's rate, when the id it serves is one a hosted entry is
+keyed on — and a run of it under `--max-cost` is refused where there is no price.
 
 **A key, another machine.** A server that runs with a key (`llama serve --api-key …`, `vllm serve
 --api-key …`) gets it from `.env` as `<NAME>_API_KEY` — the endpoint's name upper-cased, dashes to
@@ -241,17 +241,19 @@ node src/cli.js card vllm:my-ckpt-2000 --against parent --out card.html         
   replays; a job whose clients cannot be told runs alone.
 - **A refused run waits.** A job the preflight refuses (the model is not listed yet, the server
   is down) is tried again after five minutes, six attempts in all (`--retry-wait <minutes>`,
-  `--attempts <n>`), instead of failing the queue. A job cut before its first trial completed
-  saved nothing and goes back in line by itself. A bad command line fails at once and is not
-  retried; `queue retry <id>` puts a failed job back in line, and `queue clear` drops the
+  `--attempts <n>`), instead of failing the queue. So is a job on a bare local provider
+  (`--clients vllm`) whose server cannot be asked for its models. A job cut before its first trial
+  completed saved nothing and goes back in line by itself. A bad command line fails at once and is
+  not retried; `queue retry <id>` puts a failed job back in line, and `queue clear` drops the
   finished ones.
 - **A run that was cut gets one second pass**, as a job of its own right behind it. A matrix run
   that ends `partial`, or that a signal cut short, is filled: `replay <run> --holes` runs its
   missing trials on the same seeds. A gauge is a walk — each trial was chosen by the one before
   — so it has no holes and is never filled or replayed (`replay <gauge run>` refuses, with the
   gauge command to run in its place): the queue gauges again the families its walk did not
-  finish, on the same instance seed, as a gauge run of their own, and adds no job when every
-  walk had ended.
+  finish, on the same instance seed, as a gauge run of their own, and adds no job when every walk
+  had ended. A job that reached its `--max-cost` gets no second pass; one an outage cut gets it
+  under what is left of the amount.
 - **`--sut` gives the queue its own webserver** and hands its jobs `SUT_PORT`, so the scenarios,
   logs and documents the tool tasks hold there outlive whatever stops the shared one on port
   3000. A port that already answers is refused, not adopted.
@@ -271,25 +273,29 @@ node src/cli.js card vllm:my-ckpt-2000 --against parent --out card.html         
   judged — so a queued `suite nightly` fails the night as it would run by hand.
 - **The gauge** walks one client at a time: per family a staircase over the family's ladder
   (`node src/cli.js gauge --list`), harder after two passes in a row and easier after a miss,
-  ending after four reversals, sixteen trials, the `--budget` in minutes, or when it is pinned to
-  an end of the ladder. Each family's reading is the level where the pass rate crosses one half,
-  with a likelihood band — or, where the walk did not get that far, a bound from the levels it
-  visited: a walk the budget cut after two passes at `paged4` reads "breaks above 4 (2/2 there;
-  not walked higher)", never "clears the ladder". Both checkpoints above are gauged on the same
-  `--instance-seed`, so they meet the same instances at the levels they share, and the card's
-  comparison pairs them there. `--families a,b` and `--mode` narrow a walk. An endpoint that
-  stops answering mid-walk ends the families it cut and saves the run as `partial`. A request
-  the server refuses with a 400 (a prompt it will not take, a parameter it does not know) is no
-  outage and no better on a second asking: that family's walk ends at the level it was refused
+  ending after four reversals, sixteen trials, the `--budget` in minutes, the `--max-cost` amount,
+  or when it is pinned to an end of the ladder. Each family's reading is the level where the pass
+  rate crosses one half, with a likelihood band — or, where the walk did not get that far, a bound
+  from the levels it visited: a walk the budget cut after two passes at `paged4` reads "breaks above
+  4 (2/2 there; not walked higher)", never "clears the ladder". Both checkpoints above are gauged
+  on the same `--instance-seed`, so they meet the same instances at the levels they share, and the
+  card's comparison pairs them there. `--families a,b` and `--mode` narrow a walk, and
+  `--timeout <seconds>` gives this one its own time limit. `compare <gauge-run> --parent` sets a
+  gauge of the newer checkpoint against the parent's, family by family, and `ladders` does so for
+  every gauged model: higher or lower only where the two bands do not meet, undecided where they do.
+  An endpoint that stops answering mid-walk ends the families it cut and saves the run as `partial`.
+  A request the server refuses with a 400 (a prompt it will not take, a parameter it does not know)
+  is no outage and no better on a second asking: that family's walk ends at the level it was refused
   at, reads as far as it got, and leaves the server's reply in the run's warnings; the run is
   not `partial`. A `needle` walk asks one kind of question at every size, the one planted line
   (trials 1, 4, 7 … of each level), so it follows the size of the log and not the kind of
   question.
 
 `card <client> --against parent` then reads every saved run of the checkpoint and of the parent
-its lineage entry names, each run together with its fills: capabilities with their bands, where
-each family breaks (the gauge beside the fixed-level curve), why its failed trials failed, what
-has not been measured, and the paired comparison on the instances the two share — the bench's
-own tasks in the headline, the public anchors on a line of their own. A parent with no saved row
-is an error (exit 1), not a card without the comparison. Without `--out` it prints Markdown;
+its lineage entry names, each run together with its fills: capabilities with their bands, where each
+family breaks (the newest finished gauge beside the fixed-level curve), why its failed trials
+failed, what has not been measured, and the paired comparison on the instances the two share — the
+bench's own tasks in the headline, the public anchors on a line of their own — with, where both have
+been gauged in the card's mode, the level each breaks at, side by side. A parent with no saved
+row is an error (exit 1), not a card without the comparison. Without `--out` it prints Markdown;
 `--out card.html` writes one self-contained page.
