@@ -1,7 +1,8 @@
 // suites.js — named presets for the own-model workflow: what to run on a fresh checkpoint before
 // anything else (smoke), the standing comparison (standard), and the whole matrix (full). A suite is
 // just bench arguments, so everything about a suite run is recorded the way any run is, plus
-// `config.suite`.
+// `config.suite`. The one that is no fixed list, `suite focus`, plans its tasks from the model's own
+// gauges and has a file of its own (focus.js).
 
 import { fileURLToPath } from "node:url";
 

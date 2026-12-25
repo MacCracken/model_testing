@@ -20,6 +20,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { addUsage } from "./usage.js";
+import { editDistance } from "./args.js";
 
 const DEFAULT_FILE = join(dirname(fileURLToPath(import.meta.url)), "..", "models", "prices.json");
 let cache = null;
@@ -64,6 +65,36 @@ function readTiers(raw, base, fail) {
   return tiers;
 }
 
+// An entry's own keys. The first six decide what a row costs: one of them misspelled ("tier",
+// "cachedinput") used to be dropped without a word, and every row of the model carried the wrong price
+// from then on — the row keeps the price of its day, and a cost cap counts in it. So a key that reads
+// like one of those is an error by name, as a rule's unknown field is. Any other key is the owner's own
+// business (a table of one's own may carry a region, a contract, a comment) and changes no price: it is
+// named once a file, in case it was meant for the bench, and one that opens with "_" is a note and is not.
+// Beside a rate that is missing, which reads as 0, such a key is the likelier place for it: an error too.
+const PRICE_KEYS = ["input", "output", "cachedInput", "tiers", "per", "currency"];
+const ENTRY_KEYS = [...PRICE_KEYS, "asOf", "checked", "source", "note"];
+const letters = (key) => key.toLowerCase().replace(/[^a-z]/g, "");
+// A slip of the same word: its letters in another case or with other marks between them, or one edit away
+// from them (two in a long word). "per" is short enough for one edit to make another word of it.
+const slipOf = (key) => PRICE_KEYS.find((k) => { const [a, b] = [letters(key), letters(k)]; return a === b || (b.length > 3 && editDistance(a, b) <= (b.length > 8 ? 2 : 1)); }) ?? null;
+const named = new Set(); // the files whose own keys have been named
+function checkEntryKeys(raw, file) {
+  const strange = [];
+  for (const [id, e] of Object.entries(raw)) {
+    if (id.startsWith("_") || !e || typeof e !== "object") continue;
+    const own = Object.keys(e).filter((key) => !ENTRY_KEYS.includes(key) && !key.startsWith("_"));
+    const fail = (key, why) => { throw new Error(`price table ${file}: ${id}: unknown field "${key}" — ${why} (a note of your own may be called anything that starts with "_")`); };
+    for (const key of own) if (slipOf(key)) fail(key, `did you mean "${slipOf(key)}"? As it stands the model would be priced without it`);
+    const without = ["input", "output"].find((k) => e[k] === undefined);
+    if (own.length && without) fail(own[0], `and no "${without}", which would be read as a price of 0`);
+    strange.push(...own.map((key) => `${id}: ${key}`));
+  }
+  if (!strange.length || named.has(file)) return;
+  named.add(file);
+  console.error(`price table ${file}: fields the bench does not read, taken for notes of your own: ${strange.slice(0, 6).join(", ")}${strange.length > 6 ? `, and ${strange.length - 6} more` : ""} (an entry has ${ENTRY_KEYS.join(", ")}; start a note of your own with "_" and it is not named here)`);
+}
+
 export function loadPrices({ force = false } = {}) {
   if (cache && !force) return cache;
   const file = pricesFile();
@@ -71,6 +102,7 @@ export function loadPrices({ force = false } = {}) {
   if (existsSync(file)) {
     try { raw = JSON.parse(readFileSync(file, "utf8")); } catch (err) { throw new Error(`price table ${file} is not valid JSON: ${err.message}`); }
   }
+  checkEntryKeys(raw, file);
   const entries = {};
   for (const [id, e] of Object.entries(raw)) {
     if (id.startsWith("_") || !e || typeof e !== "object") continue;
@@ -262,7 +294,7 @@ const ruleInWords = (rule) => { const [side, n] = String(rule).split(" "); retur
 
 // An amount of a cap or against one, in the currency of the entries: to the cent at least, and as far
 // as five decimals, since a queue reads what is left of a cap from it.
-const money = (v, currency = "USD") => { const n = v.toFixed(5).replace(/0{1,3}$/, ""); return currency === "USD" ? `$${n}` : `${n} ${currency}`; };
+export const money = (v, currency = "USD") => { const n = v.toFixed(5).replace(/0{1,3}$/, ""); return currency === "USD" ? `$${n}` : `${n} ${currency}`; };
 
 const isFree = (e) => !e.input && !e.output && !e.cachedInput;
 
@@ -323,16 +355,17 @@ export function costCap(max, { currency = "USD", paid = true, entryOf = () => nu
 /**
  * The cap of a run over these clients. Throws, naming them, when one has no entry in the price table
  * (its trials would cost nothing here and money there), or when two are priced in different
- * currencies: the cap is one amount. A client priced at 0 spends nothing in any currency.
+ * currencies: the cap is one amount. A client priced at 0 spends nothing in any currency. `as` is what
+ * the person who gave it calls it: the flag, or the page's field.
  */
-export function costCapFor(max, clients, { table = loadPrices() } = {}) {
+export function costCapFor(max, clients, { table = loadPrices(), as = "--max-cost" } = {}) {
   const rates = (e) => [e.input, e.output, e.cachedInput ?? 0];
   const priced = (clients ?? []).map((c) => ({ name: c.name, entry: priceFor(c.name, { model: c.model ?? null, entries: table.entries }) }));
   const without = priced.filter((p) => !p.entry || rates(p.entry).some((r) => !Number.isFinite(r))).map((p) => p.name);
-  if (without.length) throw new Error(`--max-cost cannot hold for ${without.join(", ")}: no price in ${table.file} — add an entry, or run without the cap`);
+  if (without.length) throw new Error(`${as} cannot hold for ${without.join(", ")}: no price in ${table.file} — add an entry, or run without the cap`);
   const paid = priced.filter((p) => !isFree(p.entry));
   const currencies = [...new Set(paid.map((p) => p.entry.currency))];
-  if (currencies.length > 1) throw new Error(`--max-cost is one amount in one currency, and these clients are priced in ${currencies.length}: ${paid.map((p) => `${p.name} in ${p.entry.currency}`).join(", ")}`);
+  if (currencies.length > 1) throw new Error(`${as} is one amount in one currency, and these clients are priced in ${currencies.length}: ${paid.map((p) => `${p.name} in ${p.entry.currency}`).join(", ")}`);
   const entries = new Map(priced.map((p) => [p.name, p.entry]));
   return costCap(max, { currency: currencies[0] ?? "USD", paid: paid.length > 0, entryOf: (name) => entries.get(name) ?? null });
 }

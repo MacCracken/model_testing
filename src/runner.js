@@ -14,7 +14,8 @@ import { applyFormat, complied as formatComplied } from "./format.js";
 import { applyConfidence, readConfidence, stripConfidence, calibration, calibrationView } from "./confidence.js";
 import { applyAbstain, abstained, abstentionVerdict, abstentionView, unanswerableFor } from "./abstain.js";
 import { addUsage } from "./usage.js";
-import { failureOf, failureView, groundedIn, unreadableCall, FAILURE_KINDS } from "./failures.js";
+import { failureOf, failureView, groundedIn, unreadableCall, flaggedPrompt, refusedKind, refusingStatus, FAILURE_KINDS } from "./failures.js";
+import { toolPrints } from "./asked.js";
 
 // Every mode the benchmark knows. `noHarness` vs `harness` is the headline pair; `schemaOnly` and
 // `toolOnly` are the two axes the bundle decomposes into. A task supports a mode by carrying a spec
@@ -311,6 +312,9 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
     ttfaMs: null,
     prompt: spec?.prompt ?? null,
     system: null,
+    // The task's tools as the model was told of them, "name:print" each (asked.js): a description reworded
+    // later shows here. A treatment's own (delegate, load_skill) is the wrapper's and not among them.
+    tools: null,
     toolCalls: [],
     toolResults: [],
     rounds: 0,
@@ -434,6 +438,7 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
     // runs them regardless — `toolOnly` is exactly free-form output *with* tools run, so tool
     // execution is gated on tools being present, not on structured scoring.
     const hasTools = (rspec.tools ?? []).length > 0;
+    record.tools = toolPrints(rspec.tools);
     // A multi-turn spec scripts the user's later turns as a function of the trial context.
     const script = typeof spec.turns === "function" ? spec.turns(ctx ?? {}) : Array.isArray(spec.turns) ? spec.turns : [];
     // An arm builds its own prompt from the task's goal: it gets the treated schema (a format or
@@ -457,6 +462,8 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
       if (resp.harness?.model) record.model = resp.harness.model;
       if (resp.harness) record.harness = resp.harness.kind ?? "unknown";
       if (resp.harness?.sharedTools) record.sharedTools = true;
+      // An arm on tools of its own was never told of the bench's.
+      else if (resp.harness) record.tools = null;
       // The session as it unfolded: the synthetic loop's turns (what the model said each round,
       // which calls it made, when) and an arm's raw transcript, capped like the prompt — so a row
       // can be read back as a timeline, exported as events, or re-parsed without the model.
@@ -568,7 +575,9 @@ export async function runTrial({ task, mode, client, index = 1, signal, maxRound
 // server both look like; "malformed" — the endpoint answered, with the news that it could not read
 // the tool call the model wrote (`unreadableCall` in failures.js: the model's delivery failure, like
 // a timeout); "cancelled" — a time box or the user; "request" — the route refused
-// the request itself (a 400: a parameter it does not take); "bench" — anything else, a task's
+// the request itself (a 400, or the same refusal inside a stream: a parameter it does not take, a
+// prompt past its context), and would again; "flagged" — the provider's own filter refused the prompt
+// (`refusalIn` in failures.js), which asked again it may answer; "bench" — anything else, a task's
 // setup or a scorer that threw. `errorSource` is "endpoint" for the model's route, "judge" for a
 // judge model that could not be reached (it names itself: `judge <name>: …`) and "server" for
 // anything else a trial touches (the client names itself in its errors; a task's fetch does not).
@@ -578,12 +587,14 @@ export function errorKindOf(message, { cancelled = false } = {}) {
   if (cancelled || /^cancelled\b/i.test(m)) return "cancelled";
   // Before the wrappers it arrives in (an HTTP 500, a stream that "ended early") are read as outages.
   if (unreadableCall(m)) return "malformed";
+  const refused = refusedKind(m);
+  if (refused) return refused;
   // What the route said comes before any word in it: "HTTP 504 from x: Request timed out" is the
   // gateway's clock, not the bench's. A judge's refusal is not the route under test refusing.
   const http = m.match(/^(judge \S+: )?HTTP (\d{3}) from /);
   if (http) {
     const status = Number(http[2]);
-    return [401, 403, 404, 408, 429].includes(status) || status >= 500 ? "transport" : http[1] ? "bench" : "request";
+    return !refusingStatus(status) ? "transport" : http[1] ? "bench" : "request";
   }
   // "ended early" closes every stream failure the client throws (`<client>: <why> — the stream from
   // <url> ended early`: the provider's error mid-stream, no finish_reason and no [DONE], an empty
@@ -599,12 +610,13 @@ export function errorKindOf(message, { cancelled = false } = {}) {
 
 /**
  * The error kind of a saved or live row, null on a scored one: the kind it recorded, else the one its
- * message gives (a row from before kinds were kept). A tool call its server could not read is known
- * from the message whatever the row says: those rows were first stamped "transport".
+ * message gives (a row from before kinds were kept). A tool call its server could not read and a prompt
+ * the provider flagged are known from the message whatever the row says: those rows were first stamped
+ * "transport" (and a flagged one that came as an HTTP 400, "request").
  */
 export function rowErrorKind(row) {
   if (!row?.error) return null;
-  return unreadableCall(row.error) ? "malformed" : row.errorKind ?? errorKindOf(row.error) ?? "bench";
+  return unreadableCall(row.error) ? "malformed" : flaggedPrompt(row.error) ? "flagged" : row.errorKind ?? errorKindOf(row.error) ?? "bench";
 }
 
 export function errorSourceOf(message, clientName = "") {
@@ -708,13 +720,12 @@ export async function runMatrix({ tasks, modes, clients, count = 1, parallel = 1
   // real-harness arm is scored against the webserver's time-windowed log of what it served, so an
   // arm trial runs alone — nothing else touches the server while it runs. Rows are collected in
   // completion order, which is this order when `limit` is 1.
+  // A list of named trials goes the same way — the first of every cell, then the second — whatever
+  // their indexes are: a cell that runs trials 1, 4, 7 … is not left for the end of the run.
+  const due = cells.map(({ task, mode, client }) => Array.from({ length: count }, (_, i) => ({ task, mode, client, index: i + 1 }))
+    .filter((item) => !wanted || wanted.has(trialKey({ task: task.name, mode, client: client.name, index: item.index }))));
   const items = [];
-  for (let i = 0; i < count; i++) {
-    for (const { task, mode, client } of cells) {
-      if (wanted && !wanted.has(trialKey({ task: task.name, mode, client: client.name, index: i + 1 }))) continue;
-      items.push({ task, mode, client, index: i + 1 });
-    }
-  }
+  for (let n = 0; n < count; n++) for (const cell of due) if (cell[n]) items.push(cell[n]);
   const total = items.length;
   const alone = (client) => !!client.structuredOnly;
 
@@ -1241,6 +1252,61 @@ export function sampleSizeFor({ baselinePct, deltaPp, power = 0.8 }) {
   return Math.ceil((za * Math.sqrt(2 * pbar * (1 - pbar)) + zb * Math.sqrt(p1 * (1 - p1) + p2 * (1 - p2))) ** 2 / (p2 - p1) ** 2);
 }
 
+// ---- what paired trials can show ---------------------------------------------------------------
+//
+// `sampleSizeFor` is the unpaired question. In a paired comparison the pairs that agree say nothing:
+// McNemar's test reads the discordant ones, so what n pairs can show depends on how many of them
+// differ, and which way, as much as on the gap. Two cases bound it for a planner that has not run yet
+// (`pairedGap`): every pair that differs differs the same way — the most a number of pairs can do —
+// and the two sides' misses fall independently of each other, which is what two models of about the
+// same strength do on instances neither finds easier than the other.
+
+const binomial = (n, k, p) => (p <= 0 ? Number(k === 0) : p >= 1 ? Number(k === n) : Math.exp(logChoose(n, k) + k * Math.log(p) + (n - k) * Math.log1p(-p)));
+// The most discordant pairs one side may have of d for McNemar's exact p to stay under 0.05; -1 when no split of d gets there.
+const CRITICAL = [];
+function criticalSplit(d) {
+  for (let n = CRITICAL.length; n <= d; n++) { let k = -1; while (k + 1 <= n / 2 && mcnemarExact(k + 1, n - k - 1) < 0.05) k++; CRITICAL[n] = k; }
+  return CRITICAL[d];
+}
+const EXACT_PAIRS = 300; // past this many the normal approximation gives the same gap to a point, and the sum over every split takes seconds
+
+/**
+ * The chance that McNemar's exact test over `pairs` pairs comes out under p = 0.05, when a pair is
+ * right on the one side only with probability `up` and on the other only with probability `down`.
+ */
+export function pairedPower({ pairs, up, down = 0 }) {
+  const differ = up + down, gap = Math.abs(up - down);
+  if (!(pairs > 0) || !(differ > 0)) return 0;
+  if (pairs > EXACT_PAIRS) {
+    const spread = Math.sqrt(Math.max(0, differ - gap * gap));
+    const past = gap * Math.sqrt(pairs) - 1.959963984540054 * Math.sqrt(differ);
+    return spread > 0 ? normalCDF(past / spread) : Number(past > 0);
+  }
+  let power = 0;
+  for (let d = 0; d <= pairs; d++) {
+    const k = criticalSplit(d);
+    if (k < 0) continue;
+    let reject = 0;
+    for (let x = 0; x <= k; x++) reject += binomial(d, x, up / differ) + binomial(d, d - x, up / differ);
+    power += binomial(pairs, d, differ) * reject;
+  }
+  return Math.min(1, power);
+}
+
+/** The fewest pairs that can reach p < 0.05 at all: with five, all differing one way, McNemar's p is 0.0625. */
+export const LEAST_PAIRS = 6;
+
+/**
+ * The smallest gap, in whole points, that `pairs` pairs show with the given power: `oneWay` where every
+ * pair that differs differs the same way, `independent` where the two sides, half of the gap over and
+ * half under 50 %, miss independently of each other. Null when no outcome of so few could reach p < 0.05.
+ */
+export function pairedGap(pairs, { power = 0.8 } = {}) {
+  if (!(pairs >= LEAST_PAIRS)) return null;
+  const least = (split) => { for (let pp = 1; pp < 100; pp++) if (pairedPower({ pairs, ...split(pp / 100) }) >= power) return pp; return 100; };
+  return { oneWay: least((g) => ({ up: g })), independent: least((g) => ({ up: ((1 + g) / 2) ** 2, down: ((1 - g) / 2) ** 2 })) };
+}
+
 export function describePaired(p) {
   if (!p) return "unpaired";
   const pv = p.pValue < 0.001 ? "p<0.001" : `p=${p.pValue.toFixed(2)}`;
@@ -1459,27 +1525,34 @@ function oncePerTrial(rows) {
 // an error row is no answer, neither a wrong one nor half of a discordant pair. `setAside` counts
 // those pairs (`setAsideByTask` per task), `errorsA` / `errorsB` the error rows of each side in
 // the modes compared, and `unpairedA` / `unpairedB` the scored trials the other side never ran.
-export function compareRows(a, b, { mode = null } = {}) {
+//
+// `levelsOf` (task → { family, level }) adds `byFamily`: the pairs of a family's levels together, for
+// each family that has pairs at two levels or more — what a suite that shares a family's trials between
+// two levels is to be read by.
+export function compareRows(a, b, { mode = null, levelsOf = null } = {}) {
   const fa = oncePerTrial(mode ? a.filter((r) => r.mode === mode) : a);
   const fb = oncePerTrial(mode ? b.filter((r) => r.mode === mode) : b);
   // Rows of several modes share a task and index, so pairing happens within each mode.
   const modes = [...new Set([...fa, ...fb].map((r) => r.mode))];
   const met = modes.flatMap((m) => pairRows(fa.filter((r) => r.mode === m), fb.filter((r) => r.mode === m)));
   const pairs = met.filter(([x, y]) => !x.error && !y.error);
-  const byTask = {};
-  for (const task of [...new Set(pairs.map(([r]) => r.task))]) {
-    const ps = pairs.filter(([r]) => r.task === task);
-    byTask[task] = { ...pairedOutcome(ps), aPct: (ps.filter(([r]) => r.correct).length / ps.length) * 100, bPct: (ps.filter(([, r]) => r.correct).length / ps.length) * 100 };
+  const byTask = {}, byFamily = {};
+  const outcomeOf = (ps) => ({ ...pairedOutcome(ps), aPct: (ps.filter(([r]) => r.correct).length / ps.length) * 100, bPct: (ps.filter(([, r]) => r.correct).length / ps.length) * 100 });
+  for (const task of [...new Set(pairs.map(([r]) => r.task))]) byTask[task] = outcomeOf(pairs.filter(([r]) => r.task === task));
+  for (const family of new Set(Object.keys(byTask).map((t) => levelsOf?.[t]?.family).filter(Boolean))) {
+    const levels = Object.keys(byTask).filter((t) => levelsOf[t]?.family === family);
+    if (levels.length > 1) byFamily[family] = { ...outcomeOf(pairs.filter(([r]) => levels.includes(r.task))), tasks: levels };
   }
   const setAsideByTask = {};
   for (const [x, y] of met) if (x.error || y.error) setAsideByTask[x.task] = (setAsideByTask[x.task] ?? 0) + 1;
-  const overall = pairs.length ? { ...pairedOutcome(pairs), aPct: (pairs.filter(([r]) => r.correct).length / pairs.length) * 100, bPct: (pairs.filter(([, r]) => r.correct).length / pairs.length) * 100, bootstrap: bootstrapDelta(pairs) } : null;
+  const overall = pairs.length ? { ...outcomeOf(pairs), bootstrap: bootstrapDelta(pairs) } : null;
   const scored = (rows) => rows.filter((r) => !r.error).length;
   return {
     pairs: pairs.length,
     unpairedA: scored(fa) - scored(met.map(([x]) => x)),
     unpairedB: scored(fb) - scored(met.map(([, y]) => y)),
     byTask,
+    byFamily,
     overall,
     setAside: met.length - pairs.length,
     setAsideByTask,
@@ -1496,6 +1569,18 @@ export function describeSetAside(c, { a = "A", b = "B" } = {}) {
   if (!errorsA && !errorsB) return "";
   const n = c.setAside ?? 0;
   return `${n} pair${n === 1 ? "" : "s"} set aside — an error row is no answer (error rows: ${errorsA} in ${a}, ${errorsB} in ${b})`;
+}
+
+// A comparison as a table, one row a task and then one a family compared at more than one level, for
+// the surfaces that print one (`cli compare`, a replay's reading, `suite focus`). Lines, none when nothing pairs.
+export function describePairs(c, { a = "A", b = "B" } = {}) {
+  const tasks = Object.entries(c.byTask), families = Object.entries(c.byFamily ?? {});
+  if (!tasks.length) return [];
+  const w = Math.max(12, ...[...tasks, ...families].map(([name]) => name.length));
+  const [onlyA, onlyB] = [`${a}-only`, `${b}-only`];
+  const head = (what) => `${what.padEnd(w)} ${a.padEnd(7)} ${b.padEnd(7)} both  ${onlyA}  ${onlyB}  neither  McNemar`;
+  const row = ([name, d]) => `${name.padEnd(w)} ${(d.aPct.toFixed(0) + "%").padEnd(7)} ${(d.bPct.toFixed(0) + "%").padEnd(7)} ${String(d.both).padStart(4)}  ${String(d.onlyBase).padStart(onlyA.length)}  ${String(d.onlyTreat).padStart(onlyB.length)}  ${String(d.neither).padStart(7)}  p=${d.pValue.toFixed(3)}${d.significant ? " *" : ""}`;
+  return [head("task"), ...tasks.map(row), ...(families.length ? ["", head("family"), ...families.map(row)] : [])];
 }
 
 // A treated variant of a client ("<client>@skill:<how>", "<client>@agents:<how>") is paired with its

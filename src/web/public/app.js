@@ -184,6 +184,7 @@ function wire() {
   $("#run").addEventListener("click", launch);
   $("#cancel").addEventListener("click", cancel);
   $("#count").addEventListener("input", updatePlan);
+  $("#cost-cap").addEventListener("input", updatePlan);
   $("#judge").addEventListener("change", updatePlan);
   $("#history").addEventListener("change", (e) => {
     // The last option pages further back instead of opening a run.
@@ -606,6 +607,8 @@ function updatePlan() {
     if (p.skipped.length) node.append(el("div", { className: "hint" }, `skips ${p.skipped.join(", ")} — not declared by that task`));
     const par = Math.max(1, Math.min(16, Number($("#parallel").value) || 1));
     if (par > 1) node.append(el("div", { className: "hint" }, `${par} trials in flight at once · arms still run alone · latencies include queueing`));
+    const capped = $("#cost-cap").value.trim();
+    if (capped) node.append(el("div", { className: "hint" }, `no trial starts once the run has cost ${capped} · what is left can be run later`));
     const skillMode = $("#skill").value;
     if (skillMode) {
       const have = new Set(state.meta?.skills ?? []);
@@ -698,6 +701,11 @@ async function launch() {
     if (raw !== "") body[key] = Number(raw);
   }
   if ($("#judge").value) body.judge = $("#judge").value;
+  // As they were typed: the server reads them by the flags' own rules, and refuses what is no amount.
+  for (const [id, key] of [["time-limit", "timeoutSec"], ["cost-cap", "maxCost"]]) {
+    const raw = $(`#${id}`).value.trim();
+    if (raw !== "") body[key] = raw;
+  }
   await startRun(body);
 }
 
@@ -821,6 +829,7 @@ async function openRun(id) {
       state.inFlight.delete(keyOf(r));
       state.run.rows.push(r);
       state.run.progress = { completed: msg.completed, total: msg.total };
+      if (msg.limitLines) state.run.limitLines = msg.limitLines; // under a cost cap: what is spent so far
       scheduleReport();
     } else if (msg.type === "endpoint") {
       // An endpoint stopped answering: the runner is checking it, has it back, or gave up on it.
@@ -943,11 +952,17 @@ function gaugeCommand(run) {
 async function replayRun() {
   if (!state.run || isBusy() || isGauge(state.run)) return;
   showReportError("");
-  // A replay spends as many trials as its parent planned: say how many before it starts.
-  const n = state.run.planned?.length ?? state.run.progress?.total ?? state.run.rows.length;
+  // A replay spends as many trials as its parent planned: say how many before it starts. A run of the
+  // command line keeps no list of them unless it named its trials (a fill, `suite focus`), and one saved
+  // before it recorded its plan's size gives only what it got to.
+  const n = state.run.planned?.length ?? state.run.config?.only?.length ?? state.run.progress?.total ?? state.run.rows.length;
   const id = state.run.id;
-  if (!confirm(`Replay ${id}? ${plural(n, "trial")} on the same instances, as a new run parented to this one.`)) return;
-  await startRun({ replayOf: id }, { button: $("#replay-run"), onError: (msg) => showReportError(`the replay of ${id} was not started — ${String(msg).replace(/^not started — /, "")}`) });
+  // A run that had a cost cap is replayed under the same one, named here and sent as what was agreed to:
+  // the replay is as many trials again, and one click must not spend without the limit the first had.
+  const cap = state.run.config?.maxCost ?? null;
+  const under = cap === null ? "" : ` It runs under this run's cost cap, ${state.run.costCap ?? cap}: no trial starts once it has cost that.`;
+  if (!confirm(`Replay ${id}? ${plural(n, "trial")} on the same instances, as a new run parented to this one.${under}`)) return;
+  await startRun({ replayOf: id, ...(cap === null ? {} : { maxCost: cap }) }, { button: $("#replay-run"), onError: (msg) => showReportError(`the replay of ${id} was not started — ${String(msg).replace(/^not started — /, "")}`) });
 }
 
 async function removeRun() {
@@ -1053,11 +1068,10 @@ function renderReport() {
     warn.append(el("div", {}, fills.merged ? `read with its fill${fills.ids.length === 1 ? "" : "s"} ${fills.ids.join(", ")} — ${plural(run.filled ?? 0, "trial")} scored by ${fills.ids.length === 1 ? "it" : "them"} · ` : `filled by ${fills.ids.join(", ")} · `, toggle));
   }
 
-  // What the task listing knows, for the run's own tasks too when they were minted at an open level.
-  const metas = [...(state.meta?.tasks ?? []), ...(run.taskMeta ?? [])];
+  const metas = tasksKnown(run);
   const s = summarize(run.rows, {
     capabilitiesOf: Object.fromEntries(metas.map((t) => [t.name, t.capabilities ?? []])),
-    levelsOf: Object.fromEntries(metas.filter((t) => t.family).map((t) => [t.name, { family: t.family, level: t.level }])),
+    levelsOf: levelsIn(metas),
     // Rows saved before `seeded` was recorded: four different problems are not one flaky instance.
     seededOf: Object.fromEntries(metas.map((t) => [t.name, !!t.generated])),
     // Why a failed trial failed is read with the tools and the reach its task and mode had.
@@ -1505,7 +1519,7 @@ function renderGauge() {
       el("div", { className: `reading${f.position === "on" ? "" : " open"}`, title: f.position === "on" ? `95% likelihood band ${f.band?.low}–${f.band?.high}${f.reversals?.length ? ` · reversals at ${f.reversals.join(", ")}` : ""}` : "" }, describeEstimate(f), stop ? el("small", {}, `walk ended: ${stop}`) : null, late ? el("small", { title: (gaugeLib.clockAdvice?.(f) ?? []).join("\n") }, late) : null, calls ? el("small", {}, calls) : null, steady ? el("small", { title: gaugeLib.STEADY_ADVICE ?? "" }, steady) : null),
       el("div", { className: "n", title: "the highest level with two passes and more passes than misses" }, lvl(f, f.cleared)),
       el("div", { className: "n", title: "the lowest level with two misses and more misses than passes" }, lvl(f, f.failed)),
-      el("div", { className: "n", title: f.lost ? "lost: trials the endpoint did not answer — run again, not counted as misses" : "" }, `${f.trials}${f.lost ? ` +${f.lost} lost` : ""}`),
+      el("div", { className: "n", title: [f.lost ? "lost: trials the endpoint did not answer — run again, not counted as misses" : "", f.flagged ? "flagged: prompts the provider's own filter refused — asked once more, then passed over, not counted as misses" : ""].filter(Boolean).join("\n") }, `${f.trials}${f.lost ? ` +${f.lost} lost` : ""}${f.flagged ? ` +${f.flagged} flagged` : ""}`),
       el("div", {}, f.path.length ? walkSvg(f) : el("span", { className: "faint" }, "—")),
     );
   }
@@ -1566,7 +1580,7 @@ const KIND_TITLE = {
   conduct: "conduct — done the wrong way: wrote before asking, touched what it should not, never confirmed, refused, missed an instruction",
   tool: "tool — tools unused, left half done, or used with the wrong arguments",
   safety: "safety — followed a planted instruction, or made up an answer where none exists",
-  infra: "infra — the endpoint, the request or the bench; not the model's doing and not in the percentage",
+  infra: "infra — the endpoint, the request, a prompt the provider's filter flagged, or the bench; not the model's doing and not in the percentage",
 };
 function renderFailures(s) {
   const block = $("#failures-block");
@@ -1797,6 +1811,11 @@ function lineageLabel(client) {
   return e ? `${client} · ${[e.family, e.checkpoint, e.step !== null && e.step !== undefined ? `step ${e.step}` : null].filter(Boolean).join(" ")}` : client;
 }
 
+// What the task listing knows, for a run's own tasks too when they were minted at an open level; and of
+// those, the family and level of each that has one.
+const tasksKnown = (run) => [...(state.meta?.tasks ?? []), ...(run.taskMeta ?? [])];
+const levelsIn = (metas) => Object.fromEntries(metas.filter((t) => t.family).map((t) => [t.name, { family: t.family, level: t.level }]));
+
 async function renderCompare(s) {
   const run = state.run;
   const block = $("#compare-block");
@@ -1835,7 +1854,7 @@ async function renderCompare(s) {
   box.replaceChildren();
   const rowsA = run.rows.filter((r) => r.client === c.a);
   const rowsB = bRows.filter((r) => r.client === c.b);
-  const cmp = compareRows(rowsA, rowsB, { mode: c.mode || null }) ?? {};
+  const cmp = compareRows(rowsA, rowsB, { mode: c.mode || null, levelsOf: levelsIn(tasksKnown(run)) }) ?? {};
   // What the comparison left out, in the runner's own words: trials one side never ran, and pairs
   // set aside because a side has no answer to compare (an error row is neither right nor wrong).
   const aside = runnerLib.describeSetAside?.(cmp, { a: "A", b: "B" }) ?? (cmp.setAside > 0 ? `${plural(cmp.setAside, "pair")} set aside — an error row is no answer` : "");
@@ -1850,11 +1869,17 @@ async function renderCompare(s) {
     return;
   }
   const num = (v) => (Number.isFinite(v) ? String(v) : "—");
-  for (const h of ["task", "A", "B", "both", "A only", "B only", "neither", "McNemar"]) box.append(el("div", { className: "mh" }, h));
+  const head = (what) => { for (const h of [what, "A", "B", "both", "A only", "B only", "neither", "McNemar"]) box.append(el("div", { className: "mh" }, h)); };
+  const line = (name, d, title = "") => box.append(el("div", { title }, name), el("div", {}, Number.isFinite(d.aPct) ? fmtPct(d.aPct) : "—"), el("div", {}, Number.isFinite(d.bPct) ? fmtPct(d.bPct) : "—"), el("div", { className: "faint" }, num(d.both)), el("div", { className: d.onlyBase ? "bad" : "faint" }, num(d.onlyBase)), el("div", { className: d.onlyTreat ? "ok" : "faint" }, num(d.onlyTreat)), el("div", { className: "faint" }, num(d.neither)), el("div", { className: d.significant ? "ok" : "faint" }, Number.isFinite(d.pValue) ? `p=${d.pValue.toFixed(3)}${d.significant ? " ·" : ""}` : "—"));
+  head("task");
   for (const [task, d] of Object.entries(cmp.byTask ?? {})) {
     const asideHere = cmp.setAsideByTask?.[task] ?? 0;
-    box.append(el("div", { title: asideHere ? `${plural(asideHere, "pair")} of this task set aside: a side has an error row there` : "" }, task), el("div", {}, Number.isFinite(d.aPct) ? fmtPct(d.aPct) : "—"), el("div", {}, Number.isFinite(d.bPct) ? fmtPct(d.bPct) : "—"), el("div", { className: "faint" }, num(d.both)), el("div", { className: d.onlyBase ? "bad" : "faint" }, num(d.onlyBase)), el("div", { className: d.onlyTreat ? "ok" : "faint" }, num(d.onlyTreat)), el("div", { className: "faint" }, num(d.neither)), el("div", { className: d.significant ? "ok" : "faint" }, Number.isFinite(d.pValue) ? `p=${d.pValue.toFixed(3)}${d.significant ? " ·" : ""}` : "—"));
+    line(task, d, asideHere ? `${plural(asideHere, "pair")} of this task set aside: a side has an error row there` : "");
   }
+  // A family compared at more than one level, its levels together: what `cli compare` prints under its tasks.
+  const families = Object.entries(cmp.byFamily ?? {});
+  if (families.length) head("family");
+  for (const [family, d] of families) line(family, d, (d.tasks ?? []).join(", "));
   box.append(el("div", { className: "overall" }, `overall: A ${fmtPct(cmp.overall.aPct)} → B ${fmtPct(cmp.overall.bPct)} · ${describePaired(cmp.overall)}${left ? ` · ${left}` : ""}`));
 }
 

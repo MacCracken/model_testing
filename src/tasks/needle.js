@@ -12,6 +12,7 @@
 
 import { labelModel } from "../providers/index.js";
 import { dice, numberIn } from "./gen.js";
+import { printOf } from "../asked.js";
 import { BASE } from "./util.js";
 import { api, enc } from "./scenario.js";
 
@@ -227,8 +228,9 @@ function makeNeedle(tokens, label, { hop = false } = {}) {
 
     // The row records the context without the log itself: what scoring reads (kind, answer, depth,
     // key), the question, the log id and the seed stay, and `remint` mints the log again from the
-    // seed. With the log, 36 needle100k rows made a 15 MB run file, 14.9 MB of it this one field.
-    recordCtx: ({ text: _text, ...rest }) => rest,
+    // seed. With the log, 36 needle100k rows made a 15 MB run file, 14.9 MB of it this one field. Its
+    // print stays, so a later row can be told from one that searched another log.
+    recordCtx: ({ text, ...rest }) => ({ ...rest, print: printOf(text) }),
 
     goal: (ctx) => `A webserver runs at ${BASE}. It holds a server log (id ${ctx.log}, ${ctx.lines} lines; fields per line: timestamp, host, svc, level, req, latency, bytes, msg). GET /api/logs/${ctx.log}?grep=<regex>&limit=<n> returns matching lines with line numbers and the total count; GET /api/logs/${ctx.log}/count?grep=<regex> returns just the count. Question: ${ctx.question} Answer with ${fmt(ctx)}.`,
 

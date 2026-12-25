@@ -16,13 +16,14 @@
 // preflight runs first, as for any run; an endpoint that stops answering mid-walk ends its
 // families as `endpoint` and the run is saved `partial` (exit 2); a request the route refuses (a
 // prompt past its context, a parameter it does not take) ends that family's walk where it stood,
-// with the refusal in the run's warnings, and is no outage.
+// with the refusal in the run's warnings, and is no outage; a prompt the provider's filter flags is
+// asked once more and then passed over.
 
 import "./env.js";
 import { families as allFamilies, capabilityMap, levelMap } from "./tasks/registry.js";
 import { resolveClients, expandServed, endpointsFor, whyUnresolved, limitsOf, describeLimits } from "./providers/index.js";
 import { runTrial, summarize, isStructuredMode, MODE_NAMES, trialKey } from "./runner.js";
-import { runGauge, describeGauge, describeEstimate, notesBeside, unfinishedFamilies, GAUGE_DEFAULTS } from "./gauge.js";
+import { runGauge, describeGauge, describeEstimate, notesBeside, stopNote, unfinishedFamilies, GAUGE_DEFAULTS } from "./gauge.js";
 import { preflight, checkClientWith } from "./preflight.js";
 import { resolve } from "node:path";
 import { newRunId, saveRun, resultsRoot } from "./results.js";
@@ -183,11 +184,13 @@ export async function gaugeMain(argv, { log = console.log, error = console.error
   const checkClient = checkClientWith();
   const probes = chosen.map((f) => f.taskFor(f.ladder[0]));
   if (!args.noPreflight) {
-    const pre = await preflight({ clients, tasks: probes }, { checkClient });
+    const pre = await preflight({ clients, tasks: probes, cells: probes.map((task) => ({ task, mode, client })) }, { checkClient });
     if (!pre.ok) {
       if (args.json) log(JSON.stringify({ status: "not-started", problems: pre.problems, checked: pre.checked }, null, 2));
+      // A request the route would refuse is a command line that cannot work, not an endpoint to wait for (see bench.js).
+      else if (pre.unfit) error(`not started — ${pre.problems.join("; ")} (--no-preflight runs anyway)`);
       else error(["not started — something this run needs is not answering:", ...pre.problems.map((p) => `  ${p}`), "(--no-preflight runs anyway)"].join("\n"));
-      return 2;
+      return pre.unfit ? 1 : 2;
     }
     if (!quiet) for (const c of pre.checked) log(`ready  ${c.what}: ${c.note}`);
   }
@@ -220,7 +223,7 @@ export async function gaugeMain(argv, { log = console.log, error = console.error
       if (ev.type === "family-start") log(`walk  ${ev.family}: ${ev.ladder.join(" ")}${ev.asks ? `\n      ${ev.family} asks ${ev.asks}` : ""}`);
       else if (ev.type === "trial") {
         const r = ev.result;
-        log(`${r.error ? "ERR " : r.correct ? "PASS" : "FAIL"}  ${String(r.task).padEnd(14)} ${String(r.latencyMs ?? 0).padStart(7)}ms  ${r.error ? `error: ${[r.error, describeCutOff(r)].filter(Boolean).join(" — ")}${ev.counted ? " — counted as a miss" : ev.refused ? " — refused, not an outage: the walk ends here" : " — not counted, trying again"}` : r.reason ?? ""}`);
+        log(`${r.error ? "ERR " : r.correct ? "PASS" : "FAIL"}  ${String(r.task).padEnd(14)} ${String(r.latencyMs ?? 0).padStart(7)}ms  ${r.error ? `error: ${[r.error, describeCutOff(r)].filter(Boolean).join(" — ")}${ev.counted ? " — counted as a miss" : ev.refused ? " — refused, not an outage: the walk ends here" : ev.flagged ? ` — flagged by the provider's filter, not counted: ${{ again: "asking once more", next: "going on with another instance of the level", ends: "the walk ends here" }[ev.flagged]}` : " — not counted, trying again"}` : r.reason ?? ""}`);
       } else if (ev.type === "family-done") { const beside = notesBeside(ev.result).join("; "); log(`      ${ev.family}: ${describeEstimate(ev.result)}${beside ? ` [${beside}]` : ""}`); }
     },
   });
@@ -249,6 +252,7 @@ export async function gaugeMain(argv, { log = console.log, error = console.error
       // is all a matrix reader needs; it is not a plan — the plan is the walk, below.
       gauge: { ...gauge.settings, families: chosen.map((f) => f.family), budgetMin: args.budget ?? null, ...(Object.keys(start).length ? { start } : {}), ...(args.timeout ? { timeoutSec: args.timeout } : {}) },
       limits, maxCost: args.maxCost ?? null,
+      ...(process.env.BENCH_QUEUE_JOB ? { queueJob: process.env.BENCH_QUEUE_JOB } : {}), // the queue's attempt this run is of (queue.js)
       lineage: lineageOf([client.name]), endpoints: endpointsFor([client.name]),
     },
     // What this run set out to do is what it walked: every trial once, in the order the staircases
@@ -265,6 +269,7 @@ export async function gaugeMain(argv, { log = console.log, error = console.error
         const under = [...f.ladder].reverse().find((l) => l < (f.refused?.level ?? -Infinity));
         return `${f.family}: the request was refused at ${f.refused?.task ?? f.refused?.level} — ${f.refused?.error ?? "no reason given"} — the walk ended there after ${f.trials} trial(s); asking again would get the same answer${!f.trials && fam && under !== undefined ? ` (--start ${f.family}=${spell(fam, under)} starts under it)` : ""}`;
       }),
+      ...walked.filter((f) => f.stopped === "flagged").map((f) => `${f.family}: ${stopNote(f)} (last on ${f.refused.task}) — ${f.refused.error} — the walk ended there after ${f.trials} trial(s); it is not the endpoint that is down, and other instances may pass: walk it again with another --instance-seed`),
       ...walked.filter((f) => f.stopped === "budget").map((f) => `${f.family}: the ${args.budget}-minute budget ended the walk after ${f.trials} trial(s)`),
       ...walked.filter((f) => f.stopped === "cost").map((f) => `${f.family}: the cost cap ended the walk after ${f.trials} trial(s) (${describeReached(cap)})`),
     ],
@@ -280,7 +285,7 @@ export async function gaugeMain(argv, { log = console.log, error = console.error
   else {
     log(`\n${describeGauge(gauge)}`);
     // A walk the route cut short is not an outage and not a finished walk: its reason in full, under the table.
-    for (const w of run.warnings.filter((x) => /the request was refused at/.test(x))) log(`\n${w}`);
+    for (const w of run.warnings.filter((x) => /the request was refused at|by the provider's filter, on/.test(x))) log(`\n${w}`);
     // The results directory is the checkout's when the command starts somewhere with none of its own: say where.
     if (!args.noSave) log(`\nsaved: results/runs/${run.id}.json${resolve(process.cwd(), "results") === resultsRoot() ? "" : `  (the results directory is ${resultsRoot()})`}`);
     // The families whose walk did not end on its own rule, by name: a queue reads this line and walks them again.

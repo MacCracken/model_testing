@@ -5,6 +5,9 @@
 //   node src/aggregate.js --tasks hello,health --clients local --modes harness
 //   node src/aggregate.js --clients openai:gpt-4o-mini --count 3
 //
+// With an OpenAI key the first line stops before it starts: two of that provider's default models take
+// function tools only at effort none, which is not set for anybody (preflight.js) — name the models.
+//
 // Prints per-mode and per-cell breakdowns plus the harness delta. The run itself is bench.js's:
 // the same preflight, pricing, dead-endpoint stop, time box, gates, interrupt handling and flags
 // (--json, --time-box, --gate / --gates, --replay, --holes …), recorded with source "aggregate".

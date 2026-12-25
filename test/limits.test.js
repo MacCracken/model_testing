@@ -24,7 +24,7 @@ const { costCap, costCapFor, describeCap, describeSpent, pricingFor } = await im
 const { runMatrix, planMatrix } = await import("../src/runner.js");
 const { runGauge, gaugeCommand, describeGauge, stopNote, unfinishedFamilies } = await import("../src/gauge.js");
 const { holesOf, fillCommand } = await import("../src/holes.js");
-const { readOutcome, secondPass, loadQueue, addJob, saveQueue, runQueue } = await import("../src/queue.js");
+const { readOutcome, secondPass, afterCut, savedByAttempt, spawnJob, loadQueue, addJob, saveQueue, runQueue, retryJob, describeQueue } = await import("../src/queue.js");
 const { queueCommand } = await import("../src/cli-extra.js");
 const { parseGaugeArgs } = await import("../src/gauge-cli.js");
 const { buildCard } = await import("../src/card.js");
@@ -296,6 +296,96 @@ test("a queue gives a capped job no second pass past its cap: none once it was r
   assert.deepEqual([res.ran, res.done, loadQueue(path).jobs.length], [1, 1, 1]);
 });
 
+// A queue that died left its job marked "running", and the next one started it again under its whole
+// --max-cost: five dollars approved, and up to ten spent.
+test("a job cut with its queue goes on under what its attempt's saved run left of the cap, stops where nothing is left, and says so where nobody knows", async () => {
+  const ARGS = ["bench", "--task", "health", "--max-cost", "9", "--clients", "desk:b", "--max-cost", "5"];
+  const spent = (amount, over = {}) => ({ id: "r-cut", spent: { amount, currency: "USD", unseen: 0, ...over } });
+  const some = afterCut(ARGS, spent(1.25, { unseen: 2 }));
+  assert.deepEqual(some.args, [...ARGS.slice(0, -1), "3.75"], "the last of a flag given twice is the one that counted");
+  assert.equal(some.about, "its cut attempt (run r-cut): $1.25 of $5.00 spent (2 trial(s) gave no usage to price) — started again under the 3.75 that is left");
+  for (const all of [5, 5.5]) assert.deepEqual([afterCut(ARGS, spent(all)).done, afterCut(ARGS, spent(all)).args], [true, ARGS]);
+  for (const run of [null, { id: "r-old" }]) assert.deepEqual([afterCut(ARGS, run).args, /not known .*: started again under its whole --max-cost 5, which does not count that$/.test(afterCut(ARGS, run).about)], [ARGS, true]);
+  assert.equal(afterCut(["bench", "--task", "health"], spent(1)), null, "no cap, nothing to say");
+  // A cap that ended the attempt short of its amount, and what is left where a trial costs more than that:
+  // a new attempt may always start its first trial, and would pass the amount with it.
+  const costing = (...usd) => usd.map((v) => ({ cost: { usd: v } }));
+  const said = (run) => { const r = afterCut(ARGS, run); return [!!r.done, r.args === ARGS, r.about.split(" — ").slice(1).join(" — ")]; };
+  assert.deepEqual(said({ ...spent(4.5), status: "budget" }), [true, true, "its cost cap ended it, so it is not started again"]);
+  assert.deepEqual(said({ ...spent(4, { currency: "EUR" }), status: "partial", rows: costing(1.5, 2.5, 0) }), [true, true, "another trial as dear as its dearest (2.50 EUR) would pass its cost cap, so it is not started again"]);
+  assert.deepEqual(said({ ...spent(4), status: "partial", rows: [...costing(1, 1), { cost: { usd: 9, unpriced: true } }, { error: "x" }, null] }), [false, false, "started again under the 1 that is left"], "one more of the dearest just fits");
+
+  // Through the queue: four jobs left running by a process that is gone, and the runs two of them saved.
+  const dir = mkdtempSync(join(scratch, "cut-")), path = join(dir, "queue.json"), started = new Date(Date.now() - 60_000).toISOString();
+  mkdirSync(join(dir, "runs"));
+  const q = loadQueue(path);
+  for (const n of ["part", "all", "lost", "free"]) addJob(q, ["--task", "health", "--clients", `${n}:m`, ...(n === "free" ? [] : ["--max-cost", "5"])]);
+  for (const j of q.jobs) Object.assign(j, { status: "running", attempts: 1, startedAt: started });
+  q.jobs[0].about = "fills r-0";
+  const save = (id, queueJob, amount) => writeFileSync(join(dir, "runs", `${id}.json`), JSON.stringify({ id, status: "cancelled", finishedAt: started, config: { queueJob }, spent: { amount, currency: "USD", unseen: 0 }, rows: [] }));
+  save("r-1", `q1 ${started}`, 2);
+  save("r-2", `q2 ${started}`, 5);
+  save("r-3", "q3 2026-01-01T00:00:00.000Z", 4); // another day's q3
+  writeFileSync(join(dir, "runs", "r-4.json"), `{ "queueJob": "q3 ${started}", half a run`);
+  saveQueue(q, path);
+  const ran = [], events = [];
+  const res = await runQueue({ path, onEvent: (e) => events.push(e), run: async (job) => {
+    // What its process is told is what the file says: the attempt is found by it.
+    assert.equal(job.startedAt, loadQueue(path).jobs.find((j) => j.id === job.id).startedAt);
+    assert.notEqual(job.startedAt, started);
+    ran.push([job.id, job.args.slice(5).join(" ")]); return { code: 0, stdout: `saved: results/runs/again-${job.id}.json\n`, stderr: "" };
+  } });
+  assert.deepEqual(ran.sort(), [["q1", "--max-cost 3"], ["q3", "--max-cost 5"], ["q4", ""]]);
+  assert.deepEqual([res.ran, res.done], [3, 4]);
+  const jobs = loadQueue(path).jobs;
+  assert.deepEqual(jobs.map((j) => j.runs), [["r-1", "again-q1"], ["r-2"], ["again-q3"], ["again-q4"]]);
+  assert.equal(jobs[0].about, "fills r-0; its cut attempt (run r-1): $2.00 of $5.00 spent — started again under the 3 that is left", "it outlasts the attempt, beside what a second pass is for");
+  assert.match(jobs[1].note, /\(run r-2\): \$5\.00 of \$5\.00 spent — nothing is left of its cost cap, so it is not started again$/);
+  assert.equal(jobs[1].about, undefined, "what the attempt came to, not what the job is for: a retry puts its own word there");
+  retryJob("q2", path);
+  assert.doesNotMatch(describeQueue(loadQueue(path)), /not started again/);
+  assert.match(jobs[2].about, /^what its cut attempt spent is not known/);
+  assert.equal(jobs[3].about, undefined);
+  const over = events.find((e) => e.type === "takeover");
+  assert.deepEqual([over.restarted, over.caps.map((c) => c.id)], [["q1", "q3", "q4"], ["q1", "q2", "q3"]]);
+});
+
+test("a run says which attempt of which job it is, so a queue that takes over can find it; queue run prints what became of the cap", async () => {
+  const box = sandbox(), results = join(box.dir, "results");
+  const job = { id: "q7", attempts: 1, startedAt: new Date().toISOString(), args: ["bench", ...REASON, "--clients", "fake:m", "--count", "2", "--max-cost", "3"] };
+  const env = { PATH: process.env.PATH, HOME: box.dir, BENCH_ENV_FILE: "", RESULTS_DIR: results, LOCAL_ENDPOINTS: `fake=http://127.0.0.1:${port}/v1`, PRICES_FILE: join(box.dir, "prices.json") };
+  const ended = await spawnJob(job, { env, logDir: join(box.dir, "logs") });
+  assert.equal(ended.code, 0, ended.stderr);
+  const [id] = box.runs().map((f) => f.replace(/\.json$/, ""));
+  assert.equal(savedByAttempt(job, join(results, "runs"))?.id, id);
+  assert.equal(savedByAttempt({ ...job, startedAt: new Date(Date.now() + 5).toISOString() }, join(results, "runs")), null, "another attempt at the same job");
+  assert.equal(savedByAttempt(job, join(box.dir, "nowhere")), null);
+  const gauge = await box.node(CLI, ["gauge", "fake:m", "--families", "wordmath", "--mode", "noHarness", "--no-preflight", "--trials", "2"], { BENCH_QUEUE_JOB: "q8 then" });
+  assert.equal(gauge.run.config.queueJob, "q8 then");
+  assert.equal((await box.node(BENCH, [...REASON, "--clients", "fake:m"])).run.config.queueJob, undefined);
+
+  // The queue died before it heard of that run.
+  const path = join(results, "queue.json");
+  saveQueue({ jobs: [{ ...job, status: "running", runs: [] }], stop: false, next: 8 }, path);
+  const out = [];
+  assert.equal(await queueCommand(["run"], { path, env: {}, log: (s) => out.push(s), error: (s) => out.push(s), signals: { on() {}, off() {} }, run: async (j) => ({ code: 0, stdout: `ran ${j.args.at(-1)}`, stderr: "" }) }), 0, out.join("\n"));
+  assert.match(out.join("\n"), new RegExp(`a queue that ran this before stopped mid-job: 1 job\\(s\\) it left running start again\n +q7: its cut attempt \\(run ${id}\\): \\$2\\.00 of \\$3\\.00 spent — started again under the 1 that is left`));
+});
+
+test("a job that is over with its cut attempt still answers for the gate of the run that attempt saved", async () => {
+  const started = new Date(Date.now() - 60_000).toISOString();
+  for (const [gates, gate, code] of [[{ verdict: "fail", exitCode: 1 }, "fail", 1], [{ verdict: "incomplete", exitCode: 2 }, "incomplete", 2], [{ verdict: "pass", exitCode: 0 }, undefined, 0], [undefined, undefined, 0]]) {
+    const dir = mkdtempSync(join(scratch, "cut-gate-")), path = join(dir, "queue.json");
+    mkdirSync(join(dir, "runs"));
+    writeFileSync(join(dir, "runs", "r-1.json"), JSON.stringify({ id: "r-1", status: "budget", finishedAt: started, config: { queueJob: `q1 ${started}` }, spent: { amount: 4, currency: "USD", unseen: 0 }, gates, rows: [] }));
+    saveQueue({ jobs: [{ id: "q1", args: ["bench", "--task", "health", "--clients", "desk:b", "--gate", "overall >= 90", "--max-cost", "5"], status: "running", attempts: 1, startedAt: started, runs: [] }], stop: false, next: 2 }, path);
+    const out = [];
+    const exit = await queueCommand(["run"], { path, env: {}, log: (s) => out.push(s), error: (s) => out.push(s), signals: { on() {}, off() {} }, run: async () => assert.fail("started again") });
+    assert.deepEqual([exit, loadQueue(path).jobs[0].gate, loadQueue(path).jobs[0].status], [code, gate, "done"], out.join("\n"));
+    assert.equal(/with a failed gate/.test(out.join("\n")), gate === "fail");
+  }
+});
+
 test("queue add takes a gauge line with a limit of its own", async () => {
   const path = join(scratch, "gauge-queue.json");
   const err = [];
@@ -365,7 +455,7 @@ function sandbox() {
     child.stderr.on("data", (d) => { err += d; });
     child.on("close", (code) => { const id = out.match(/^saved: results\/runs\/(\S+)\.json/m)?.[1] ?? null; resolve({ code, out, err, id, run: id ? readRun(id) : null }); });
   });
-  return { runs, readRun, node, save: (run) => writeFileSync(join(dir, "results", "runs", `${run.id}.json`), JSON.stringify(run)) };
+  return { dir, runs, readRun, node, save: (run) => writeFileSync(join(dir, "results", "runs", `${run.id}.json`), JSON.stringify(run)) };
 }
 const REASON = ["--task", "reason", "--modes", "noHarness", "--no-preflight"];
 
@@ -415,6 +505,7 @@ test("--max-cost ends a run as 'budget' with the time box's exit code; its fill 
   const r = await box.node(BENCH, [...REASON, "--clients", "fake:m", "--count", "7", "--parallel", "3", "--max-cost", "3"]);
   assert.equal(r.code, 0, r.err);
   assert.deepEqual([r.run.status, r.run.rows.length, r.run.config.maxCost, r.run.spent], ["budget", 3, 3, { amount: 3, currency: "USD", unseen: 0 }]);
+  assert.deepEqual(r.run.progress, { completed: 3, total: 7 }, "a run cut short says what it set out to do: a replay of it is seven trials, not three");
   const fill = `node src/bench.js --replay ${r.id} --holes --max-cost 3`;
   assert.equal(fillCommand(r.id, { maxCost: 3 }), fill);
   assert.ok(r.out.includes(`cost cap: $3.00 of $3.00 spent — reached: 3 of 7 trials completed; the run is saved as "budget" — run the rest with: ${fill}\n  the cap does not see a judge's calls`), r.out);
@@ -518,4 +609,24 @@ test("--clients local runs what the daemon lists now, and fails by name when it 
   const without = await box.node(BENCH, [...REASON, "--clients", "fake:m,gone", "--skip-missing"]);
   assert.deepEqual([without.code, without.run.config.clients], [0, ["fake:m"]]);
   assert.ok(without.run.warnings.some((w) => /^client not run — gone: its model list could not be read/.test(w)));
+});
+
+test("aggregate with no client named runs what each local server lists now, not the list in the registry, and says which could not be read", async () => {
+  const box = sandbox();
+  models.ids = ["m", "n"];
+  try {
+    const r = await box.node(CLI, ["aggregate", ...REASON, "--gate", "errors <= 0"]);
+    assert.deepEqual(r.run.config.clients, ["local:m", "local:n", "fake:m", "fake:n", "free:m", "free:n"], r.err);
+    assert.match(r.out, /^clients {2}local is 2 models on its server now: m, n$/m);
+    assert.match(r.out, /^clients {2}local:m, .*\(every configured model; name some with --clients\)$/m);
+    assert.match(r.err, /^client not run — gone: its model list could not be read from http:\/\/127\.0\.0\.1:9\/v1\/models/m);
+    assert.ok(r.run.warnings.some((w) => /^client not run — gone: /.test(w)));
+    // It was asked for with the rest, so a gate over the run does not pass without it.
+    assert.deepEqual([r.run.config.requestedClients, r.run.gates.verdict, r.code], [["local", "fake", "free", "gone"], "incomplete", 2]);
+  } finally { models.ids = ["m", "n", "judge"]; }
+  // Nothing answers at all: no run of ids that may not be there, and to a queue an outage to wait out.
+  const dead = await box.node(CLI, ["aggregate", ...REASON], { OLLAMA_BASE_URL: "http://127.0.0.1:9", LOCAL_ENDPOINTS: "" });
+  assert.equal(dead.code, 1);
+  assert.match(dead.err, /no client resolved — local: its model list could not be read from /);
+  assert.equal(readOutcome({ code: dead.code, stdout: dead.out, stderr: dead.err }).outcome, "refused");
 });

@@ -57,6 +57,7 @@ export async function rescoreRun(run, { judge = null, taskFor = getTask, now = n
   let changed = 0;
   let reparsed = 0;
   let reread = 0;
+  let judged = false;
   const skip = (row, why) => { rows.push(row); skipped.push({ ...where(row), why }); };
 
   for (const original of run.rows ?? []) {
@@ -108,6 +109,7 @@ export async function rescoreRun(run, { judge = null, taskFor = getTask, now = n
       continue;
     }
     scored++;
+    if (task.eval?.needsJudge) judged = true;
     // Counted once the row is scored: scoreRecord may read a later value of the reply than the reader's.
     if (JSON.stringify(row.structured ?? null) !== JSON.stringify(original.structured ?? null)) reparsed++;
     rows.push(row);
@@ -131,8 +133,9 @@ export async function rescoreRun(run, { judge = null, taskFor = getTask, now = n
   });
   // `from` is the run's own stamp (the commit that produced its rows), which the run keeps; `by` is
   // the bench that read them again. Rows saved by an earlier re-score carry that re-score's commit
-  // as `versions` — the note of the day says so, and nothing can put the original back.
-  const note = { at: now.toISOString(), from: run.versions ?? null, by: benchVersions(), scored, flipped: flips.length, changed, reparsed, usageReread: reread, skipped: skipped.length };
+  // as `versions` — the note of the day says so, and nothing can put the original back. `judge` is on
+  // it when this re-score had judged rows graded again: the run's own is no longer whose verdicts they are.
+  const note = { at: now.toISOString(), from: run.versions ?? null, by: benchVersions(), scored, flipped: flips.length, changed, reparsed, usageReread: reread, skipped: skipped.length, ...(judged ? { judge: judge.name } : {}) };
   const out = { ...run, summary, rows, rescored: [...(run.rescored ?? []), note] };
   // A gauge keeps its walk beside the rows, a verdict per step: a row that flipped takes its step along.
   if (run.gauge) out.gauge = rereadGauge(run.gauge, rows);

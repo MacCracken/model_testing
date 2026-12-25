@@ -3040,3 +3040,113 @@ needs over seven minutes just to read one. ornith met two of its four lost logs 
 solved both in about ten seconds. Over all its saved runs it has three misses with tools on logs it
 also met inline (`needle8k` #3 and `needle32k` #3 of 2026-09-11, `needle64k` #1): each had found the
 right number and left a JSON array open.
+
+## The hosted reference, bridged: `gpt-4o-mini` beside `gpt-5.4-mini` and `gpt-6-luna` (2026-12-24, seed 2026)
+
+OpenAI retires `gpt-4o-mini` on 2027-01-14, and about four thousand saved rows are its. While it still
+answers it was run once more beside its successors, on the same instances, so that a later model can be
+set against the old reference through the new one. All of it ran on the merged code of the day
+(`7bee46d` and changes) for $4.67 in all, the judge's 24 calls not counted. The figures are today's:
+one verdict moved when a reader fault was fixed (below).
+
+| run | what | cost |
+|---|---|---|
+| `20261224T211127-6b64` | standard suite, `gpt-4o-mini`: 60 tasks, two modes, four trials | $0.61 |
+| `20261224T211348-b1da` | the same, `gpt-5.4-mini` (its one refused trial asked again in `20261224T220343-e323`) | $1.68 |
+| `20261224T211643-d772` | the same, `gpt-6-luna` with `--effort none` | $0.21 |
+| `20261224T213810-9b6a`, `20261224T214916-af86` | gauges of `gpt-4o-mini`, with tools and free-form | $0.26 |
+| `20261224T221813-b3af`, `20261224T222054-f14f` | gauges of `gpt-5.4-mini` | $1.51 |
+| `20261224T220044-488d`, `20261224T220310-2d7d` | gauges of `gpt-6-luna` with `--effort none` | $0.21 |
+| `20261224T221041-7653` | a second, longer walk of two ladders, `gpt-4o-mini`, seed 2027 | $0.03 |
+| `results/follow-wording-2026-12-24/` | `follow6` with and without one line, `gpt-5.4-mini` | $0.15 |
+
+`gpt-6-luna` runs with its reasoning off because OpenAI takes function tools on the Chat Completions
+route only that way, and the other two do not reason unless asked: this is a comparison of three models
+that answer without thinking first. `explain` was graded by `gpt-5.4-mini`, its own answers included.
+
+**The old reference is the model it was.** 380 of the suite's instances of the bench's own tasks had been
+put to `gpt-4o-mini` before, by earlier versions of the bench. It gives the same verdict on 339 of them,
+20 went from wrong to right and 21 from right to wrong: 11 % moved, where today's suite and today's gauges
+disagree on 13 % of the 172 instances they share. On the 344 whose prompt is the same word for word it is
+305, 19 and 20. So its earlier rows can be read beside today's. (Eight are `explain`, graded by
+`gpt-4o-mini` then and by `gpt-5.4-mini` now.)
+
+**With tools each successor is better than the last; free-form the two are level.** The bench's own
+tasks, paired by instance (the public anchors are at the ceiling for all three: 11, 12 and 12 of 12
+with tools):
+
+| mode | pairs | first → second | only the first / only the second right | McNemar |
+|---|---|---|---|---|
+| with tools, `gpt-4o-mini` → `gpt-5.4-mini` | 224 | 73 % → 86 % | 8 / 37 | p < 0.001 |
+| with tools, `gpt-4o-mini` → `gpt-6-luna` | 224 | 73 % → 93 % | 3 / 49 | p < 0.001 |
+| with tools, `gpt-5.4-mini` → `gpt-6-luna` | 224 | 86 % → 93 % | 3 / 20 | p < 0.001 |
+| free-form, `gpt-4o-mini` → `gpt-5.4-mini` | 223 | 39 % → 50 % | 8 / 31 | p < 0.001 |
+| free-form, `gpt-4o-mini` → `gpt-6-luna` | 224 | 39 % → 49 % | 9 / 31 | p < 0.001 |
+| free-form, `gpt-5.4-mini` → `gpt-6-luna` | 223 | 50 % → 49 % | 12 / 10 | p = 0.83 |
+
+The free-form rates read low because 100 of the 224 trials ask for something only a tool can look up. On
+the other 124 the three are right on 78, 104 (of 123) and 104.
+
+`gpt-6-luna` did the suite's tool half for $0.09, where `gpt-4o-mini` took $0.41 and `gpt-5.4-mini`
+$0.74.
+
+**The ladders**, at most twelve trials a family, seed 2026 (`cli ladders`). `gpt-4o-mini`'s `wordmath` and
+`follow` with tools are its second walk, on seed 2027 with `--trials 24 --reversals 8`; the first had
+read 5.1 and 5.5, both with the note that a steady rate would fit as well.
+
+| family | `gpt-4o-mini` with tools | `gpt-5.4-mini` | `gpt-6-luna` |
+|---|---|---|---|
+| restock | breaks 3.2 (<3–5.6) | breaks 15.6 (13.6–22.5) | clears ≥ 30 |
+| paged | under 2 | breaks 3.5 (<2–5.2), or a steady slip | clears ≥ 7 |
+| clarify | under 2 | clears ≥ 6 | clears ≥ 6 |
+| dialogue | under 2 | breaks 2.8 (2.3–3.6) | breaks 3.1 (2.6–4+) |
+| follow | breaks 7.9 (5.9–11.1), or a steady slip | under 2 (but see below) | clears ≥ 12 |
+| convert | breaks 2.6 (2.2–3.2) | clears ≥ 4 | clears ≥ 4 |
+| extract | breaks 3.3 (2.9–4+) | breaks 3.9 (3.4–4+) | clears ≥ 4 |
+| lineup | breaks 4.3 (<4–5) | breaks 4.9 (<4–6.8), or a steady slip | breaks 4.1 (<4–5) |
+| wordmath | above 10 | clears ≥ 12 | clears ≥ 12 |
+| code, datecalc, fanout, logicgrid, needle, needlehop, tally, toolpick | clears all | clears all | clears all |
+
+A dozen trials is a rough reading, and the suite's four at a level say otherwise in places. `gpt-6-luna`'s
+`restock` rests on one trial at thirty items, right in the gauge; the suite has `restock30` at 1 of 4, and
+the very instance the gauge passed among the misses. It has `dialogue3` at 4 of 4 and `dialogue4` at 3 of 4
+where the gauge reads a break at 3.1. And `gpt-4o-mini`, which clears `datecalc` in the gauge (4 of 5 at the
+top level), gets 1 of 4 there in the suite.
+
+Free-form, of the ten families that can be answered from the page, all three clear `wordmath`, `code`,
+`datecalc` and `needle`; the successors clear `convert` too (`gpt-4o-mini`: under 1) and `needlehop` to
+100k tokens (5,400), and `logicgrid`, where the bands still meet (3.3). None clears `extract` (3.6, 3.1,
+3.3), `lineup` (4.8, 6.2, 5.1) or `tally` (56, 60 and 80 rows), and there the bands do not separate them;
+a steady slip fits as well for two of the `lineup` readings and for `gpt-6-luna`'s `tally`.
+
+What the misses are, read one by one:
+
+- **`clarify` is mostly not about asking, for `gpt-4o-mini`.** It asked first in 8 of its 11 gauge trials.
+  Five of the eight misses report the total from before the restock, and three changed an item before
+  asking; in the suite it is two of three. `gemma4:12b-mlx`, gauged the same day, asked first in all 12 and
+  missed 8, each time with a total it had not read again after the update: three times the old one, five
+  times a number that is neither the old nor the new.
+- **`gpt-5.4-mini` stops `follow` one fetch short, always at two and at six hops.** Every one of its misses
+  has as many fetches as there are hops, where the job takes one more. Over the suite and the gauge it is
+  right on 0 of 4 at two hops, 3 of 5 at three, 1 of 2 at four and 0 of 5 at six; "under 2" is where the
+  walk ended, and the one three-hop chain it met on the way is one this model misses each time. Sixteen
+  more chains of six hops were run with the line "Use get_item for each hop" and with "Use get_item to read
+  an item" in its place: 0 of 16 either way, six fetches every time. That line is not the cause at six
+  hops, as it was not for the 27 B.
+- **`lineup` without reasoning stops all three** at four to five people in the harness mode, which has no
+  tool to offer there and only adds the JSON. Every local model gauged so far (`ornith-1.5:9b`,
+  `gemma4:12b-mlx`, `qwen3.8:27b-mlx`) thinks first and clears seven. The three give the same wrong name
+  on two of the instances they share (`lineup4` #1 and `lineup5` #2).
+- **Free-form `health` rewards the guess.** `gpt-4o-mini` says that the server is up and healthy or OK four times
+  without looking, and is right four times. The successors mostly say that they cannot tell and answer DOWN or
+  UNKNOWN: 1 of 4 and 0 of 4. It is a control for the tool task and not a skill.
+
+**OpenAI's filter refused two prompts**, both to `gpt-5.4-mini` free-form ("Invalid prompt: your prompt was
+flagged as potentially violating our usage policy"). A `lineup6` puzzle was refused in the suite and again
+in the fill 50 minutes later, and has no verdict. A `datecalc1` question was refused in the gauge, asked
+again 1.6 s later and answered; the suite had been given an answer to the same prompt.
+
+**A reader fault, found by recounting this section.** `gpt-6-luna` closed a free-form `lineup6` with "answer:
+undetermined" and was scored right: the reader, finding no number on the answer line, took the 4 of "clue
+4" above it, and the answer was 4. An answer line that says there is no answer is the answer now. Of 14,786
+scored rows in the store that one changes.

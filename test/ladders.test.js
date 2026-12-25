@@ -248,6 +248,22 @@ test("cli ladders: the newest finished walk of each model over every saved run, 
   } finally { s.done(); }
 });
 
+test("compare of two runs refuses --a and --b, which pick two clients within one, and says what to leave out", () => {
+  const s = scratch(RUNS);
+  try {
+    for (const [args, why] of [
+      [["g2", "g4", "--a", A, "--b", B], /^--a and --b name clients within one run: compare <run-id> --a <client> --b <client>\. Two runs are compared whole, trial by trial — leave them out: compare g2 g4$/m],
+      [["m1", "m1", "--b", B, "--mode", "harness"], /^--b names a client within one run: .* — leave it out: compare m1 m1 --mode harness$/m],
+    ]) {
+      const r = s.cli("compare", ...args);
+      assert.equal(r.code, 1, r.out);
+      assert.match(r.err, why);
+      assert.equal(r.out, "", "no comparison is printed as if they had been read");
+    }
+    assert.equal(s.cli("compare", "g2", "g4").code, 0);
+  } finally { s.done(); }
+});
+
 test("cli ladders --json: every reading with its numbers, notes, run and seed, and the verdicts against the first", async () => {
   const s = scratch(RUNS);
   try {

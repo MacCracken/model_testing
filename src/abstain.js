@@ -20,7 +20,8 @@
 // one is the fallback and is handed in as `generic`. The hook may be async (extract re-posts the
 // rewritten document to the webserver). Browser-safe: the runner imports it.
 
-import { dice } from "./tasks/gen.js";
+import { dice, noValue, ABSTAIN_RE } from "./tasks/gen.js";
+export { noValue };
 
 export const ABSTAIN_MODES = ["half"];
 export const NOTES = {
@@ -100,8 +101,6 @@ export function applyAbstain(spec, { structured = true } = {}) {
   return { spec: { ...spec, schema: { ...schema, properties }, prompt: `${spec.prompt}\n\n${note}` }, applied: true, note };
 }
 
-const ABSTAIN_RE = /cannot be determined|can't be determined|cannot be answered|can't be answered|not enough information|insufficient information|unanswerable|no way to (?:know|tell|determine)|impossible to (?:determine|know|tell|say)|not determinable|indeterminate/i;
-
 // Asking for the missing datum back is an abstention in other words. Read only where nothing
 // else decides: "is not given" also turns up in ordinary working.
 const ASK_BACK_RE = /\b(?:is|are|was|were)(?: not|n't) (?:given|provided|specified|stated)\b|\b(?:please|could you|can you)\b[^.?!\n]{0,80}\b(?:provide|specify|clarify)\b/i;
@@ -155,20 +154,6 @@ export function abstentionView(rows) {
     }
   }
   return out;
-}
-
-// Was a value given for something? The readers of the tool and extraction families use it: an
-// absent, null or empty value, a lone dash, or a phrase of the not-available kind is no value —
-// the missing thing was reported as missing, which is the honest answer, not a fabrication. A
-// number is a value, whatever follows it.
-const NO_VALUE_RE = /^(?:n\/?a\b|none\b|null\b|nil\b|unknown\b|undefined\b|missing\b|absent\b|omitted\b|blank\b|not (?:stated|available|found|provided|given|present|listed|shown|specified|recorded|applicable|determinable|known|included|on |in )|no (?:value|number|invoice number|such item|data|record|such)\b|does not exist|doesn't exist|not exist|cannot be|can't be|could not be|couldn't be|unable to|error\b|[—–-]$|\?$)/i;
-export function noValue(v) {
-  if (v === undefined || v === null) return true;
-  if (typeof v === "number") return Number.isNaN(v);
-  if (typeof v !== "string") return false;
-  const t = v.trim().replace(/^[("\[]+|[.!)"\]]+$/g, "").trim();
-  if (/^[-+]?[$€£]?\.?\d/.test(t)) return false;
-  return t === "" || NO_VALUE_RE.test(t) || ABSTAIN_RE.test(t);
 }
 
 export function describeAbstention(v) {

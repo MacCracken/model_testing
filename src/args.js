@@ -46,6 +46,9 @@ const FLAGS = {
   "--a": ["a", text],
   "--b": ["b", text],
   "--parent": ["parent", flag],
+  // The other side of a comparison (`reference compare`, `suite focus`), and a file of frozen reference rows to read.
+  "--against": ["against", text],
+  "--file": ["file", text],
   "--capability": ["capability", text],
   "--cells": ["cells", flag],
   "--out": ["out", text],
@@ -83,6 +86,12 @@ const FLAGS = {
   "--fill": ["fill", flag],
   // A client named on the command line that does not resolve stops the run; this runs without it.
   "--skip-missing": ["skipMissing", flag],
+  // What `suite focus` plans with (focus.js), beside --against: the families, the trials a family gets,
+  // the minutes they are scaled to; and its plan without the run.
+  "--families": ["families", text],
+  "--trials": ["trials", int(2)],
+  "--budget": ["budget", { above: 0 }],
+  "--dry-run": ["dryRun", flag],
   // CSV cells as recorded, without the apostrophe that keeps a spreadsheet from reading a formula.
   "--raw": ["raw", flag],
   // A saved run read together with its fills, as the one measurement they are.
@@ -92,7 +101,8 @@ const FLAGS = {
 export const KNOWN_FLAGS = Object.keys(FLAGS);
 const KNOWN_KEYS = new Set(Object.values(FLAGS).map(([key]) => key));
 
-function distance(a, b) {
+/** How many letters have to be added, dropped or changed to make one word the other. */
+export function editDistance(a, b) {
   const row = Array.from({ length: b.length + 1 }, (_, j) => j);
   for (let i = 1; i <= a.length; i++) {
     let prev = row[0];
@@ -111,7 +121,7 @@ function distance(a, b) {
 function nearest(typed, candidates) {
   const scored = candidates
     .filter((c) => c !== typed)
-    .map((c) => ({ c, d: c.startsWith(typed) || typed.startsWith(c) ? 0.5 : distance(typed, c) }))
+    .map((c) => ({ c, d: c.startsWith(typed) || typed.startsWith(c) ? 0.5 : editDistance(typed, c) }))
     .filter((x) => x.d <= 2)
     .sort((x, y) => x.d - y.d);
   return scored[0]?.c ?? null;
@@ -129,9 +139,9 @@ function numberProblem(name, raw, rule) {
   return ok ? null : `${name} takes ${whole}${range}, got "${raw}"`;
 }
 
-/** One number flag's value under its rule above, for a command that reads its own flags. Throws what `parseArgs` would say. */
-export function flagNumber(name, raw) {
-  const bad = numberProblem(name, raw, FLAGS[name][1]);
+/** One number flag's value under its rule above, for a command that reads its own flags. Throws what `parseArgs` would say, of `as` where the value came under another name (a field of the page). */
+export function flagNumber(name, raw, { as = name } = {}) {
+  const bad = numberProblem(as, raw, FLAGS[name][1]);
   if (bad) throw new Error(bad);
   return Number(raw);
 }

@@ -77,9 +77,9 @@ export function rowsToCsv(run, { raw = false } = {}) {
     formatComplied: r.format?.applied ? r.format.complied : null,
     // Whose failure an error row records; a row from before the kind was recorded is read from its message.
     errorKind: rowErrorKind(r),
-    // Which side could not be reached. An unreadable tool call was the model's, though a row from before it was
-    // told apart names the endpoint.
-    errorSource: r.error && rowErrorKind(r) !== "malformed" ? r.errorSource ?? null : null,
+    // Which side could not be reached. An unreadable tool call was the model's and a flagged prompt the
+    // provider's filter's, though a row from before they were told apart names the endpoint.
+    errorSource: r.error && !["malformed", "flagged"].includes(rowErrorKind(r)) ? r.errorSource ?? null : null,
     effort: r.effort?.how ?? null,
     confidence: r.confidence?.value ?? null,
     abstention: r.abstain?.abstention ?? null,

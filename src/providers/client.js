@@ -11,6 +11,7 @@
 
 import { parseJSONLoose } from "../json.js";
 import { addUsage } from "../usage.js";
+import { refusalIn } from "../failures.js";
 import { causeOf, FETCH_SILENCE_MS, patientFetch } from "./transport.js";
 
 // How long a timeout was, for its message: whole seconds, or milliseconds under one.
@@ -22,6 +23,21 @@ const CUT_OFF_TAIL = 600;
 // How long a server may take to close a stream it has ended with [DONE]. The reply is whole by then;
 // waiting for the close only gives the connection back for the next request.
 const DONE_GRACE_MS = 1_000;
+
+const errorText = (e) => String((e && typeof e === "object" ? e.error?.message ?? e.message ?? (typeof e.error === "string" ? e.error : null) ?? JSON.stringify(e) : e) ?? "").slice(0, 300);
+
+/**
+ * A provider's error as this client words it: "the provider reported an error mid-stream: <its text>",
+ * or — where the error object says that it is the request that was turned down, and not the route that
+ * failed (`refusalIn` in failures.js) — "the provider refused the prompt mid-stream (invalid_prompt): …"
+ * and "the provider refused the request mid-stream (context_length_exceeded): …". The words are what a
+ * row keeps, and what its error kind is read from.
+ */
+function describeProviderError(chunk, { midStream = false } = {}) {
+  const e = chunk && typeof chunk === "object" && chunk.error && typeof chunk.error === "object" ? chunk.error : chunk;
+  const refused = refusalIn(e), when = midStream ? " mid-stream" : "", said = errorText(chunk) || "error";
+  return refused ? `the provider refused the ${refused === "flagged" ? "prompt" : "request"}${when}${e.code || e.type ? ` (${e.code || e.type})` : ""}: ${said}` : `the provider reported an error${when}: ${said}`;
+}
 
 /**
  * How far a reply had got when it was cut off: ms to its first token and to its first answer token
@@ -169,7 +185,8 @@ export class Client {
             if (!res.ok) {
                 const text = await res.text();
                 let detail = text;
-                try { detail = JSON.parse(text).error?.message ?? text; } catch { /* keep raw */ }
+                // The status says that a request was refused; that its prompt was flagged, only the error object does.
+                try { const said = JSON.parse(text); detail = refusalIn(said.error) === "flagged" ? describeProviderError(said) : said.error?.message ?? text; } catch { /* keep raw */ }
                 throw new Error(`HTTP ${res.status} from ${this.name}: ${detail}`);
             }
 
@@ -237,15 +254,13 @@ export class Client {
             cutOff[answer ? "answerChars" : "reasoningChars"] += piece.length;
             cutOff.tail = (cutOff.tail + piece).slice(-CUT_OFF_TAIL);
         };
-        const errorText = (e) => String((e && typeof e === "object" ? e.error?.message ?? e.message ?? (typeof e.error === "string" ? e.error : null) ?? JSON.stringify(e) : e) ?? "").slice(0, 300);
-
         const handle = (line) => {
             if (line === "") { event = null; return; }
             if (line.startsWith("event:")) { event = line.slice(6).trim(); return; }
             if (line.startsWith("error:")) {
                 let e = line.slice(6).trim();
                 try { e = JSON.parse(e); } catch { /* keep the text */ }
-                if (!sawDone) streamError ??= errorText(e) || "error";
+                if (!sawDone) streamError ??= describeProviderError(e, { midStream: true });
                 return;
             }
             const data = line.startsWith("data:") ? line.slice(5).trim() : null;
@@ -256,7 +271,7 @@ export class Client {
             let chunk;
             try { chunk = JSON.parse(data); } catch { return; }
             if (chunk && (chunk.error || chunk.object === "error" || chunk.type === "error" || event === "error")) {
-                if (!sawDone) streamError ??= errorText(chunk) || "error";
+                if (!sawDone) streamError ??= describeProviderError(chunk, { midStream: true });
                 return;
             }
             if (chunk.usage) usage = chunk.usage;
@@ -326,12 +341,12 @@ export class Client {
             reader.cancel().catch(() => {});
         }
 
-        if (streamError) throw new Error(`the provider reported an error mid-stream: ${streamError}`);
+        if (streamError) throw new Error(streamError);
         if (!sawData) {
             // Not a stream at all: an error under a 200, a whole completion, or nothing.
             let parsed = null;
             try { parsed = JSON.parse(body); } catch { /* neither */ }
-            if (parsed?.error) throw new Error(`the provider reported an error: ${errorText(parsed)}`);
+            if (parsed?.error) throw new Error(describeProviderError(parsed));
             if (parsed?.choices?.[0]) return this.readCompletion(parsed);
             throw new Error(body.trim() ? `no stream in the reply (it began ${JSON.stringify(body.trim().slice(0, 80))})` : "an empty reply");
         }

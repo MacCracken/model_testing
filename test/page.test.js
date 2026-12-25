@@ -151,6 +151,75 @@ test("a tool call the server could not read is named on the page as what it is, 
   assert.match(text(at("#failures")), /delivery\/malformed 1/);
 });
 
+// What the page posts to start a run: the body of the next POST /api/runs, whatever the server makes of it.
+async function posted(act) {
+  const real = globalThis.fetch;
+  let body = null;
+  globalThis.fetch = (url, init) => { if (init?.method === "POST" && String(url) === "/api/runs") body = JSON.parse(init.body); return real(url, init); };
+  try { act(); await until(() => body); await until(() => at("#run").textContent !== "Checking the endpoints…" && at("#replay-run").textContent !== "Checking the endpoints…"); return body; } finally { globalThis.fetch = real; }
+}
+
+test("Settings has a time limit and a cost cap: sent as they were typed, left out when empty, refused in the setup panel by name", async () => {
+  const html = readFileSync(new URL("../src/web/public/index.html", import.meta.url), "utf8");
+  for (const [id, label] of [["time-limit", "time limit (s)"], ["cost-cap", "cost cap"]]) assert.match(html, new RegExp(`<label for="${id}"[^>]*>${label.replace(/[()]/g, "\\$&")}</label><input id="${id}" type="text"`));
+  const none = await posted(() => at("#run").fire("click"));
+  assert.deepEqual(["timeoutSec", "maxCost"].filter((k) => k in none), []);
+  at("#time-limit").value = " 900 ";
+  at("#cost-cap").value = "$5";
+  const body = await posted(() => at("#run").fire("click"));
+  assert.deepEqual([body.timeoutSec, body.maxCost], ["900", "$5"], "what was typed, not a blank for what a number field cannot read");
+  Object.assign(at("#time-limit"), { value: "" });
+  Object.assign(at("#cost-cap"), { value: "" });
+});
+
+test("replay run puts the cost cap of the run in front of the person and sends that amount; a run without one says nothing of it", async () => {
+  const said = [];
+  const confirm = globalThis.confirm;
+  globalThis.confirm = (text) => { said.push(text); return true; };
+  try {
+    for (const [id, maxCost] of [["20260501T000000-aaab", 3], ["20260502T000000-aaac", null]]) {
+      const base = run(id, "2026-05-01T00:00:00.000Z", [row(1)], maxCost ? { status: "budget", spent: { amount: 3, currency: "EUR", unseen: 0 } } : {});
+      saveRun({ ...base, config: { ...base.config, maxCost } });
+      asked.length = 0;
+      choose(id);
+      await until(() => asked.some((u) => u.startsWith("/api/runs?")));
+      const body = await posted(() => at("#replay-run").fire("click"));
+      assert.deepEqual(body, { replayOf: id, ...(maxCost ? { maxCost } : {}) });
+    }
+  } finally { globalThis.confirm = confirm; }
+  assert.match(said[0], /as a new run parented to this one\. It runs under this run's cost cap, 3\.00 EUR: no trial starts once it has cost that\.$/);
+  assert.match(said[1], /as a new run parented to this one\.$/);
+});
+
+test("the replay question counts the trials the run set out to do: the ones it names, or its plan's size where it was cut short", async () => {
+  const said = [];
+  const confirm = globalThis.confirm;
+  globalThis.confirm = (text) => { said.push(text); return false; };
+  try {
+    const only = [1, 4, 7, 10].map((i) => `wordmath2|harness|fake:m|${i}`);
+    for (const [id, config, progress] of [["20260601T000000-aaad", { only, trialsOf: { wordmath2: [1, 4, 7, 10] }, count: 10 }, { completed: 1, total: 1 }], ["20260602T000000-aaae", { count: 9 }, { completed: 1, total: 9 }]]) {
+      const base = run(id, "2026-06-01T00:00:00.000Z", [row(1)], { status: "budget", progress });
+      saveRun({ ...base, config: { ...base.config, ...config } });
+      asked.length = 0;
+      choose(id);
+      // The question is about the run on the page: asked once that is this one, and no stream of it is open any more.
+      await until(() => { at("#replay-run").fire("click"); return said.at(-1)?.includes(id); });
+    }
+  } finally { globalThis.confirm = confirm; }
+  const n = (id) => said.findLast((s) => s.includes(id)).match(/\? (\d+ trials?) on the same instances/)?.[1];
+  assert.deepEqual([n("aaad"), n("aaae")], ["4 trials", "9 trials"]);
+});
+
+test("the paired comparison has a line for a family met at more than one level, a minted one included", async () => {
+  const id = "20260701T000000-aaaf";
+  const side = (client, right) => ["wordmath2", "wordmath9", "convert2"].flatMap((task) => [1, 2].map((i) => row(i, { task, client, correct: right })));
+  const base = run(id, "2026-07-01T00:00:00.000Z", [...side("fake:m", false), ...side("fake:n", true)]);
+  saveRun({ ...base, config: { ...base.config, tasks: ["wordmath2", "wordmath9", "convert2"], clients: ["fake:m", "fake:n"] } });
+  choose(id);
+  await until(() => /wordmath9/.test(text(at("#compare"))));
+  assert.match(text(at("#compare")).replace(/\s+/g, " "), /task A B both .* convert2 0% 100% 0 0 2 0 p=0\.500 family A B both A only B only neither McNemar wordmath 0% 100% 0 0 4 0 p=0\.125 overall: /);
+});
+
 test("the page says what a run ran under — its time limit, what it spent of its cap — and why a gauge missed", async () => {
   const id = "20260401T000000-eeee";
   const said = "fake:m: the provider reported an error: error parsing tool call: raw='{' — the stream from http://h/v1/chat/completions ended early";

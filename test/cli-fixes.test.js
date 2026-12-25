@@ -79,8 +79,8 @@ test("every flag a command reads is in the list it allows", () => {
   assert.throws(() => parseArgs([], { allow: ["clinets"], command: "x" }), /no flag sets "clinets"/, "a slip in a list is caught when the command runs");
   const bench = readFileSync(BENCH, "utf8");
   const main = bench.slice(bench.indexOf("export async function main("));
-  // `replayParams` and `only` are set by replayArgs from the parent run, never typed.
-  assert.deepEqual(reads(main).filter((k) => !BENCH_FLAGS.includes(k) && !["replayParams", "only"].includes(k)), []);
+  // `replayParams`, `only` and `trialsOf` are set by replayArgs from the parent run, never typed.
+  assert.deepEqual(reads(main).filter((k) => !BENCH_FLAGS.includes(k) && !["replayParams", "only", "trialsOf"].includes(k)), []);
 });
 
 test("a task or a mode named twice is in the matrix once", () => {

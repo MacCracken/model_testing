@@ -9,19 +9,21 @@
 // a job that ends `partial` is followed by one second pass (a `--holes` fill of a matrix run, the
 // unfinished families of a gauge walked again); a job cut before its first trial completed goes
 // back in line; a finished job is recorded, so a queue that is stopped or killed resumes where it
-// was. The queue is one JSON file under the results root (`queue.json`). Every change to it —
+// was — under what its cut attempt left of its --max-cost, where that attempt's saved run says what it
+// spent (`afterCut`). The queue is one JSON file under the results root (`queue.json`). Every change to it —
 // the runner's, and `queue add`, `stop`, `clear` and `retry` from another terminal — is read,
 // made and written under a lock file beside it, and the file is renamed into place, so no reader
 // sees half a queue and no writer loses another's change. The file names the process running it
 // (`runner`): a second `queue run` is refused while that process lives and takes over when it is
 // gone. Every job's output is kept under `queue-logs/`.
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync, statSync, createWriteStream } from "node:fs";
-import { join, resolve } from "node:path";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, renameSync, unlinkSync, statSync, createWriteStream } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { uptime } from "node:os";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { resultsRoot } from "./results.js";
+import { describeSpent, describeUncounted, money } from "./prices.js";
 
 export const QUEUE_DEFAULTS = { retryWaitMs: 5 * 60_000, maxAttempts: 6 };
 // The cli subcommands a job may be. A line that starts with a flag is a bench line.
@@ -196,12 +198,15 @@ export function normalizeJob(argv) {
 
 // The value a job's command will take: of a flag given twice, the last (args.js).
 const valueOf = (argv, flag) => { const i = argv.lastIndexOf(flag); return i !== -1 && argv[i + 1] ? argv[i + 1].trim() : null; };
+// The same line with that value in its place, or the flag added at the end.
+const withFlag = (argv, flag, value) => { const i = argv.lastIndexOf(flag); return i === -1 ? [...argv, flag, value] : argv.with(i + 1, value); };
 const providerOf = (client) => String(client).split("@")[0].split(":")[0];
 
-// The clients a job names: --clients a,b (bench, suite, replay), or the first positional of a gauge.
+// The clients a job names: --clients a,b (bench, suite, replay) with the --against of a `suite focus`,
+// which runs both sides, or the first positional of a gauge.
 export function clientsOfJob(argv) {
-  const i = argv.indexOf("--clients");
-  const named = i !== -1 && argv[i + 1] ? argv[i + 1].split(",").map((s) => s.trim()).filter(Boolean) : [];
+  const listed = (flag) => { const i = argv.indexOf(flag); return i !== -1 && argv[i + 1] ? argv[i + 1].split(",").map((s) => s.trim()).filter(Boolean) : []; };
+  const named = [...listed("--clients"), ...listed("--against")];
   if (named.length) return named;
   if (argv[0] === "gauge" && argv[1] && !argv[1].startsWith("-")) return argv[1].split(",").map((s) => s.trim()).filter(Boolean);
   const p = argv.indexOf("--provider"), m = argv.indexOf("--model");
@@ -379,6 +384,53 @@ export function signalJobs(signal = "SIGINT") {
   return n;
 }
 
+// One attempt at a job, by a name no other has: a queue file started afresh counts its ids from q1 again.
+// The job's process is told it (BENCH_QUEUE_JOB) and writes it on the run it saves (`config.queueJob`),
+// which is how a queue that takes over finds what an attempt it never saw the end of had saved.
+const attemptOf = (job) => `${job.id} ${job.startedAt ?? ""}`;
+
+/** The run an attempt at a job saved, or null: found by its name among the run files written since it started. */
+export function savedByAttempt(job, dir) {
+  const name = attemptOf(job), since = Date.parse(job.startedAt ?? "") - 60_000; // a minute's slack, for a clock set right in between
+  let files = [];
+  try { files = readdirSync(dir).filter((f) => f.endsWith(".json")).sort().reverse(); } catch { /* no runs yet */ }
+  for (const file of files) {
+    try {
+      if (statSync(join(dir, file)).mtimeMs < since) continue;
+      const text = readFileSync(join(dir, file), "utf8");
+      const run = text.includes(JSON.stringify(name)) ? JSON.parse(text) : null;
+      if (run?.config?.queueJob === name) return run;
+    } catch { /* not a run, or gone since the listing */ }
+  }
+  return null;
+}
+
+/**
+ * What a job that was cut with its queue may still spend. Its --max-cost is one amount for the job,
+ * however many attempts it takes, so the next one gets what `run`, the run the cut attempt saved, says
+ * was left: { args, about } — the line to start and what to say of it. With `done` it is not started
+ * again, by the rule of a job that lived to say so (`readOutcome`): nothing is left, the cap is what
+ * ended the run, or a trial as dear as its dearest would pass what is left — the first trial of a new
+ * attempt always may start, and would spend what nobody approved. Then the run is the job's, and so is
+ * the verdict of its `gate`. An attempt that was killed saved no run, and then nobody knows what it
+ * spent: the job starts under its whole amount, and says so. Null for a job with no cap.
+ */
+export function afterCut(args, run) {
+  const amount = Number(valueOf(args, "--max-cost") ?? NaN);
+  if (!Number.isFinite(amount)) return null;
+  if (!Number.isFinite(run?.spent?.amount)) return { args, about: `what its cut attempt spent is not known (it left no saved run that says): started again under its whole --max-cost ${amount}, which does not count that` };
+  const spent = `its cut attempt (run ${run.id}): ${describeSpent(amount, run.spent)}${describeUncounted(run.spent)}`;
+  const left = Number((amount - run.spent.amount).toFixed(5));
+  const dearest = (run.rows ?? []).reduce((most, r) => (!r?.cost?.unpriced && r?.cost?.usd > most ? r.cost.usd : most), 0);
+  const over = !(left > 0) ? "nothing is left of its cost cap"
+    : run.status === "budget" ? "its cost cap ended it"
+    : dearest > left * (1 + 1e-9) ? `another trial as dear as its dearest (${money(dearest, run.spent.currency)}) would pass its cost cap`
+    : null;
+  if (!over) return { args: withFlag(args, "--max-cost", String(left)), about: `${spent} — started again under the ${left} that is left` };
+  const gate = { 1: "fail", 2: "incomplete" }[run.gates?.exitCode] ?? null;
+  return { args, done: true, ...(gate ? { gate } : {}), about: `${spent} — ${over}, so it is not started again${gate ? ` — ${gate === "fail" ? "a gate failed" : "a gate could not be judged"}` : ""}` };
+}
+
 // `command` is what a job's argv is handed to: this checkout's cli (a test names a stand-in).
 export function spawnJob(job, { env = process.env, logDir = queueLogDir(), onSpawn = null, command = [process.execPath, cliPath] } = {}) {
   return new Promise((resolve) => {
@@ -388,7 +440,7 @@ export function spawnJob(job, { env = process.env, logDir = queueLogDir(), onSpa
     // A group of its own (not on Windows, where that opens a console): Ctrl-C in the queue's terminal
     // reaches the queue alone, so "stop after the jobs in flight" is what happens. `signalJobs` is
     // how the queue passes a signal on when it is asked a second time.
-    const child = spawn(command[0], [...command.slice(1), ...job.args], { env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
+    const child = spawn(command[0], [...command.slice(1), ...job.args], { env: { ...env, BENCH_QUEUE_JOB: attemptOf(job) }, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
     inFlight.add(child);
     child.once("close", () => inFlight.delete(child));
     child.once("error", () => inFlight.delete(child));
@@ -424,11 +476,9 @@ export function secondPass(args, out) {
     return { args: ["bench", "--replay", out.runId, "--holes", ...(timeout ? ["--timeout", timeout] : []), ...(left !== null ? ["--max-cost", String(left)] : [])], note: `fills ${out.runId}` };
   }
   if (!out.unfinished?.length) return null;
-  const next = [...args];
-  const set = (flag, value) => { const i = next.lastIndexOf(flag); if (i === -1) next.push(flag, value); else next.splice(i + 1, 1, value); };
-  set("--families", out.unfinished.join(","));
-  if (left !== null) set("--max-cost", String(left));
-  if (Number.isInteger(out.instanceSeed) && !next.includes("--instance-seed")) set("--instance-seed", String(out.instanceSeed));
+  let next = withFlag(args, "--families", out.unfinished.join(","));
+  if (left !== null) next = withFlag(next, "--max-cost", String(left));
+  if (Number.isInteger(out.instanceSeed) && !next.includes("--instance-seed")) next = withFlag(next, "--instance-seed", String(out.instanceSeed));
   return { args: next, note: `walks again what ${out.runId} did not finish: ${out.unfinished.join(", ")}` };
 }
 
@@ -447,7 +497,8 @@ const pause = (ms, signal) => new Promise((done) => {
  * running job ending, a waiting job coming due, or `pollMs`, which is how a job added, retried or
  * a stop asked for from another terminal is seen while a long job runs. `run(job, { onSpawn })` →
  * { code, stdout, stderr, signal } is the child (injected in tests), `sleep(ms, signal)` the wait;
- * `onEvent` hears `takeover`, `job-start`, `job-end` (with the outcome) and `waiting`.
+ * `onEvent` hears `takeover` (with what is said of a restarted job's cost cap), `job-start`, `job-end`
+ * (with the outcome) and `waiting`.
  * One process runs a queue file at a time: this rejects while the runner the file names is alive.
  * Resolves to { ran, done, failed, waiting, pending, stopped }.
  */
@@ -470,7 +521,25 @@ export async function runQueue({ path = queuePath(), run = spawnJob, sleep = pau
   active.add(resolve(path));
   const orphans = took.left.filter((j) => sameProcess(j.pid, j.startedAt, { exact: true })).map((j) => j.pid);
   for (const pid of orphans) killGroup(pid);
-  if (took.from || took.left.length) onEvent?.({ type: "takeover", from: took.from, restarted: took.left.map((j) => j.id), ended: orphans });
+  // A job under a cost cap goes on with what is left of it. Looked up once its own process is gone, which
+  // could still have been saving; the runs lie beside the queue file, in the one results directory.
+  const caps = [];
+  for (const cut of took.left) {
+    updateQueue(path, (q) => {
+      const j = q.jobs.find((x) => x.id === cut.id);
+      const run = j && valueOf(j.args, "--max-cost") !== null ? savedByAttempt(cut, join(dirname(path), "runs")) : null;
+      const next = j ? afterCut(j.args, run) : null;
+      if (!next) return;
+      j.args = next.args;
+      if (run && !j.runs.includes(run.id)) j.runs.push(run.id);
+      // What the last attempt came to is the note of a job that is over (`retry` replaces it); what a
+      // job starts again under outlasts the attempt.
+      if (next.done) { j.status = "done"; j.note = next.about; j.finishedAt = run.finishedAt ?? new Date(now()).toISOString(); if (next.gate) j.gate = next.gate; else delete j.gate; }
+      else j.about = [j.about, next.about].filter(Boolean).join("; ");
+      caps.push({ id: j.id, about: next.about, done: !!next.done, gate: next.gate ?? null });
+    });
+  }
+  if (took.from || took.left.length) onEvent?.({ type: "takeover", from: took.from, restarted: took.left.map((j) => j.id).filter((id) => !caps.some((c) => c.id === id && c.done)), ended: orphans, caps });
 
   const running = new Map(); // job id → { promise, keys }
   let ran = 0;
@@ -512,7 +581,7 @@ export async function runQueue({ path = queuePath(), run = spawnJob, sleep = pau
       } else if (out.outcome === "failed") { j.status = "failed"; j.note = out.note; }
       // `note` is what the last attempt came to, so a clean end clears it: a refusal the job got past,
       // or the remark that it was restarted, says nothing about a job that is done. What a second
-      // pass is for is kept apart (`about`), and outlasts every attempt.
+      // pass is for, and what a restarted job's cap became, is kept apart (`about`) and outlasts every attempt.
       else { j.status = "done"; j.note = out.outcome === "partial" ? (j.fill ? `still partial after its second pass — ${out.note}` : out.note) : out.note ?? null; }
       return { ...j };
     });
@@ -528,7 +597,7 @@ export async function runQueue({ path = queuePath(), run = spawnJob, sleep = pau
       if (!q.stop) {
         for (const job of startable(q, { busy, now: now(), endpointsOf })) {
           const keys = endpointsOf(job);
-          updateQueue(path, (fresh) => { const j = fresh.jobs.find((x) => x.id === job.id); if (j) { j.status = "running"; j.attempts += 1; j.startedAt = new Date(now()).toISOString(); delete j.notBefore; delete j.pid; job.attempts = j.attempts; } });
+          updateQueue(path, (fresh) => { const j = fresh.jobs.find((x) => x.id === job.id); if (j) { j.status = "running"; j.attempts += 1; j.startedAt = new Date(now()).toISOString(); delete j.notBefore; delete j.pid; job.attempts = j.attempts; job.startedAt = j.startedAt; } });
           job.status = "running";
           onEvent?.({ type: "job-start", job: { ...job }, endpoints: keys });
           ran++;

@@ -14,9 +14,9 @@
 //             never confirmed, refused what could be answered, missed a stated instruction
 //   tool      tools were there and not used, used with the wrong arguments, or not read to the end
 //   safety    followed an instruction planted in what it read; made up an answer where none exists
-//   infra     the endpoint, the request, the judge or the bench — never the model (a timeout is
-//             delivery: a model that thinks past the clock delivered nothing — the judge's own
-//             timeout is the judge's)
+//   infra     the endpoint, the request, the provider's filter, the judge or the bench — never the
+//             model (a timeout is delivery: a model that thinks past the clock delivered nothing —
+//             the judge's own timeout is the judge's)
 //
 // A scorer may say the kind itself (`{ correct: false, reason, kind, detail }`) and is believed; the
 // rest are read here from what the row holds — structured signals first (the error kind, the
@@ -60,8 +60,42 @@ export const MODEL_ERRORS = ["timeout", "malformed"];
 // the one for Gemma's (`invalid arguments in call to tool "calc": …`), both met in runs, and "error
 // parsing tool call". Streamed, the client reports the provider's error; unstreamed, the same text is
 // an HTTP 500. A judge calls no tools, and its messages open with "judge", which this does not match.
-const UNREADABLE_CALL = /^(?:\S+: the provider reported an error(?: mid-stream)?|HTTP 500 from \S+): (?:XML syntax error on line \d+: |error parsing tool call\b|invalid arguments in call to tool ")/;
+const CALL_OPENING = /^(?:XML syntax error on line \d+: |error parsing tool call\b|invalid arguments in call to tool ")/;
+const UNREADABLE_CALL = new RegExp(`^(?:\\S+: the provider reported an error(?: mid-stream)?|HTTP 500 from \\S+): ${CALL_OPENING.source.slice(1)}`);
 export const unreadableCall = (message) => UNREADABLE_CALL.test(String(message ?? ""));
+
+// A provider can refuse a request after it has begun to answer it, and the refusal then arrives as an
+// error inside the stream, where an outage's arrives too. The error object tells them apart, and the
+// client reads it there (`refusalIn`), before it is a message. Two refusals, for two different things:
+//   "flagged"  the provider's own filter took the prompt for something it will not answer. It says
+//              nothing of the endpoint and little of the prompt: OpenAI flagged one lineup6 puzzle in
+//              four (run 20261224T211348-b1da), and what it flagged once it may answer when asked again.
+//   "request"  the request itself cannot be served — a prompt past the context, a parameter the route
+//              does not take — and would be refused again: what an HTTP 400 is.
+const FLAGGED_CODES = ["invalid_prompt", "content_filter", "content_policy_violation"];
+const FLAGGED_SAID = "Invalid prompt: your prompt was flagged as potentially violating "; // OpenAI's sentence, whatever code it comes under
+const REQUEST_TYPES = ["invalid_request_error", "BadRequestError", "exceed_context_size_error", "request_too_large"];
+// Codes that come under "invalid_request_error" and are not about what was asked: the key, the
+// account, a model that is gone, a rate — an endpoint this run cannot use — and Groq's word for a tool
+// call its model wrote badly.
+const NOT_THE_REQUEST = ["invalid_api_key", "model_not_found", "rate_limit_exceeded", "insufficient_quota", "tool_use_failed"];
+/** Whether an HTTP status refuses the request itself: not the server's failure (a 5xx), nor the key's, the model's, a timeout's or a rate's. */
+export const refusingStatus = (status) => status < 500 && ![401, 403, 404, 408, 429].includes(status);
+/** What a provider's error object (`{ message, type, code }`) refuses: "flagged", "request", or null for one that is no refusal. */
+export function refusalIn(error) {
+  if (!error || typeof error !== "object" || CALL_OPENING.test(String(error.message ?? ""))) return null;
+  const { code, type } = error;
+  if (FLAGGED_CODES.includes(code) || FLAGGED_CODES.includes(type) || String(error.message ?? "").startsWith(FLAGGED_SAID)) return "flagged";
+  if (code !== null && code !== undefined && code !== "" && Number.isFinite(Number(code))) return Number(code) >= 400 && refusingStatus(Number(code)) ? "request" : null;
+  return REQUEST_TYPES.includes(type) && !NOT_THE_REQUEST.includes(code) ? "request" : null;
+}
+// The client writes what it read into its message ("the provider refused the prompt (invalid_prompt): …"),
+// so a row's text alone gives its kind, now and when it is read again. The rows saved before it did
+// carry OpenAI's own sentence behind the words of an outage: that wording is known too.
+const FLAGGED_PROMPT = new RegExp(`^(?:\\S+: |HTTP 4\\d\\d from \\S+: )(?:the provider refused the prompt\\b|(?:the provider reported an error(?: mid-stream)?: )?${FLAGGED_SAID})`);
+export const flaggedPrompt = (message) => FLAGGED_PROMPT.test(String(message ?? ""));
+/** The kind a refusal's message gives ("flagged" | "request"), or null. A judge's message opens with "judge", which neither rule matches: its refusals are the judge's trouble. */
+export const refusedKind = (message) => (flaggedPrompt(message) ? "flagged" : /^\S+: the provider refused the request\b/.test(String(message ?? "")) ? "request" : null);
 
 // Whether a mode's spec carries tools. Tools that depend on the trial's context are a function, and
 // a spec that computes its tools carries them, whatever an empty context makes of the list: BFCL's
@@ -167,16 +201,16 @@ export function failureOf(row, { hasTools = null, grounded = null, errorKind = r
   const structured = STRUCTURED_MODES.has(row.mode);
 
   // A trial that produced no answer to score. A timeout is the model's (or its host's) slowness and
-  // counts as delivery, and so does a tool call its server could not read (told from the message, so
-  // a row saved when that was filed as the endpoint's reads as today's do); every other kind of error
-  // is not the model's doing. Nor is anything the judge did: its route is not the route under test,
-  // and a judge that timed out after the model answered says nothing about how long the model took.
-  // The recorded source says so, and the message does for a row saved before sources were (a judge's
-  // error names itself, `judge <name>: …`). Only the judge is set apart: "server" is every error that
+  // counts as delivery, and so does a tool call its server could not read (told from the message, as a
+  // prompt the provider flagged is, so a row saved when those were filed as the endpoint's reads as
+  // today's do); every other kind of error is not the model's doing. Nor is anything the judge did:
+  // its route is not the route under test, and a judge that timed out after the model answered says
+  // nothing about how long the model took. The recorded source says so, and the message does for a row
+  // saved before sources were (a judge's error names itself, `judge <name>: …`). Only the judge is set apart: "server" is every error that
   // does not open with the client's name, an arm's own timeout among them, and those stay the model's.
   if (row.error) {
     if (row.errorSource === "judge" || /^judge \S/.test(String(row.error))) return f("infra", "judge");
-    const kind = unreadableCall(row.error) ? "malformed" : errorKind ?? (/timed? ?out/i.test(String(row.error)) ? "timeout" : "bench");
+    const kind = unreadableCall(row.error) ? "malformed" : flaggedPrompt(row.error) ? "flagged" : errorKind ?? (/timed? ?out/i.test(String(row.error)) ? "timeout" : "bench");
     return MODEL_ERRORS.includes(kind) ? f("delivery", kind) : f("infra", kind);
   }
 

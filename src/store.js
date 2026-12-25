@@ -16,7 +16,7 @@ import { summarize, rowErrorKind, trialKey } from "./runner.js";
 import { tasks as registeredTasks, getTask, capabilityMap, levelMap } from "./tasks/registry.js";
 import { failureKindOf, failureOptsFrom, failureMetaOf } from "./failures.js";
 import { foldFills } from "./trends.js";
-import { answering, withFills } from "./holes.js";
+import { answering, withFills, limitFlags } from "./holes.js";
 
 // Rows written before the runner recorded `seeded` get the registry's word, so their agreement is
 // read per instance like everyone else's — unless the row's own context says its scenario was
@@ -97,7 +97,8 @@ const LATER_COLUMNS = {
 // number is re-read the same way; `pragma user_version` keeps it.
 // 3: `ctx_seed` on trials and `scored` on cells; the cells' rates are over scored trials.
 // 5: the error kind "malformed" (a tool call the server could not read), filed as transport before.
-const INDEX_VERSION = 5;
+// 6: the error kind "flagged" (the provider's filter refused the prompt), filed as transport before.
+const INDEX_VERSION = 6;
 function migrate(d) {
   let stale = d.prepare("pragma user_version").get().user_version !== INDEX_VERSION;
   for (const [table, cols] of Object.entries(LATER_COLUMNS)) {
@@ -596,7 +597,7 @@ export function settleStaleRuns({ olderThanMs = STALE_AFTER_MS, now = Date.now()
       status: "interrupted",
       finishedAt: new Date(Math.round(mtimeMs)).toISOString(), // a file time can sit a hair under its millisecond (Node 22's libuv cuts to microseconds)
       progress: { ...(run.progress ?? {}), completed: rows.length, total: total ?? rows.length },
-      warnings: [...(run.warnings ?? []), `${INTERRUPTED_NOTE} — ${scored}${total ? ` of ${total}` : ""} trial${(total ?? scored) === 1 ? " was" : "s were"} scored; run the rest with: node src/cli.js replay ${id} --holes`],
+      warnings: [...(run.warnings ?? []), `${INTERRUPTED_NOTE} — ${scored}${total ? ` of ${total}` : ""} trial${(total ?? scored) === 1 ? " was" : "s were"} scored; run the rest with: node src/cli.js replay ${id} --holes${limitFlags(run.config)}`],
       summary: summarize(withSeeded(rows), tagsOf(rows)),
     });
     settled.push({ id, completed: rows.length, total });

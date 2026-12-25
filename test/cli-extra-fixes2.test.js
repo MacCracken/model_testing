@@ -62,6 +62,16 @@ test("cli card: a closed hole is no lost row, and a treated trial still pairs wi
   } finally { s.done(); }
 });
 
+test("cli card: an effort is measured against trials at another one, not against the same request under the client's plain name", async () => {
+  // Four trials under --effort none, the same four of @effort:none in a run of their own, and later two with nothing said.
+  const under = (id, over, params, n = 4) => run(id, Array.from({ length: n }, (_, i) => row({ index: i + 1, seed: i + 1, ...over })), { config: { ...R1.config, modelParams: params } });
+  const flag = under("r1", {}, { effort: "none" }), named = under("r2", { client: `${C}@effort:none`, baseClient: C, effort: { how: "none", applied: true } }, {}), plain = under("r3", { correct: false }, {}, 2);
+  for (const [runs, line] of [[[flag, named], /\| effort:none \| — \| — \| nothing to compare: 4 treated trials with no plain trial of the same instance left out \|/], [[plain, flag, named], /\| effort:none \| 0% → 100% \|.*paired 2: 2 up · 0 down/]]) {
+    const s = scratch(runs);
+    try { assert.equal(await cardCommand([C], s.io), 0); assert.match(s.said.out.join("\n"), line); } finally { s.done(); }
+  }
+});
+
 test("cli card refuses what matches nothing: a mode that is none, a client or a comparison with no saved row", async () => {
   const other = "local:ckpt-1";
   const R6 = run("r6", [1, 2].map((i) => row({ client: other, model: "ckpt-1", index: i, seed: i, correct: i === 1 })).concat([1, 2].map((i) => row({ client: `${other}@abstain`, baseClient: other, model: "ckpt-1", index: i, seed: i, abstain: { how: "half", applied: true, unanswerable: false, abstention: "answered" } }))));

@@ -293,14 +293,36 @@ export function retiredNote(clientName) {
   return RETIRED[RETIRED_SLUGS[base] ?? base] ?? null;
 }
 
+// When a hosted route takes a model's function tools, for the models where that is not "always": what
+// the preflight holds a run against before it starts (`toolsRefused`), since on a no every trial of a
+// tool mode comes back as an HTTP 400. Keyed by model id.
+//   "effort none"  only with the reasoning effort sent as "none" (the model reasons when nothing is said)
+//   "no effort"    with "none" or nothing sent: refused only once a run asks for an effort (the saved runs
+//                  hold a thousand tool trials of gpt-5.4-mini with nothing sent, and three under
+//                  --effort low, each an HTTP 400: 20260910T015431-371d, 20260910T015517-3d4e)
+//   "never"        only on another route, which the bench does not speak
+const MODEL_TOOLS = {
+  "gpt-6-luna": "effort none",
+  "gpt-6-sol": "effort none",
+  "gpt-5.4-mini": "no effort",
+  "gpt-6.1-terra": "never",
+  "gpt-6-astra": "never",
+};
+// The rule in words, for the notes below: a model's note and what the preflight holds it to are one thing.
+const TOOLS_NOTE = {
+  "effort none": "function tools on this route need reasoning off: run the tool modes with --effort none",
+  never: "takes function tools only on OpenAI's Responses route, which the bench does not speak: free-form and schema-only modes only",
+};
+const toolsNote = (model) => TOOLS_NOTE[MODEL_TOOLS[model]];
+
 // What a model needs on the one route this client speaks (the provider's OpenAI-compatible Chat
 // Completions), read from the providers' docs on 2026-12-23: shown by `cli list`, in the UI, and
 // printed when a run names the model. Keyed by model id.
 const MODEL_NOTES = {
-  "gpt-6-luna": "function tools on this route need reasoning off: run the tool modes with --effort none",
-  "gpt-6-sol": "function tools on this route need reasoning off: run the tool modes with --effort none",
-  "gpt-6.1-terra": "takes function tools only on OpenAI's Responses route, which the bench does not speak: free-form and schema-only modes only",
-  "gpt-6-astra": "takes function tools only on OpenAI's Responses route, which the bench does not speak: free-form and schema-only modes only",
+  "gpt-6-luna": toolsNote("gpt-6-luna"),
+  "gpt-6-sol": toolsNote("gpt-6-sol"),
+  "gpt-6.1-terra": toolsNote("gpt-6.1-terra"),
+  "gpt-6-astra": toolsNote("gpt-6-astra"),
   "gpt-4o-mini": "OpenAI retires this id on 2027-01-14",
   "gpt-4.1-mini": "OpenAI retires this id on 2027-01-14",
   "claude-haiku-5-5": "this route refuses a temperature below 1: leave --temperature unset; prompts over 100k tokens bill at five times the listed price",
@@ -318,6 +340,20 @@ const MODEL_NOTES = {
 /** What a model needs on this route, or null. */
 export const modelNote = (model) => MODEL_NOTES[String(model ?? "")] ?? null;
 
+/**
+ * Whether a client's route will refuse the function tools it is sent, as it is set up to send them: null
+ * when it takes them, else { rule, effort } — the rule of MODEL_TOOLS it breaks and the effort it would
+ * send (null: none). Read from the parameters the client really sends, whichever way they were given
+ * (--effort, --model-param reasoning_effort=…, @effort:<level>). An arm reaches its model through its
+ * own harness and a local server is not the provider's route, so neither is held to a rule here.
+ */
+export function toolsRefused(client) {
+  const cfg = PROVIDERS[client?.provider];
+  const rule = cfg && !cfg.harness && !cfg.local && !client.structuredOnly ? MODEL_TOOLS[client.model] : undefined;
+  if (!rule) return null;
+  const effort = { ...client.modelParams, ...client.effortParams }.reasoning_effort ?? null;
+  return (rule === "effort none" && effort === "none") || (rule === "no effort" && (effort === null || effort === "none")) ? null : { rule, effort };
+}
 
 export function labelModel(model) {
   return MODEL_LABELS[model] ?? model;
@@ -572,6 +608,14 @@ export async function probeLocalModels({ timeoutMs = 1500, provider = "local" } 
 const servedModels = (cfg, ids) => [...cfg.models.filter((m) => ids.includes(m)), ...ids.filter((m) => !cfg.models.includes(m))];
 
 /**
+ * "Every configured model", as a client list of bare names: the providers that have a key or need none,
+ * the harness arms left out (each is an agent with its own tools and its own bill, to be named). What
+ * a bare name stands for is one rule wherever it comes from — `expandServed`: a local server's own list,
+ * a hosted provider's defaults.
+ */
+export const configuredProviders = () => Object.entries(PROVIDERS).filter(([name, cfg]) => !cfg.harness && hasCredentials(name)).map(([name]) => name);
+
+/**
  * A client list with every bare local provider — `local`, or a LOCAL_ENDPOINTS name — written out as
  * the models its server lists right now, the ones the UI offers: the registry's list for `local` is
  * what an Ollama held on the day it was written, and a named endpoint has none. A treatment stays on
@@ -589,16 +633,18 @@ export async function expandServed(spec, { list = (provider) => probeLocalModels
     const read = parseClientSpec(item);
     const provider = typeof read === "string" ? read : read.model === undefined ? read.provider : null;
     const cfg = provider ? PROVIDERS[provider] : null;
-    if (typeof item !== "string" || !cfg?.local) { out.push(item); continue; }
+    if (!cfg?.local) { out.push(item); continue; }
+    // A name with its treatment, or the same as an object ({ provider, … } with no model).
+    const said = typeof item === "string" ? item : provider;
     if (!asked.has(provider)) asked.set(provider, await list(provider));
     const ids = asked.get(provider);
     if (!ids?.length) {
-      unread.push({ spec: item, why: `its model list could not be read from ${cfg.baseUrl.replace(/\/chat\/completions$/, "/models")} (no answer, a refusal, or no model there) — start the server, or name a model: ${provider}:<model>` });
+      unread.push({ spec: said, why: `its model list could not be read from ${cfg.baseUrl.replace(/\/chat\/completions$/, "/models")} (no answer, a refusal, or no model there) — start the server, or name a model: ${provider}:<model>` });
       continue;
     }
     const models = servedModels(cfg, ids);
-    expanded.push({ spec: item, models });
-    out.push(...models.map((m) => `${provider}:${m}${item.slice(provider.length)}`));
+    expanded.push({ spec: said, models });
+    out.push(...models.map((m) => (typeof item === "string" ? `${provider}:${m}${item.slice(provider.length)}` : { ...item, model: m })));
   }
   return { spec: out, expanded, unread };
 }
@@ -686,4 +732,4 @@ export async function describeProviders({ probe = true, now = Date.now() } = {})
   }));
 }
 
-export { PROVIDERS, MODEL_LABELS, MODEL_NOTES, RETIRED, RETIRED_SLUGS };
+export { PROVIDERS, MODEL_LABELS, MODEL_NOTES, MODEL_TOOLS, RETIRED, RETIRED_SLUGS };

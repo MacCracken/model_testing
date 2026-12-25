@@ -17,7 +17,8 @@ import { gaugeCommand } from "./gauge.js";
 // Error kinds worth running again. "request" is deterministic, so it is left out. "malformed" (a tool
 // call the server could not read) is in for the reason "timeout" is: it is the model's own failure and
 // is counted as one, but the trial has no scored row, and asked again the model may write the call well.
-export const FILLABLE = ["transport", "timeout", "malformed", "cancelled", "bench"];
+// "flagged" (the provider's filter refused the prompt) is in too: what it flagged once it may let through.
+export const FILLABLE = ["transport", "timeout", "malformed", "flagged", "cancelled", "bench"];
 
 // The holes of one run. `cells` is `planMatrix(...).cells` for the run's configuration (the caller
 // has the task and client objects; a saved run only has their names), `count` its trials per cell.
@@ -49,11 +50,14 @@ export function holesOf(run, { cells, count = run?.config?.count ?? 1, kinds = F
   return holes;
 }
 
+// A run's own two limits as the flags that give them again, or "".
+export const limitFlags = ({ maxCost = null, timeoutSec = null } = {}) => `${timeoutSec ? ` --timeout ${timeoutSec}` : ""}${maxCost ? ` --max-cost ${maxCost}` : ""}`;
+
 // The command that runs a saved run's holes. A run that had a cost cap is filled under one of the same
 // size: whoever approved an amount approved no more by pasting the line the run printed. One that was
 // given a time limit (`config.timeoutSec`) is filled under it: a fill told nothing takes the
 // environment's before the one its parent recorded.
-export const fillCommand = (id, { maxCost = null, timeoutSec = null } = {}) => `node src/bench.js --replay ${id} --holes${timeoutSec ? ` --timeout ${timeoutSec}` : ""}${maxCost ? ` --max-cost ${maxCost}` : ""}`;
+export const fillCommand = (id, limits = {}) => `node src/bench.js --replay ${id} --holes${limitFlags(limits)}`;
 
 // The command that walks a gauge run again: the same client, families, mode, instances and trial
 // budget (and reversals, where the walk was given its own), under the same model knobs — what a
@@ -91,6 +95,48 @@ export function answering(rows, keyOf = trialKey) {
   }
   return out;
 }
+
+// ---- a run that names its trials --------------------------------------------------------------------
+//
+// A matrix is a rectangle: every task, `count` trials. A run whose tasks take different trials — eight
+// of one level and sixteen of another, or the indexes 1, 4, 7 … that ask one kind of question (`suite
+// focus`) — names them per task in `config.trialsOf`: { task: [trial indexes] }, the same for every
+// mode and model of the run. Its `config.only` holds the keys that comes to, which is all the runner,
+// a fill and the hole list read, and its `config.count` is the highest index. The names carry no
+// model, which is what lets a replay for another one run the same trials, and pair with them. A fill
+// keeps its parent's names beside its own shorter list: without them its replay for another model was
+// every task × the highest index, a rectangle nobody had planned.
+
+/** The keys `trialsOf` comes to over these modes and client names, for `runMatrix`'s `only`. */
+export const trialKeysOf = (trialsOf, { modes, clients }) =>
+  Object.entries(trialsOf).flatMap(([task, indexes]) => modes.flatMap((mode) => clients.flatMap((client) => indexes.map((index) => trialKey({ task, mode, client, index })))));
+
+/** The count of the matrix that holds them: the highest index any task names. */
+export const highestIndex = (trialsOf) => Math.max(...Object.values(trialsOf).flat());
+
+/**
+ * What a replay of `config` runs of its `trialsOf`: all of it, or — when it is asked for some of the
+ * run's tasks — theirs. Null for a run that names no trials, for a task the run did not have, and when a
+ * count is asked for: a rectangle, which the caller then plans as it does for any run.
+ */
+export function trialsAgain(config, { tasks = null, count = null } = {}) {
+  const all = config?.trialsOf;
+  if (!all || !Object.keys(all).length || count !== null) return null;
+  const names = tasks ?? Object.keys(all);
+  return names.length && names.every((t) => Object.hasOwn(all, t)) ? Object.fromEntries(names.map((t) => [t, all[t]])) : null;
+}
+
+/**
+ * The trials a replay with nothing changed is limited to: those of a run that was asked for some of its
+ * matrix, or of its named trials, only — a fill, or a replay of one. Null where the list is the whole plan.
+ */
+export function listedTrials(config) {
+  const only = Array.isArray(config?.only) && config.only.length ? config.only : null;
+  return only && config.trialsOf && only.length >= trialKeysOf(config.trialsOf, config).length ? null : only;
+}
+
+/** The trials a run asked of a cell — the fewest of any task where it names them per task: the floor a gate over the run falls back on. */
+export const trialsPerCell = (config) => (config?.trialsOf ? Math.min(...Object.values(config.trialsOf).map((t) => t.length)) : config?.count ?? 1);
 
 const byAge = (a, b) => String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? "")) || String(a.id ?? "").localeCompare(String(b.id ?? ""));
 

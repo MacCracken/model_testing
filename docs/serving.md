@@ -145,6 +145,19 @@ both checkpoints (and for the same checkpoint next week), so `compare` pairs the
 test applies. In the web UI a run's "Paired comparison" block does the same, and can take B from any
 other saved run on the same seed.
 
+**Where the two differ most.** The standard suite spends the same four trials on every task, and at
+many levels both checkpoints pass them all. Once each has been gauged (section 7), `suite focus
+--clients vllm:my-ckpt-2000 --against vllm:my-ckpt-1000` runs sixteen trials a family on the levels
+between where the two break, both on the same instances, and ends with the pairs per level and per
+family. It prints its plan first, with the minutes it is likely to take and the smallest gap those
+pairs can show; `--dry-run` stops there.
+
+**Beside models you know, offline.** `reference compare vllm:my-ckpt-2000` sets the checkpoint's
+saved runs against known models whose rows were frozen into `models/reference/<seed>.json`, with no
+hosted call. Trials pair by instance, so the checkpoint has to have run on the seed of that file:
+2026 unless you froze another, and not the 7 of the examples here. The README says how to freeze a
+model's rows, under "Known models, without the network".
+
 ## 5. Gate it
 
 ```bash
@@ -162,9 +175,9 @@ lineage parent). Verdicts follow the Wilson band: a gate passes when the rate re
 (counted in whole trials, so 57 of 100 meets 57), fails only when the whole band lies under it,
 and is inconclusive in between (four trials cannot tell 75 % from 80 %); `--strict` turns
 inconclusive into a failure. A gate with fewer scored trials than `minTrials` (the file's,
-`--min-trials`, else the run's trials per cell) is incomplete. `gates/nightly.json` is the file
-form, with `minTrials` and a default mode; tune its bars to the family you train, and keep them
-where a checkpoint you would ship passes.
+`--min-trials`, else the run's trials per cell: the fewest any task was given, in a `suite focus`
+run) is incomplete. `gates/nightly.json` is the file form, with `minTrials` and a default mode; tune
+its bars to the family you train, and keep them where a checkpoint you would ship passes.
 
 What each subject reads:
 
@@ -244,8 +257,9 @@ node src/cli.js card vllm:my-ckpt-2000 --against parent --out card.html         
   `--attempts <n>`), instead of failing the queue. So is a job on a bare local provider
   (`--clients vllm`) whose server cannot be asked for its models. A job cut before its first trial
   completed saved nothing and goes back in line by itself. A bad command line fails at once and is
-  not retried; `queue retry <id>` puts a failed job back in line, and `queue clear` drops the
-  finished ones.
+  not retried, and neither is a run that would send a hosted model tools its route is known to
+  refuse; `queue retry <id>` puts a failed job back in line, and `queue clear` drops the finished
+  ones.
 - **A run that was cut gets one second pass**, as a job of its own right behind it. A matrix run
   that ends `partial`, or that a signal cut short, is filled: `replay <run> --holes` runs its
   missing trials on the same seeds. A gauge is a walk — each trial was chosen by the one before
@@ -260,17 +274,18 @@ node src/cli.js card vllm:my-ckpt-2000 --against parent --out card.html         
 - **It can be stopped and resumed.** The queue is `results/queue.json`; every change to it is
   made under a lock, so `queue add`, `retry` or `stop` from another terminal while it runs is
   safe and is seen within five seconds. `queue stop` ends it after the jobs in flight, and the
-  next `queue run` goes on from there (a job a killed queue was running starts again, its
-  process ended first where it is still alive). One process runs a queue at a time: a second
-  `queue run` is refused while the first lives. The jobs and the queue's webserver run detached
-  from the terminal, so Ctrl-C reaches the queue alone, in three steps: once, no new job starts
-  and the jobs in flight finish; twice, they are interrupted — each saves what it completed as
-  `cancelled` and gets its second pass, which the next `queue run` runs; a third time quits at
-  once and takes the jobs with it. A terminal that closes under the queue (an ssh session that
-  drops) is the second step straight away, and the queue stays until its jobs have ended. Every
-  job's output is kept under `results/queue-logs/`. `queue run` exits 0 when everything ran, 1
-  when a job failed or a queued run's gate did, and 2 when jobs are left or a gate could not be
-  judged — so a queued `suite nightly` fails the night as it would run by hand.
+  next `queue run` goes on from there (a job a killed queue was running starts again, its process
+  ended first where it is still alive, and a `--max-cost` of its own cut down to what the
+  interrupted attempt's saved run left of it). One process runs a queue at a time: a second `queue
+  run` is refused while the first lives. The jobs and the queue's webserver run detached from the
+  terminal, so Ctrl-C reaches the queue alone, in three steps: once, no new job starts and the jobs
+  in flight finish; twice, they are interrupted — each saves what it completed as `cancelled` and
+  gets its second pass, which the next `queue run` runs; a third time quits at once and takes the
+  jobs with it. A terminal that closes under the queue (an ssh session that drops) is the second
+  step straight away, and the queue stays until its jobs have ended. Every job's output is kept
+  under `results/queue-logs/`. `queue run` exits 0 when everything ran, 1 when a job failed or a
+  queued run's gate did, and 2 when jobs are left or a gate could not be judged — so a queued `suite
+  nightly` fails the night as it would run by hand.
 - **The gauge** walks one client at a time: per family a staircase over the family's ladder
   (`node src/cli.js gauge --list`), harder after two passes in a row and easier after a miss,
   ending after four reversals, sixteen trials, the `--budget` in minutes, the `--max-cost` amount,
@@ -296,6 +311,7 @@ its lineage entry names, each run together with its fills: capabilities with the
 family breaks (the newest finished gauge beside the fixed-level curve), why its failed trials
 failed, what has not been measured, and the paired comparison on the instances the two share — the
 bench's own tasks in the headline, the public anchors on a line of their own — with, where both have
-been gauged in the card's mode, the level each breaks at, side by side. A parent with no saved
-row is an error (exit 1), not a card without the comparison. Without `--out` it prints Markdown;
-`--out card.html` writes one self-contained page.
+been gauged in the card's mode, the level each breaks at, side by side. A parent with no saved row
+is an error (exit 1), not a card without the comparison. `--against reference:<model>` puts a frozen
+model in the parent's place. Without `--out` it prints Markdown; `--out card.html` writes one
+self-contained page.

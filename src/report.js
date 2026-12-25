@@ -6,7 +6,7 @@ import { describeAbstention } from "./abstain.js";
 // report.js — print a run summary the same way everywhere (aggregate.js after a run, `cli show`
 // for a saved one). Pure formatting over the runner's summary shape.
 
-import { describeSignificance, describeUnmatched, describeTreated, describeCapabilityDelta, twoByTwo, describeBox, describeStability, describePaired, describePower, isStructuredMode } from "./runner.js";
+import { describeSignificance, describeUnmatched, describeTreated, describeCapabilityDelta, twoByTwo, describeBox, describeStability, describePaired, describePairs, describeSetAside, describePower, isStructuredMode } from "./runner.js";
 import { describeThermal } from "./thermal.js";
 import { describeCutOff, describeFailures } from "./failures.js";
 
@@ -356,5 +356,22 @@ export function trialTimeline(row) {
     if (row.cutOff.tail) L.push(`${tag("its end")} …${row.cutOff.tail.replace(/\s+/g, " ").trim().slice(-300)}`);
   }
   L.push(`${tag("verdict")} ${verdict}`);
+  return L.join("\n");
+}
+
+/**
+ * A paired comparison (`compareRows`) as text, for every command that prints one: how many trials
+ * paired and what was left out, a line per task, the overall reading. `aside` are further lines on
+ * what was left out; `none` is what to say when nothing pairs, where the caller knows better why.
+ */
+export function comparisonText(c, { mode = null, aside = [], none = null } = {}) {
+  // An error row is no answer: a pair with one on either side is set aside and counted, never a discordant pair.
+  const L = [`${c.pairs} paired trials${mode ? ` in ${mode}` : ""} (${c.unpairedA} A-only, ${c.unpairedB} B-only)`, describeSetAside(c), ...aside].filter(Boolean);
+  L.push("");
+  if (!c.pairs) {
+    L.push(none ?? (c.setAside ? "nothing pairs — every trial both sides ran is an error row on one of them" : `nothing pairs — a pair needs the same task, mode and trial index on both sides${mode ? "" : " (two runs in different modes share none)"}`));
+    return L.join("\n");
+  }
+  L.push(...describePairs(c), "", `overall: A ${c.overall.aPct.toFixed(1)}% → B ${c.overall.bPct.toFixed(1)}% · ${describePaired(c.overall)}`);
   return L.join("\n");
 }

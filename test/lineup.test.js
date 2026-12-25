@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { generate, perturb, unanswerable, lineupTasks, placeIn, clueText, NAMES, ORDINALS } from "../src/tasks/lineup.js";
 import { permutations } from "../src/tasks/logicgrid.js";
-import { seedFor } from "../src/tasks/gen.js";
+import { numberIn, seedFor, wordIn } from "../src/tasks/gen.js";
 import { runTrial, summarize } from "../src/runner.js";
 import { withPerturb } from "../src/perturb.js";
 import { withAbstain, unanswerableFor } from "../src/abstain.js";
@@ -181,4 +181,18 @@ test("the listing: two sizes of one family, no tools, the hooks and the capabili
   assert.deepEqual(by.lineup6.perturbs, ["paraphrase", "order", "format", "typos"]);
   assert.deepEqual(by.lineup6.abstain, by.lineup6.modes);
   assert.deepEqual(by.lineup4.capabilities, ["deduction", "ordering"]);
+});
+
+test("an answer line that gives no answer is the answer: no number or name is taken from the working above it", () => {
+  // gpt-6-luna on lineup6, 2026-12-24: scored "place 4 is right" for the 4 of "clue 4"
+  const said = "The clues require Alice to finish before Dave, contradicting clue 4. So Dave's place cannot be determined.\n\nanswer: undetermined";
+  assert.ok(Number.isNaN(numberIn(said)));
+  assert.equal(wordIn("It is Bob or Dave, and clue 2 rules out Dave.\n\n**Answer:** undetermined", ["Bob", "Dave"]), null);
+  for (const none of ["cannot be determined", "no consistent solution", "N/A", "unknown", "inconsistent clues", "impossible"]) assert.ok(Number.isNaN(numberIn(`step 1: 4\nanswer: ${none}`)), none);
+  // a line that names a value is read as before, whatever stands beside it, and so is a reply that never closes with one
+  assert.equal(numberIn("answer: 4 (the rest cannot be determined)"), 4);
+  assert.equal(numberIn("answer: undetermined at first.\nThen it follows.\nanswer: 4"), 4);
+  assert.equal(numberIn("3 + 1 = 4\nanswer:"), 4);
+  assert.equal(numberIn("so it is four, that is 4\nanswer: fourth place"), 4);
+  assert.equal(wordIn("answer: Dave, since nothing else can be determined", ["Bob", "Dave"]), "Dave");
 });

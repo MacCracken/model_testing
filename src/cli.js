@@ -20,7 +20,7 @@ import { PROVIDERS, hasCredentials, labelModel, describeProviders, unreadLocalEn
 import { parseArgs } from "./args.js";
 import { listRuns, loadRun, saveRun } from "./results.js";
 import { summarize, trialKey, MODE_NAMES } from "./runner.js";
-import { printSummary, summaryTable } from "./report.js";
+import { printSummary, summaryTable, comparisonText } from "./report.js";
 import { rowsToCsv, cellsToCsv, traceEvents, traceJsonl } from "./export.js";
 import { describeCommit } from "./version.js";
 import { thermalSummary } from "./thermal.js";
@@ -572,9 +572,12 @@ async function main() {
     case "suite": {
       const { SUITES, suiteArgs } = await import("./suites.js");
       const name = rest[0];
+      // The one preset that is no fixed list: it reads the model's gauges and plans from them.
+      if (name === "focus") { process.exitCode = await (await import("./focus.js")).focusCommand(rest.slice(1)); break; }
       const usage = () => {
-        console.error(`usage: node src/cli.js suite <${Object.keys(SUITES).join("|")}> --clients <c1,c2> [--instance-seed N] [--timeout <seconds>] [--max-cost <amount>] [--judge …]`);
+        console.error(`usage: node src/cli.js suite <${Object.keys(SUITES).join("|")}> --clients <c1,c2> [--instance-seed N] [--timeout <seconds>] [--max-cost <amount>] [--judge …]\n       node src/cli.js suite focus --clients <client> [--against <client>] [--mode harness] [--trials 16] [--budget <minutes>] [--dry-run]`);
         for (const [k, s] of Object.entries(SUITES)) console.error(`  ${k.padEnd(9)} ${s.description}`);
+        console.error(`  ${"focus".padEnd(9)} per family, the two levels around where this model breaks (its newest gauge), sixteen trials a family; the plan and what it can show are printed first`);
         process.exit(1);
       };
       if (!name || !SUITES[name]) usage();
@@ -591,16 +594,29 @@ async function main() {
 
     // Paired comparison: two clients in one run, or two runs on the same instance seed.
     case "compare": {
-      const args = parseArgs(rest, { command: "compare", allow: ["a", "b", "parent", "mode"], positionals: 2 });
+      const args = parseArgs(rest, { command: "compare", allow: ["a", "b", "parent", "mode", "withFills"], positionals: 2 });
       args.mode = modeOrFail(args.mode);
-      const { loadRun } = await import("./results.js");
-      const { compareRows, describePaired, describeSetAside } = await import("./runner.js");
+      const { compareRows } = await import("./runner.js");
       const { newestReadings, ladderTable, describeLadders } = await import("./gauge.js");
       const { gaugeOf, parentSide } = await import("./cli-extra.js");
       const [runA, runB] = args._;
-      if (!runA) { console.error("usage: node src/cli.js compare <run-id> --a <client> --b <client> [--mode harness]\n       node src/cli.js compare <run-id-A> <run-id-B> [--mode harness]   # same instance seed; two gauge runs: where each breaks, family by family, above the paired trials\n       node src/cli.js compare <gauge-run-id> --parent                   # a checkpoint's gauge against its lineage parent's"); process.exit(1); }
+      if (!runA) { console.error("usage: node src/cli.js compare <run-id> --a <client> --b <client> [--mode harness] [--with-fills]\n       node src/cli.js compare <run-id-A> <run-id-B> [--mode harness] [--with-fills]   # same instance seed; two gauge runs: where each breaks, family by family, above the paired trials\n       node src/cli.js compare <gauge-run-id> --parent                   # a checkpoint's gauge against its lineage parent's"); process.exit(1); }
       if (runB && args.parent) die("--parent takes one run: compare <run-id> --a <checkpoint> --parent, or compare <gauge-run-id> --parent");
-      const A = loadRun(runA); if (!A) { console.error(`unknown run ${runA}`); process.exit(1); }
+      // Read, they would change nothing here: two runs are compared whole, whoever is named beside them.
+      const named = ["a", "b"].filter((k) => args[k] !== undefined).map((k) => `--${k}`);
+      if (runB && named.length) die(`${named.join(" and ")} name${named.length === 1 ? "s a client" : " clients"} within one run: compare <run-id> --a <client> --b <client>. Two runs are compared whole, trial by trial — leave ${named.length === 1 ? "it" : "them"} out: compare ${runA} ${runB}${args.mode ? ` --mode ${args.mode}` : ""}`);
+      // A run that was cut (a cost cap, a time box, an outage) and then filled has its pairs in two files:
+      // read as the one measurement they are with --with-fills, and said where they are not.
+      const load = async (id, beside) => {
+        const { merged, shown } = await loadForReading(id, { withFills: !!args.withFills });
+        const own = merged.filledFrom.includes(beside); // a run set against its own fill: read together, the fill's rows would be paired with themselves
+        if (own && args.withFills) die(`${beside} is a fill of ${id}, so with --with-fills they are one measurement and there is nothing to compare — leave the flag out, or name one of them with --a <client> --b <client>`);
+        if (merged.filled && !own) console.log(args.withFills
+          ? `${id} read with its fill${merged.filledFrom.length === 1 ? "" : "s"} ${merged.filledFrom.join(", ")}: ${merged.filled} trial(s) scored by ${merged.filledFrom.length === 1 ? "it" : "them"}`
+          : `${id} is compared without its fill${merged.filledFrom.length === 1 ? "" : "s"} ${merged.filledFrom.join(", ")}: ${merged.filled} trial(s) more are scored there — read them together with --with-fills`);
+        return shown;
+      };
+      const A = await load(runA, runB);
       let rowsA, rowsB, labelA, labelB;
       // Gauge runs: each side's readings, family by family, and whether their trials are of the same instances.
       let ladders = null, apart = false;
@@ -621,7 +637,7 @@ async function main() {
         rowsA = theirs.rows; rowsB = A.rows; labelA = `${parent} · ${A.gauge.mode} · the newest finished gauge of each family`; labelB = about(A);
         apart = !rowsA.length;
       } else if (runB) {
-        const B = loadRun(runB); if (!B) { console.error(`unknown run ${runB}`); process.exit(1); }
+        const B = await load(runB, runA);
         if (A.gauge && B.gauge) {
           ladders = [sideOf(A), sideOf(B)];
           apart = A.gauge.instanceSeed !== B.gauge.instanceSeed;
@@ -644,15 +660,8 @@ async function main() {
         console.log(`A = ${labelA}\nB = ${labelB}\n\n${describeLadders(ladderTable([{ name: "A", readings: ladders[0] }, { name: "B", readings: ladders[1] }]), { beside: true })}\n`);
         if (apart) { console.log("no paired trials: the two sides were gauged on different instances, so no trial of one is a trial of the other — the readings above are the comparison"); break; }
       }
-      const c = compareRows(rowsA, rowsB, { mode: args.mode ?? null });
-      // An error row is no answer: a pair with one on either side is set aside and counted, never a discordant pair.
-      const aside = describeSetAside(c);
-      console.log(`${ladders ? "" : `A = ${labelA}\nB = ${labelB}\n`}${c.pairs} paired trials${args.mode ? ` in ${args.mode}` : ""} (${c.unpairedA} A-only, ${c.unpairedB} B-only)${aside ? `\n${aside}` : ""}\n`);
-      if (!c.pairs) { console.log(c.setAside ? "nothing pairs — every trial both sides ran is an error row on one of them" : `nothing pairs — a pair needs the same task, mode and trial index on both sides${args.mode ? "" : " (two runs in different modes share none)"}`); break; }
-      const wTask = Math.max(12, ...Object.keys(c.byTask).map((t) => t.length));
-      console.log(`${"task".padEnd(wTask)} ${"A".padEnd(7)} ${"B".padEnd(7)} both  A-only  B-only  neither  McNemar`);
-      for (const [task, d] of Object.entries(c.byTask)) console.log(`${task.padEnd(wTask)} ${(d.aPct.toFixed(0) + "%").padEnd(7)} ${(d.bPct.toFixed(0) + "%").padEnd(7)} ${String(d.both).padStart(4)}  ${String(d.onlyBase).padStart(6)}  ${String(d.onlyTreat).padStart(6)}  ${String(d.neither).padStart(7)}  p=${d.pValue.toFixed(3)}${d.significant ? " *" : ""}`);
-      if (c.overall) console.log(`\noverall: A ${c.overall.aPct.toFixed(1)}% → B ${c.overall.bPct.toFixed(1)}% · ${describePaired(c.overall)}`);
+      const c = compareRows(rowsA, rowsB, { mode: args.mode ?? null, levelsOf: levelMap([...new Set(rowsA.map((r) => r.task))]) });
+      console.log(`${ladders ? "" : `A = ${labelA}\nB = ${labelB}\n`}${comparisonText(c, { mode: args.mode ?? null })}`);
       break;
     }
 
@@ -742,9 +751,10 @@ async function main() {
         const run = loadRun(id);
         if (!run?.config) continue;
         // A gauge run is a walk, not a matrix: nothing of it is filled. One that was cut short is
-        // listed with the gauge line that walks it again.
+        // listed with the gauge line that walks it again — whatever its status: a walk the provider's
+        // filter ended is no outage, and its run is "done".
         if (run.config.gauge) {
-          if (run.status !== "done" && run.config.clients?.some((c) => clients.includes(c))) {
+          if (run.config.clients?.some((c) => clients.includes(c))) {
             // The families its walk did not end on its own rule, as the gauge itself names them.
             const unfinished = unfinishedFamilies(run);
             // Cut after its last walk had ended: every family has its reading, and nothing is left to walk.
@@ -821,13 +831,14 @@ async function main() {
       const run = loadRun(id);
       if (!run) { console.error(`unknown run: ${id}`); process.exit(1); }
       const { gatesFromArgs, gateNames, gateRun, describeRunGates } = await import("./gates.js");
+      const { trialsPerCell } = await import("./holes.js");
       const { tasks } = await import("./tasks/registry.js");
       // A task gate may name any task the run ran or the registry resolves — a level a run minted
       // (wordmath9) like a registered one; a family:level gate stays on the registered levels.
       const base = gateNames(tasks);
       const names = { ...base, tasks: [...new Set([...base.tasks, ...(run.config?.tasks ?? [])])], resolves: (name) => !!taskOrNull(name) };
       let spec;
-      try { spec = gatesFromArgs(args, names, { fallbackMinTrials: run.config?.count ?? 1 }); } catch (err) { console.error(err.message); process.exit(1); }
+      try { spec = gatesFromArgs(args, names, { fallbackMinTrials: trialsPerCell(run.config) }); } catch (err) { console.error(err.message); process.exit(1); }
       const capabilitiesOf = capabilityMap(run.config?.tasks ?? []);
       const levelsOf = levelMap(run.config?.tasks ?? []);
       // The run is judged with its fills, as the one measurement they are: the parent alone still
@@ -908,6 +919,11 @@ async function main() {
       process.exitCode = await (await import("./cli-extra.js")).laddersCommand(rest);
       break;
 
+    // Known models' rows on one instance seed, frozen into a tracked file, and a checkpoint set against them offline.
+    case "reference":
+      process.exitCode = await (await import("./reference-cli.js")).referenceCommand(rest);
+      break;
+
     // Why failed trials failed, by kind — for one run, or over every saved run of a model.
     case "failures":
       process.exitCode = await (await import("./cli-extra.js")).failuresCommand(rest);
@@ -943,7 +959,7 @@ async function main() {
       console.log("  node src/cli.js compact --older-than <days> [--yes]  # strip prompts/transcripts from old runs");
       console.log("  node src/cli.js scorecard <client> [--since D] [--svg <file>]   # capability scorecard pooled over the index; --svg writes the radar");
       console.log("  node src/cli.js scorecard --family <family> [--mode] # a lineage family's checkpoints side by side, per capability");
-      console.log("  node src/cli.js compare <run> --a <c1> --b <c2> | compare <runA> <runB>   # paired comparison (McNemar); two gauge runs: where each breaks, first");
+      console.log("  node src/cli.js compare <run> --a <c1> --b <c2> | compare <runA> <runB> [--with-fills]   # paired comparison (McNemar), a line per task and per family; two gauge runs: where each breaks, first");
       console.log("  node src/cli.js compare <gauge-run> --parent          # a checkpoint's gauge against its lineage parent's, family by family");
       console.log("  node src/cli.js models [--graph]                      # the lineage registry and what the index holds per checkpoint (--graph: as a tree with rates)");
       console.log("  node src/cli.js anchors fetch [all|gsm8k,ifeval,bfclsimple,bfclmultiple] | anchors list | anchors <client>   # public sets as anchors, next to the own tasks");
@@ -953,10 +969,12 @@ async function main() {
       console.log("  node src/cli.js variance --client <c> [--by temperature] [--over-time]   # agreement and flakiness per instance under each setting, or per run");
       console.log("  node src/cli.js regressions [--client <c>] [--json|--format md] [--out <file>] [--webhook <url>] [--fail]   # latest run vs earlier runs, and checkpoint vs parent; delivered to a file or a webhook");
       console.log("  node src/cli.js suite smoke|standard|full --clients … # preset runs for a fresh checkpoint");
+      console.log("  node src/cli.js suite focus --clients <client> [--against <client>] [--mode harness] [--trials 16] [--budget <min>] [--dry-run]   # trials where the model's gauges say it is near 50 %, with what they can show said first");
       console.log("  node src/cli.js gauge <client> [--families a,b] [--mode harness] [--trials 16] [--budget <min>] [--timeout <s>] [--max-cost <amount>] [--instance-seed N] | gauge --list   # the level where a model breaks, per family: a staircase over the family's ladder");
       console.log("  node src/cli.js ladders [<client> …] [--mode harness] [--families a,b] [--json]   # the gauged models side by side, a row per family, the others against the first");
       console.log("  node src/cli.js queue add <a bench line> | add --file jobs.txt | run [--sut [port]] | status | stop | clear | retry <id>   # jobs one at a time per endpoint; a refused run waits, a partial one gets a second pass, one cut before its first trial goes back in line");
-      console.log("  node src/cli.js card <client> [--against <client|parent>] [--mode harness] [--out card.md|card.html]   # everything the saved runs say about one model, on one page");
+      console.log("  node src/cli.js card <client> [--against <client|parent|reference:<client>>] [--mode harness] [--out card.md|card.html]   # everything the saved runs say about one model, on one page");
+      console.log("  node src/cli.js reference [freeze --clients a,b [--yes] | compare <client> [--against <model>] [--mode harness] | check]   # known models' rows on one instance seed in a tracked file (models/reference/), to set a checkpoint against without a hosted call");
       console.log("  node src/cli.js failures <run-id> [--client c] | failures --client <a,b> [--mode m] [--task t]   # why failed trials failed: delivery, value, conduct, tool, safety (infra apart)");
       console.log("      a task is a registered name or any level in a family's range: --task wordmath9,restock20,needle64k (gauge --list shows the ranges)");
       console.log("  node src/cli.js serve [--port 4000] [--host 127.0.0.1] [--open]");

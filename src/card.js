@@ -54,13 +54,14 @@ function instanceOf(r, seededOf = {}) {
 }
 
 // Two sets of rows over many runs, paired by instance: the newest scored row per instance on each side.
-function pairByInstance(a, b, { mode, seededOf = {} }) {
-  const newest = (rows) => {
+// With `apart` (a row of a, a row of b → why they are not one question, or null) the newest of a's that is one with b's.
+function pairByInstance(a, b, { mode, seededOf = {}, apart = null }) {
+  const newest = (rows, takes = () => true) => {
     const m = new Map();
-    for (const r of rows.filter((x) => !x.error && x.mode === mode).sort((x, y) => String(x.startedAt ?? "").localeCompare(String(y.startedAt ?? "")))) { const k = instanceOf(r, seededOf); if (k) m.set(k, r); }
+    for (const r of rows.filter((x) => !x.error && x.mode === mode).sort((x, y) => String(x.startedAt ?? "").localeCompare(String(y.startedAt ?? "")))) { const k = instanceOf(r, seededOf); if (k && takes(r, k)) m.set(k, r); }
     return m;
   };
-  const A = newest(a), B = newest(b);
+  const B = newest(b), A = newest(a, apart ? (r, k) => B.has(k) && !apart(r, B.get(k)) : undefined);
   return [...A].filter(([k]) => B.has(k)).map(([k, r]) => [r, B.get(k)]);
 }
 const pairedStats = (pairs) => ({ ...pairedOutcome(pairs), aPct: (100 * pairs.filter(([r]) => r.correct).length) / pairs.length, bPct: (100 * pairs.filter(([, r]) => r.correct).length) / pairs.length, bootstrap: bootstrapDelta(pairs) });
@@ -75,20 +76,22 @@ const TREATMENTS = ["abstain", "confidence", "perturb", "stress", "format", "eff
 //   the base's rows of the run it ran in, which is what `show` compares for that run; or,
 //   where that run holds none (the variant was run alone, as a replay is), the newest plain row of
 //   each of its instances in any other run (`pairByInstance`: the same seed, the same fixed trial);
-// and a treated trial with neither is left out and counted (`unpaired`). Every cell then goes to
+// and a treated trial with neither is left out and counted (`unpaired`). A plain row whose run was given
+// the variant's own effort (`--effort none` beside `@effort:none`: one request under two names) is no
+// baseline of it, and is passed over by either. Every cell then goes to
 // `summarize` as a task of its own ("<run>/<task>"), so the pairs, the pooled delta, the
 // consistency and the treatment's own counts are the runner's, formed inside a cell and never
 // across two. `runs` is how many runs the compared trials come from, `across` how many of the
 // pairs reach into another run.
-function treatmentsOf(rows, client, seededOf) {
+function treatmentsOf(rows, client, seededOf, paramsOf) {
   const scored = scoredOf(rows);
-  const plain = scored.filter((r) => r.client === client);
   const out = [];
   for (const variant of [...new Set(scored.filter((r) => r.client !== client).map((r) => r.client))]) {
     const mine = scored.filter((r) => r.client === variant);
     const kind = TREATMENTS.find((k) => mine[0][k]);
     if (!kind) continue;
     const how = mine[0][kind].how ?? "default";
+    const plain = scored.filter((r) => r.client === client && !(kind === "effort" && paramsOf[r.runId]?.effort === how));
     const cells = new Map();
     for (const r of mine) { const k = JSON.stringify([r.runId ?? "", r.task, r.mode]); if (!cells.has(k)) cells.set(k, []); cells.get(k).push(r); }
     const scoped = [], runs = new Set();
@@ -121,9 +124,11 @@ function treatmentsOf(rows, client, seededOf) {
  * task `capabilitiesOf` tags); `failureOpts(row)` gives the classifier what the registry knows
  * about a row's task; `gauges` are the client's saved gauge results, any order (`newestReadings` in
  * gauge.js picks one a family, as `cli ladders` does; a treated variant's are its own, not the
- * client's); `against` is `{ client, rows, gauges }`.
+ * client's); `paramsOf` the model's knobs each run was made with (run id → `config.modelParams`); `against` is `{ client, rows, gauges }`, and for a model read from the frozen reference
+ * rows also `frozen` (where from, in words) and `apart(mine, theirs)`, why two rows of one instance
+ * were not asked the same thing, or null: such an instance is no pair, and is counted by the reason.
  */
-export function buildCard({ client, rows = [], capabilitiesOf = {}, levelsOf = {}, seededOf = {}, coverageTasks = null, failureOpts = null, lineage = null, endpoint = null, gauges = [], against = null, mode = "harness", now = new Date() } = {}) {
+export function buildCard({ client, rows = [], capabilitiesOf = {}, levelsOf = {}, seededOf = {}, coverageTasks = null, failureOpts = null, lineage = null, endpoint = null, gauges = [], paramsOf = {}, against = null, mode = "harness", now = new Date() } = {}) {
   const base = rows.filter((r) => r.client === client);
   const s = summarize(base, { capabilitiesOf, levelsOf });
   const times = rows.map((r) => r.startedAt).filter(Boolean).sort();
@@ -173,7 +178,7 @@ export function buildCard({ client, rows = [], capabilitiesOf = {}, levelsOf = {
   });
 
   // Treatments it has met: each against the plain trials of the same instances.
-  const treatments = treatmentsOf(rows, client, seededOf);
+  const treatments = treatmentsOf(rows, client, seededOf, paramsOf);
 
   // The comparison: the same instances, both sides, per capability and overall — over the bench's
   // own tasks. The public anchors are compared apart, as they are tabled apart: their items may be
@@ -182,7 +187,10 @@ export function buildCard({ client, rows = [], capabilitiesOf = {}, levelsOf = {
   let versus = null;
   if (against?.client) {
     const theirs = (against.rows ?? []).filter((r) => r.client === against.client);
-    const every = pairByInstance(base, theirs, { mode, seededOf });
+    const every = pairByInstance(base, theirs, { mode, seededOf, apart: against.apart ?? null });
+    // Every instance both met whose rows are no pair, by the reason the newest two give.
+    const met = new Set(every.map(([, r]) => r)), otherwise = {};
+    if (against.apart) for (const [r, other] of pairByInstance(base, theirs, { mode, seededOf })) if (!met.has(other)) { const why = against.apart(r, other); otherwise[why] = (otherwise[why] ?? 0) + 1; }
     const isAnchor = ([r]) => r.source === "public" || isAnchorTask(r.task);
     const pairs = every.filter((p) => !isAnchor(p)), anchorPairs = every.filter(isAnchor);
     const byCapability = [];
@@ -198,7 +206,7 @@ export function buildCard({ client, rows = [], capabilitiesOf = {}, levelsOf = {
     const gauged = [readings, theirReadings].every((side) => Object.values(side).some((r) => r.trials));
     versus = {
       ladders: gauged ? ladderTable([{ name: against.client, readings: theirReadings }, { name: client, readings }]) : null,
-      client: against.client, noRows: !theirs.length, pairs: pairs.length, overall: pairs.length ? pairedStats(pairs) : null, byCapability, tasks: tasksOf(pairs),
+      client: against.client, frozen: against.frozen ?? null, otherwise, noRows: !theirs.length, pairs: pairs.length, overall: pairs.length ? pairedStats(pairs) : null, byCapability, tasks: tasksOf(pairs),
       anchors: anchorPairs.length ? { ...pairedStats(anchorPairs), pairs: anchorPairs.length, tasks: tasksOf(anchorPairs) } : null,
     };
   }
@@ -335,8 +343,10 @@ export function cardMarkdown(card) {
     const v = card.versus;
     const sides = (o) => `${card.client} ${pct(o.aPct)} · ${v.client} ${pct(o.bPct)} — right alone on ${o.onlyBase} against ${o.onlyTreat}, both right on ${o.both}, neither on ${o.neither} · McNemar p=${o.pValue.toFixed(3)}${o.significant ? " (significant)" : ""}${o.bootstrap ? ` · 95% band on the gap ${pp(-o.bootstrap.high)} to ${pp(-o.bootstrap.low)}` : ""}`;
     L.push(`## Against ${v.client}`, "");
+    const apart = Object.entries(v.otherwise), left = apart.reduce((n, [, k]) => n + k, 0);
+    if (v.frozen) L.push(`${v.client} is read from its frozen rows (${v.frozen}).${left ? ` ${left} instance${left === 1 ? "" : "s"} both have a row for ${left === 1 ? "is" : "are"} left out: ${apart.map(([why, k]) => `${k} ${why}`).join("; ")}.` : ""}`, "");
     if (v.noRows) L.push(`No saved row for ${v.client}: there is nothing to compare with.`, "");
-    else if (!v.pairs) L.push(`Nothing pairs${v.anchors ? " on the bench's own tasks" : ""}: the two have not met the same instances (a generated task's seed, a fixed task's trial).`, "");
+    else if (!v.pairs) L.push(`Nothing pairs${v.anchors ? " on the bench's own tasks" : ""}: ${left ? "no instance is left that both met as the same question" : "the two have not met the same instances (a generated task's seed, a fixed task's trial)"}.`, "");
     else {
       L.push(`${v.pairs} instances of the bench's own tasks both have a scored ${card.mode} row for, over ${v.tasks.length} task${v.tasks.length === 1 ? "" : "s"} (the newest row of each): ${sides(v.overall)}`, "");
       L.push(table(["capability", card.client, v.client, "only this one right", "only the other right", "pairs", "McNemar"], v.byCapability.map((c) => [c.capability, pct(c.aPct), pct(c.bPct), String(c.onlyBase ?? c.up ?? "—"), String(c.onlyTreat ?? c.down ?? "—"), String(c.pairs), c.pValue !== undefined && c.pValue !== null ? `p=${c.pValue.toFixed(3)}${c.significant ? " *" : ""}` : "—"])), "");

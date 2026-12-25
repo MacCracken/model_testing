@@ -21,6 +21,11 @@ import { MODEL_ERRORS } from "./failures.js";
 
 export const GAUGE_DEFAULTS = { up: 2, maxTrials: 16, maxReversals: 4, edge: 4 };
 
+// A prompt the provider's filter flagged says nothing of the level: it is asked this many times in all,
+// then the walk takes the level's next instance; and after so many instances in a row that were all
+// flagged, the filter is what the walk is measuring, and it ends.
+const FLAG_ASKS = 2, FLAG_INSTANCES = 3;
+
 /**
  * A transformed staircase over `ladder` (levels, ascending difficulty). After `up` passes in a row
  * at a rung it moves one rung harder; after a miss, one rung easier. It ends after `maxReversals`
@@ -30,7 +35,8 @@ export const GAUGE_DEFAULTS = { up: 2, maxTrials: 16, maxReversals: 4, edge: 4 }
  *
  * next() → { level, rung, index, visit } for the trial to run now (visit: this is the n-th trial at
  * that level; index: the instance number it runs, the visit itself unless the family says otherwise
- * through `indexFor(visit)`), or null when the walk is over; record(correct) takes its outcome.
+ * through `indexFor(visit)`), or null when the walk is over; record(correct) takes its outcome, and
+ * skip() goes on to the level's next instance without one.
  *
  * `indexFor` exists for a family whose task reads the trial index: needle picks its question kind
  * from it, so visits numbered 1, 2, 3 would ask a different kind of question each time and the walk
@@ -90,6 +96,7 @@ export function newStaircase({ ladder, start = null, up = GAUGE_DEFAULTS.up, max
       else if (bottomMisses >= edge) stopped = "floor";
       else if (trials.length >= maxTrials) stopped = "trials";
     },
+    skip() { const level = ladder[rung]; seen.set(level, (seen.get(level) ?? 0) + 1); },
     stop(why) { if (!stopped) stopped = why; },
   };
   return state;
@@ -302,6 +309,11 @@ const capText = (text, n) => { const t = String(text ?? "").replace(/\s+/g, " ")
  *                           the row is kept and tagged `gauge.lost`, the walk does not move and the
  *                           same trial is run again — three in a row end that family ("endpoint")
  *                           and mark the gauge partial;
+ *   a flagged prompt        (errorKind "flagged": the provider's filter would not have this one) is
+ *                           neither: the row is kept, tagged `gauge.flagged`, and the prompt asked
+ *                           once more; flagged again, the walk goes on with the next instance of the
+ *                           level. Three instances in a row that never got through end the walk
+ *                           ("flagged", the last on the result's `refused`); it is not partial;
  *   a refusal               (errorKind "request": the prompt does not fit the context, the route
  *                           does not take a parameter) is no outage and no better on a second
  *                           asking: the walk ends there ("refused", with the level and the reply
@@ -330,6 +342,8 @@ export async function runGauge({ client, families, mode = "harness", instanceSee
     let infra = 0;
     let lost = 0;
     let refused = null;
+    let flags = 0;          // flagged replies in a row, over the instances asked
+    let flagged = 0;
     onEvent?.({ type: "family-start", family: fam.family, ladder: fam.ladder, mode, asks: fam.asks ?? null });
     while (!stairs.done) {
       if (signal?.aborted) { stairs.stop("cancelled"); break; }
@@ -361,6 +375,16 @@ export async function runGauge({ client, families, mode = "harness", instanceSee
         stairs.stop("refused");
         break;
       }
+      if (kind === "flagged") {
+        row.gauge.flagged = true;
+        flagged++;
+        infra = 0; // the endpoint answered: the outages before it and after it are not in a row
+        const done = ++flags >= FLAG_ASKS * FLAG_INSTANCES;
+        onEvent?.({ type: "trial", family: fam.family, level: step.level, result: row, counted: false, flagged: done ? "ends" : flags % FLAG_ASKS ? "again" : "next" });
+        if (done) { refused = { level: step.level, task: task.name, error: capText(row.error, 240) }; stairs.stop("flagged"); }
+        else if (flags % FLAG_ASKS === 0) stairs.skip();
+        continue;
+      }
       if (kind && (!MODEL_ERRORS.includes(kind) || judges)) {
         // Not the model's doing: the walk does not move, and the same trial is tried again. The
         // row says so itself, so a reader of the rows can tell it from the attempt that counted.
@@ -370,14 +394,14 @@ export async function runGauge({ client, families, mode = "harness", instanceSee
         if (++infra >= 3) { stairs.stop("endpoint"); partial = true; }
         continue;
       }
-      infra = 0;
+      infra = flags = 0;
       row.gauge.counted = true;
       stairs.record(!!row.correct, missOf(row));
       onEvent?.({ type: "trial", family: fam.family, level: step.level, result: row, counted: true });
     }
     if (stairs.stopped === "cancelled" || stairs.stopped === "budget") partial = partial || stairs.stopped === "cancelled";
     const estimate = estimateOf(stairs.trials, fam.ladder);
-    byFamily[fam.family] = { family: fam.family, mode, ladder: fam.ladder, path: stairs.trials, reversals: stairs.reversals, stopped: stairs.stopped, lost, ...(fam.asks ? { asks: fam.asks } : {}), ...(refused ? { refused } : {}), ...estimate };
+    byFamily[fam.family] = { family: fam.family, mode, ladder: fam.ladder, path: stairs.trials, reversals: stairs.reversals, stopped: stairs.stopped, lost, ...(flagged ? { flagged } : {}), ...(fam.asks ? { asks: fam.asks } : {}), ...(refused ? { refused } : {}), ...estimate };
     onEvent?.({ type: "family-done", family: fam.family, result: byFamily[fam.family] });
   };
 
@@ -405,12 +429,14 @@ const fmtLevel = (v) => (v === null || v === undefined ? "—" : Number.isIntege
 
 /**
  * Why a walk ended, when that is not one of its own rules (reversals, the trial budget, an edge of
- * the ladder): "budget" (its minutes), "cost cap reached", "cancelled", "endpoint", "refused at 32000: HTTP 400 …", a missing spec.
+ * the ladder): "budget" (its minutes), "cost cap reached", "cancelled", "endpoint", "refused at 32000: HTTP 400 …",
+ * "flagged at 6 by the provider's filter, on 3 instances in a row", a missing spec.
  * Empty for a walk that ended on its own. Every surface that prints a reading prints this beside it.
  */
 export function stopNote(r) {
   if (!r?.stopped || ["reversals", "trials", "ceiling", "floor"].includes(r.stopped)) return "";
   if (r.stopped === "cost") return "cost cap reached";
+  if (r.stopped === "flagged") return `flagged${r.refused ? ` at ${fmtLevel(r.refused.level)}` : ""} by the provider's filter, on ${FLAG_INSTANCES} instances in a row`;
   return r.stopped === "refused" && r.refused ? `refused at ${fmtLevel(r.refused.level)}: ${capText(r.refused.error, 100)}` : String(r.stopped);
 }
 
@@ -515,7 +541,7 @@ export function describeGauge(gauge) {
   for (const f of fams) {
     const ladder = f.ladder.length > 6 ? `${f.ladder.slice(0, 3).join(" ")} … ${f.ladder.slice(-2).join(" ")}` : f.ladder.join(" ");
     const beside = notesBeside(f).join("; ");
-    L.push(`${f.family.padEnd(w)}  ${ladder.padEnd(20)}  ${describeEstimate(f).padEnd(wr)}  ${fmtLevel(f.cleared).padEnd(7)}  ${fmtLevel(f.failed).padEnd(6)}  ${String(f.trials).padStart(6)}  ${pathText(f)}${f.lost ? `  (${f.lost} lost to the endpoint)` : ""}${beside ? `  [${beside}]` : ""}`);
+    L.push(`${f.family.padEnd(w)}  ${ladder.padEnd(20)}  ${describeEstimate(f).padEnd(wr)}  ${fmtLevel(f.cleared).padEnd(7)}  ${fmtLevel(f.failed).padEnd(6)}  ${String(f.trials).padStart(6)}  ${pathText(f)}${f.lost ? `  (${f.lost} lost to the endpoint)` : ""}${f.flagged ? `  (${f.flagged} flagged by the provider's filter, not counted)` : ""}${beside ? `  [${beside}]` : ""}`);
   }
   L.push(...new Set(fams.flatMap(clockAdvice)));
   if (fams.some(steadyNote)) L.push(STEADY_ADVICE);
@@ -526,12 +552,13 @@ export function describeGauge(gauge) {
 
 /**
  * The families of a saved gauge whose walk a second one could finish: cut by an outage or by hand
- * ("endpoint", "cancelled"), or never started. A walk that ended on its own rule or on a refusal
+ * ("endpoint", "cancelled"), ended by the provider's filter ("flagged", which may let through tomorrow
+ * what it flagged today), or never started. A walk that ended on its own rule or on a refusal
  * would end there again, and a budget of minutes or a cost cap is a planned stop: those are read as they stand.
  */
 export function unfinishedFamilies(run) {
   const by = run?.gauge?.byFamily ?? {};
-  return (run?.config?.gauge?.families ?? Object.keys(by)).filter((f) => !by[f] || ["endpoint", "cancelled"].includes(by[f].stopped));
+  return (run?.config?.gauge?.families ?? Object.keys(by)).filter((f) => !by[f] || ["endpoint", "cancelled", "flagged"].includes(by[f].stopped));
 }
 
 /**
@@ -589,8 +616,8 @@ export function gaugeCommand(run, opts = {}) {
 /**
  * Did this walk end by itself? On one of its own rules (reversals, the trial budget, an end of the
  * ladder), or on a refusal, which a second walk would meet again. One stopped by an outage, by hand,
- * by --budget's minutes or by its cost cap says how far it had got when something else ended it, so it stands for a
- * family only where no walk of it ended by itself. A walk with no counted trial reads as nothing.
+ * by the provider's filter, by --budget's minutes or by its cost cap says how far it had got when
+ * something else ended it, so it stands for a family only where no walk of it ended by itself. A walk with no counted trial reads as nothing.
  */
 export const walkEnded = (r) => !!r?.trials && ["reversals", "trials", "ceiling", "floor", "refused"].includes(r.stopped);
 
@@ -598,8 +625,8 @@ export const walkEnded = (r) => !!r?.trials && ["reversals", "trials", "ceiling"
  * One reading a family out of many saved gauges, any order: the newest walk that ended by itself
  * (`walkEnded`), else the newest that counted a trial, else the newest there is. `gauges` are
  * `{ runId, createdAt, client, gauge, rows?, params?, limit? }` (`params` the model's knobs of that run,
- * `limit` its time limit in words where it was not the default); `client` and `mode` narrow them.
- * → { family: the reading, with runId, at, instanceSeed, params, limit }.
+ * `limit` its time limit in words where it was not the default, `limitMs` the one it recorded, if it did);
+ * `client` and `mode` narrow them. → { family: the reading, with runId, at, instanceSeed, params, limit, limitMs }.
  */
 export function newestReadings(gauges, { client = null, mode = null } = {}) {
   const rank = (r) => (walkEnded(r) ? 2 : r.trials ? 1 : 0);
@@ -609,7 +636,7 @@ export function newestReadings(gauges, { client = null, mode = null } = {}) {
     if (mode && (g.gauge?.mode ?? mode) !== mode) continue;
     for (const [family, r] of Object.entries(rereadGauge(g.gauge, g.rows ?? null)?.byFamily ?? {})) {
       if (out[family] && rank(r) < rank(out[family])) continue;
-      out[family] = { ...r, runId: g.runId ?? null, at: g.createdAt ?? null, instanceSeed: g.gauge.instanceSeed ?? null, params: g.params ?? {}, limit: g.limit ?? null };
+      out[family] = { ...r, runId: g.runId ?? null, at: g.createdAt ?? null, instanceSeed: g.gauge.instanceSeed ?? null, params: g.params ?? {}, limit: g.limit ?? null, limitMs: g.limitMs ?? null };
     }
   }
   return out;
@@ -634,7 +661,7 @@ export function shortReading(r) {
 
 // What stands beside a reading (`notesBeside`), as one letter each, and what the letters mean.
 const MARKS = {
-  c: "cut: an outage, a stop by hand, a budget, a cost cap or the like ended the walk before its own rules did, so it says how far it got",
+  c: "cut: an outage, a stop by hand, a budget, a cost cap, the provider's filter or the like ended the walk before its own rules did, so it says how far it got",
   r: "the route refused a request, and would again: the walk says how far it got",
   t: "a miss there was a timeout: the reading is of the time allowed too, not of the model alone",
   m: "a tool call there could not be read by the server: the reading is of the model's way of writing one too, not of the task alone (an older walk left it out)",

@@ -366,6 +366,37 @@ test("a rule that leaves anything unsaid is refused by name, not read as somethi
   loadPrices({ force: true });
 });
 
+test("a misspelled price field stops the table by name; a field of the owner's own is named once a file and changes nothing", (t) => {
+  const file = join(dir, "own-prices.json");
+  const before = process.env.PRICES_FILE;
+  process.env.PRICES_FILE = file;
+  const heard = [];
+  t.mock.method(console, "error", (line) => heard.push(line));
+  const load = (entry) => { writeTable({ _comment: "mine", ok: { input: 1, output: 2 }, m: entry }, file); return loadPrices({ force: true }).entries; };
+  const rates = { input: 1, output: 5 };
+  try {
+    for (const [entry, key, meant] of [
+      [{ ...rates, tier: [{ over: 100, bills: "request", input: 2, output: 6 }] }, "tier", "tiers"],
+      [{ ...rates, cachedinput: 0.1 }, "cachedinput", "cachedInput"],
+      [{ ...rates, cached_input: 0.1 }, "cached_input", "cachedInput"],
+      [{ ...rates, cachInput: 0.1 }, "cachInput", "cachedInput"],
+      [{ input: 1, ouput: 5 }, "ouput", "output"],
+      [{ ...rates, Per: 1000 }, "Per", "per"],
+      [{ ...rates, curency: "EUR" }, "curency", "currency"],
+    ]) assert.throws(() => load(entry), (err) => err.message.startsWith(`price table ${file}: m: unknown field "${key}" — did you mean "${meant}"?`), key);
+    // A rate that is not there reads as 0, and a cap would take the model for a free one.
+    assert.throws(() => load({ prompt: 1, completion: 5 }), /m: unknown field "prompt" — and no "input", which would be read as a price of 0/);
+    assert.equal(load({}).m.input, 0, "an entry with nothing in it is a free one, as it was");
+    assert.deepEqual(heard, []);
+
+    // Their own business: said once, however often the table is read, and priced as ever.
+    const own = { ...rates, region: "eu", notes: "ours", cacheWrite: 1.25, pct: 3, _tier: "flex" };
+    assert.deepEqual([load(own).m.input, load(own).m.output, load(own).m.tiers], [1, 5, null]);
+    assert.equal(heard.length, 1, heard.join("\n"));
+    assert.match(heard[0], /own-prices\.json: fields the bench does not read, taken for notes of your own: m: region, m: notes, m: cacheWrite, m: pct \(an entry has input, output, /);
+  } finally { process.env.PRICES_FILE = before; loadPrices({ force: true }); }
+});
+
 test("the shipped table: every long-prompt tier its providers' pages state", () => {
   const fixture = process.env.PRICES_FILE;
   process.env.PRICES_FILE = join(root, "models", "prices.json");

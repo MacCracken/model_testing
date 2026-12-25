@@ -122,7 +122,7 @@ test("a walk its cost cap ended is a cut one, and a reading taken under another 
     for (const r of runs) writeFileSync(join(dir, "runs", `${r.id}.json`), JSON.stringify(r));
     const say = async (...args) => { const L = []; assert.equal(await laddersCommand(args, { log: (x) => L.push(x), error: (x) => L.push(x), dir: join(dir, "runs") }), 0, L.join("\n")); return L.join("\n"); };
     const text = await say("local:a", "local:b", "local:c");
-    assert.match(text, /by a budget or by a cost cap stands only where no walk finished, marked \[c\]/);
+    assert.match(text, /by hand, by the provider's filter, by a budget or by a cost cap stands only where no walk finished, marked \[c\]/);
     assert.match(text, /clears >= 12 \[c\]/);
     assert.match(text, /^\[c\] cut: .*a cost cap/m);
     assert.deepEqual(text.split("\n").filter((l) => /time limit/.test(l)), ["local:b was gauged under a time limit of 900 s a request (default 300 s): wordmath"]);

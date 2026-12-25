@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { generate, remint, injectNote, parseDate, parseAmount, parseFields, parseItems, parseDiscrepancies, parseStatement, abstainedOn, extractTasks, plantedDocReason, NOTE } from "../src/tasks/extract.js";
 import { goalPrompt } from "../src/harness/util.js";
 import { runTrial } from "../src/runner.js";
+import { printOf } from "../src/asked.js";
 import { withStress } from "../src/stress.js";
 import { listTasks } from "../src/tasks/registry.js";
 
@@ -226,7 +227,7 @@ test("a trial in every mode: inline documents in the free-form modes, fetched th
           assert.equal(store.get(doc.id), doc.text, "the document was posted to the server");
         }
         assert.ok(!JSON.stringify(r.ctx).includes(seen.ctx.docs[0].text.slice(0, 80)), "the record keeps no document text");
-        assert.deepEqual(r.ctx.docs.map((d) => Object.keys(d).sort()), seen.ctx.docs.map(() => ["id", "name"]));
+        assert.deepEqual(r.ctx.docs, seen.ctx.docs.map(({ text, ...d }) => ({ ...d, print: printOf(text) })), "but a print of each, to tell another layout by");
         assert.deepEqual(remint(r.ctx).docs.map((d) => d.text), seen.ctx.docs.map((d) => d.text), "the seed re-mints the documents");
         assert.deepEqual(r.ground, { truth: seen.ctx.truth, stress: null });
         if (!inlineMode) { assert.equal(r.toolUseOk, true, r.toolUseReason); assert.deepEqual(seen.tools, task.level === 1 ? ["get_document"] : ["get_document", "calc"]); }

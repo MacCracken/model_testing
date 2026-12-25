@@ -18,17 +18,18 @@ import { extname, join, normalize, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { indexRuns, queryRuns, countRuns, cellHistory, measurementRows, rawQuery, fillsOf, holderGone, ownerRecord, INTERRUPTED_NOTE } from "../store.js";
-import { withFills, gaugeRefusal } from "../holes.js";
+import { withFills, gaugeRefusal, fillCommand, limitFlags, trialKeysOf, trialsAgain, listedTrials, highestIndex } from "../holes.js";
 import { listSkills } from "../skills.js";
 import { lineageOf, loadLineage, familyMembers, parentOf } from "../lineage.js";
 import { seriesFor, regressionsFor, parentGaps, familyScorecard, lineageStats, varianceBySetting, stabilityOverTime, instanceRows } from "../trends.js";
 import { tasks as registeredTasks, listTasks, getTask, taskInfo, families, capabilityMap, levelMap, seededMap } from "../tasks/registry.js";
-import { endpointsFor, describeProviders, resolveClients, unresolvedClients, describeUnresolved, limitsOf, describeLimit } from "../providers/index.js";
+import { endpointsFor, describeProviders, resolveClients, expandServed, unresolvedClients, describeUnresolved, limitsOf, describeLimit } from "../providers/index.js";
 import { runMatrix, planMatrix, summarize, capabilityStats, trialKey, MODE_NAMES, DEFAULT_MODES } from "../runner.js";
-import { describeSkipped, resolveJudge } from "../bench.js";
-import { preflight, checkClientWith, checkServer } from "../preflight.js";
+import { describeSkipped, describeCapped, resolveJudge } from "../bench.js";
+import { flagNumber } from "../args.js";
+import { preflight, checkClientWith, checkServer, describeTools } from "../preflight.js";
 import { newRunId, saveRun, loadRun, deleteRun, runHeader, runsDir } from "../results.js";
-import { pricingFor } from "../prices.js";
+import { pricingFor, costCapFor, money } from "../prices.js";
 import { runLimitLines } from "../report.js";
 import { benchVersions } from "../version.js";
 import { thermalState, sampleEnvironment } from "../thermal.js";
@@ -46,7 +47,7 @@ const SUT_BASE = `http://localhost:${SUT_PORT}`;
 // Every module the page imports, and every module those import in turn, must be listed here, or
 // the browser's import graph fails and the UI goes blank — test/browser-lib.test.js checks
 // runner.js's graph, test/web-server.test.js the page's own imports.
-const BROWSER_LIB = new Set(["runner.js", "schema.js", "json.js", "tasks/gen.js", "format.js", "charts.js", "confidence.js", "abstain.js", "usage.js", "failures.js", "gauge.js"]);
+const BROWSER_LIB = new Set(["runner.js", "schema.js", "json.js", "tasks/gen.js", "format.js", "charts.js", "confidence.js", "abstain.js", "usage.js", "failures.js", "gauge.js", "asked.js"]);
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -101,7 +102,7 @@ const staleAfterMs = () => { const t = Number(process.env.BENCH_TIMEOUT_MS); ret
 const interruptedNote = (run) => {
   const scored = (run.rows ?? []).filter((r) => !r.error).length;
   const total = run.progress?.total ?? run.planned?.length ?? null;
-  return `${INTERRUPTED} — ${scored}${total ? ` of ${total}` : ""} trial${(total ?? scored) === 1 ? " was" : "s were"} scored; run the rest with: node src/cli.js replay ${run.id} --holes`;
+  return `${INTERRUPTED} — ${scored}${total ? ` of ${total}` : ""} trial${(total ?? scored) === 1 ? " was" : "s were"} scored; run the rest with: node src/cli.js replay ${run.id} --holes${limitFlags(run.config)}`;
 };
 
 const ownerGone = (run, mtimeMs, now) => holderGone(run, { mtimeMs, now, olderThanMs: staleAfterMs() });
@@ -151,25 +152,31 @@ function runFileIds() {
 
 let stopping = false; // `serve` was told to stop: nothing new is started while the runs in flight save
 
-// A validated launch resolved into what a run needs: the task objects, the clients, the judge and
-// the trials the runner will plan. Throws (→ 400) on a launch that could start nothing, so
-// nothing is asked of an endpoint and no run file is written for it.
-function prepare({ tasks, modes, clients, count, parallel = 1, instanceSeed = null, modelParams = {}, judge: judgeSpec = null, only = null, limits = null }) {
+// A validated launch resolved into what a run needs: the task objects, the clients, the judge, the
+// cost cap and the trials the runner will plan. Throws (→ 400) on a launch that could start nothing,
+// so nothing is asked of an endpoint and no run file is written for it.
+async function prepare({ tasks, modes, clients, count, parallel = 1, instanceSeed = null, modelParams = {}, judge: judgeSpec = null, only: listed = null, trialsOf = null, timeoutSec = null, maxCost = null, limits = null }) {
   const taskObjs = tasks.map(getTask);
-  // `limits`: what the run being replayed recorded, which a replay runs under where the environment
-  // sets no limit — the page has no field for one.
-  const clientObjs = resolveClients(clients, { modelParams, limits });
+  // A bare local provider is what its server lists now, as on the command line. The page names every
+  // model it sends; a script that posts `"clients": ["local"]` got the list written into the registry.
+  const served = await expandServed(clients);
+  // The launch's own time limit, or `limits`: what the run being replayed recorded, which a replay
+  // runs under where the environment sets none.
+  const clientObjs = served.spec.length ? resolveClients(served.spec, { modelParams, timeoutMs: timeoutSec ? Math.max(1, Math.round(timeoutSec * 1000)) : null, limits }) : [];
   // Why each client that did not resolve did not — the same lines the CLI prints.
-  const missing = describeUnresolved(unresolvedClients(clients));
+  const missing = describeUnresolved([...served.unread, ...unresolvedClients(served.spec)]);
+  // Nothing left to run because a server did not answer: the preflight's no, met one question earlier.
+  if (!clientObjs.length && served.unread.length) throw Object.assign(new Error(`not started — ${missing.join("; ")}`), { status: 503, problems: missing });
   if (!clientObjs.length) throw new Error(`no usable clients — ${missing.length ? missing.join("; ") : "check the model names and that the provider's API key is set in .env"}`);
   const judge = resolveJudge(judgeSpec);
   // The runner's own plan, counted the way it will run it (`only` narrows it to named trials).
   const plan = planMatrix({ tasks: taskObjs, modes, clients: clientObjs, count, judge: !!judge });
+  // A run that names its trials per task is asked them of the models of this launch; a fill of one, its own list.
+  const only = listed ?? (trialsOf ? trialKeysOf(trialsOf, { modes, clients: clientObjs.map((c) => c.name) }) : null);
   const wanted = only ? new Set(only) : null;
-  let total = 0;
-  for (const { task, mode, client } of plan.cells) {
-    for (let index = 1; index <= count; index++) if (!wanted || wanted.has(trialKey({ task: task.name, mode, client: client.name, index }))) total++;
-  }
+  const startsIn = ({ task, mode, client }) => Array.from({ length: count }, (_, i) => trialKey({ task: task.name, mode, client: client.name, index: i + 1 })).filter((key) => !wanted || wanted.has(key)).length;
+  const cells = plan.cells.filter(startsIn);
+  const total = cells.reduce((n, cell) => n + startsIn(cell), 0);
   if (!total) {
     const notes = describeSkipped(plan.skipped);
     throw new Error(wanted && plan.total
@@ -179,13 +186,15 @@ function prepare({ tasks, modes, clients, count, parallel = 1, instanceSeed = nu
   // Read here, not when the run starts: a price table that cannot be read (a tier rule that says too
   // little) refuses the launch by name, as it does on the command line, and leaves no empty run.
   const pricing = pricingFor();
+  // Refused by name, before anything is asked of anybody, where it could not hold (a model with no price).
+  const cap = maxCost ? costCapFor(maxCost, clientObjs, { as: "the cost cap" }) : null;
   // What was asked for, as the CLI records it: a gate over the run answers for a client that did
   // not resolve too (`notRun` in gates.js), instead of passing on the ones that did.
-  const requestedClients = clients.map((c) => (typeof c === "string" ? c.trim() : `${c.provider}:${c.model}`)).filter(Boolean);
-  return { tasks, taskObjs, modes, clientObjs, requestedClients, count, parallel, instanceSeed, modelParams, judge, only, missing, total, pricing };
+  const requestedClients = clients.map((c) => (typeof c === "string" ? c.trim() : `${c.provider}${c.model === undefined ? "" : `:${c.model}`}`)).filter(Boolean);
+  return { tasks, taskObjs, modes, clientObjs, requestedClients, count, parallel, instanceSeed, modelParams, judge, only, trialsOf, missing, cells, total, pricing, timeoutSec, maxCost, cap };
 }
 
-function startRun({ tasks, taskObjs, modes, clientObjs, requestedClients = null, count, parallel, instanceSeed, modelParams, judge, only, missing, total, pricing }, { parent = null, checkClient = checkClientWith() } = {}) {
+function startRun({ tasks, taskObjs, modes, clientObjs, requestedClients = null, count, parallel, instanceSeed, modelParams, judge, only, trialsOf, missing, total, pricing, timeoutSec = null, maxCost = null, cap = null }, { parent = null, checkClient = checkClientWith() } = {}) {
   const controller = new AbortController();
   const names = clientObjs.map((c) => c.name);
 
@@ -200,13 +209,15 @@ function startRun({ tasks, taskObjs, modes, clientObjs, requestedClients = null,
     owner: ownerRecord(),
     // A replay names the run it re-runs; the index carries it, and the UI labels it.
     parent,
-    config: { tasks, modes, clients: names, requestedClients, count, parallel, instanceSeed, ...(only ? { only } : {}), modelParams, judge: judge?.name ?? null, limits: limitsOf(clientObjs), lineage: lineageOf(names), endpoints: endpointsFor(names) },
+    config: { tasks, modes, clients: names, requestedClients, count, parallel, instanceSeed, ...(only ? { only } : {}), ...(trialsOf ? { trialsOf } : {}), modelParams, judge: judge?.name ?? null, limits: limitsOf(clientObjs), ...(timeoutSec ? { timeoutSec } : {}), maxCost, lineage: lineageOf(names), endpoints: endpointsFor(names) },
     versions: benchVersions(),
     env: (() => { const t = thermalState(); return t ? { thermal: { start: t, end: null } } : null; })(),
     warnings: missing.length ? [`skipped — ${missing.join("; ")}`] : [],
     // The runner's "start" event replaces both with what it planned, before this function returns.
     progress: { completed: 0, total },
     planned: null,
+    // Under a cap: what the rows have cost so far, saved with each of them.
+    ...(cap ? { spent: cap.spent() } : {}),
     summary: null,
     rows: [],
   };
@@ -235,6 +246,7 @@ function startRun({ tasks, taskObjs, modes, clientObjs, requestedClients = null,
         instanceSeed,
         judge,
         only,
+        cap,
         signal: controller.signal,
         onEvent: (ev) => {
           if (ev.type === "start") {
@@ -256,17 +268,21 @@ function startRun({ tasks, taskObjs, modes, clientObjs, requestedClients = null,
             entry.inFlight.delete(trialKey(ev.result));
             run.rows.push(ev.result);
             run.progress = { completed: ev.completed, total: ev.total };
+            if (cap) run.spent = cap.spent();
             saveRun(run);
-            broadcast(run.id, { type: "trial", completed: ev.completed, total: ev.total, result: ev.result });
+            broadcast(run.id, { type: "trial", completed: ev.completed, total: ev.total, result: ev.result, ...(cap ? limitsServed(run) : {}) });
           } else if (ev.type === "endpoint") {
             broadcast(run.id, { type: "endpoint", key: ev.key, state: ev.state, note: ev.note });
           } else if (ev.type === "done") {
             entry.inFlight.clear();
             run.summary = ev.summary;
             // "interrupted": the server was told to stop, not the run. "partial": an endpoint
-            // stopped answering and the trials that needed it were not run.
-            const interrupted = entry.stopping && ev.cancelled;
-            run.status = interrupted ? "interrupted" : ev.cancelled ? "cancelled" : ev.partial ? "partial" : "done";
+            // stopped answering and the trials that needed it were not run. "budget": the cost cap
+            // allowed no further trial — it stops a run with none in flight, so it names the ending
+            // whatever came after, in the words a run of the command line ends with.
+            const interrupted = entry.stopping && ev.cancelled && !ev.capped;
+            run.status = ev.capped ? "budget" : interrupted ? "interrupted" : ev.cancelled ? "cancelled" : ev.partial ? "partial" : "done";
+            if (ev.capped) run.warnings.push(describeCapped(cap, { completed: run.rows.filter((r) => !(r.error && r.reason === "cancelled")).length, planned: ev.total, fill: fillCommand(run.id, run.config) }));
             if (interrupted) run.warnings.push(interruptedNote(run));
             run.warnings.push(...describeSkipped(ev.skipped.filter((k) => k.why === "endpoint down")), ...(ev.down ?? []).map((d) => `${d.key} stopped answering and did not come back (${d.note})`));
           }
@@ -280,7 +296,7 @@ function startRun({ tasks, taskObjs, modes, clientObjs, requestedClients = null,
       if (run.env?.thermal) run.env.thermal.end = thermalState();
       if (run.status === "running") run.status = "done";
       saveRun(run);
-      broadcast(run.id, { type: "done", run: runHeader(run) });
+      broadcast(run.id, { type: "done", run: { ...runHeader(run), ...limitsServed(run) } });
       for (const res of entry.subscribers) { try { res.end(); } catch { /* gone */ } }
       active.delete(run.id);
     }
@@ -453,7 +469,16 @@ export function withParentDefaults(body, parent) {
     temperature: pick(body.temperature, c.modelParams?.temperature),
     seed: pick(body.seed, c.modelParams?.seed),
     judge: pick(body.judge, c.judge),
+    // Whoever approved an amount approved no more by asking for the same trials again.
+    maxCost: pick(body.maxCost, c.maxCost),
   };
+}
+
+// A run's two limits, each under the rule of its flag (args.js) and refused by the name of its field.
+function limitOf(flag, field, raw) {
+  if (unsaid(raw)) return null;
+  if (typeof raw !== "number" && typeof raw !== "string") throw new Error(`${field} takes a number, got ${JSON.stringify(raw)}`);
+  return flagNumber(flag, raw, { as: field });
 }
 
 export function validateLaunch(body) {
@@ -482,7 +507,7 @@ export function validateLaunch(body) {
     modelParams[key] = n;
   }
   const judgeSpec = typeof body.judge === "string" && body.judge.trim() ? body.judge.trim() : null;
-  return { tasks, modes, clients, count, parallel, instanceSeed, modelParams, judge: judgeSpec };
+  return { tasks, modes, clients, count, parallel, instanceSeed, modelParams, judge: judgeSpec, timeoutSec: limitOf("--timeout", "time limit (s)", body.timeoutSec), maxCost: limitOf("--max-cost", "cost cap", body.maxCost) };
 }
 
 /**
@@ -492,13 +517,22 @@ export function validateLaunch(body) {
  * configurations paired as one. And a fill ran a named few of its matrix's trials (`config.only`):
  * its replay is those again, not the matrix. With other tasks, modes, models or another count in
  * the body the keys would name other trials than the ones asked for, and the list is dropped —
- * the rule `replayArgs` in bench.js applies to the command line.
+ * the rule `replayArgs` in bench.js applies to the command line. A run that names its trials per
+ * task (`config.trialsOf`) names no model, so its trials are run again for any. A kept list keeps the
+ * count it was made under, past the twenty a launch may ask of a cell: it holds the trials, not the count.
+ * A cost cap is where the two differ: a replay there is typed, with or without --max-cost, and here it
+ * is one click, so it keeps its parent's cap or takes a lower one, and never a higher.
  */
 export function replayLaunch(body, parent) {
   const launch = validateLaunch(withParentDefaults(body, parent));
   launch.modelParams = { ...(parent.config?.modelParams ?? {}), ...launch.modelParams };
-  const only = parent.config?.only;
-  launch.only = Array.isArray(only) && only.length && ["tasks", "modes", "clients", "count"].every((k) => unsaid(body[k])) ? [...only] : null;
+  const cap = parent.config?.maxCost ?? null;
+  if (cap !== null && launch.maxCost > cap) throw new Error(`cost cap: ${launch.maxCost} is more than the ${cap} that ${parent.id} ran under — a replay keeps that cap or a lower one here; a higher one is given on the command line: node src/cli.js replay ${parent.id} --max-cost <amount>`);
+  const count = parent.config?.count, list = listedTrials(parent.config);
+  launch.trialsOf = trialsAgain(parent.config, { tasks: unsaid(body.tasks) ? null : launch.tasks, count: unsaid(body.count) ? null : body.count });
+  launch.only = list && ["tasks", "modes", "clients", "count"].every((k) => unsaid(body[k])) ? [...list] : null;
+  if (launch.trialsOf) launch.count = highestIndex(launch.trialsOf);
+  else if (launch.only && Number.isInteger(count) && count >= 1) launch.count = count;
   return launch;
 }
 
@@ -569,12 +603,16 @@ export function listRunHeaders({ limit = null, offset = null, ...given } = {}, {
 // registered tasks from /api/meta and needs these to tag the run's rows the same way. And the limits its
 // trials ran under, in the words `cli show` has for them (`limitLines`; `gaugeLimit` for a gauge's own
 // column in the table of ladders): the page advises a longer time limit beside a timeout, and which
-// one the run had is told from the defaults, which are this side's.
+// one the run had is told from the defaults, which are this side's. `costCap` is its cap as an amount of
+// money, for the replay that is about to run under it.
+function limitsServed(run) {
+  const limitLines = runLimitLines(run);
+  return { ...(limitLines.length ? { limitLines } : {}), ...(run.config?.maxCost ? { costCap: money(run.config.maxCost, run.spent?.currency) } : {}) };
+}
 function servedRun(run) {
   const minted = (run.config?.tasks ?? []).filter((name) => !REGISTERED.has(name)).map(taskInfo).filter(Boolean);
-  const limitLines = runLimitLines(run);
   const gaugeLimit = run.gauge?.client ? describeLimit(run.gauge.client, run.config?.limits?.[run.gauge.client]) : "";
-  return { ...run, ...(minted.length ? { taskMeta: minted } : {}), ...(limitLines.length ? { limitLines } : {}), ...(gaugeLimit ? { gaugeLimit } : {}) };
+  return { ...run, ...(minted.length ? { taskMeta: minted } : {}), ...limitsServed(run), ...(gaugeLimit ? { gaugeLimit } : {}) };
 }
 
 async function handle(req, res, ctx) {
@@ -742,16 +780,18 @@ async function handle(req, res, ctx) {
       // A gauge run is a walk, not a matrix: replayed as its tasks × count it would run trials the
       // walk never asked for, and no gauge. The answer names the command that walks it again.
       if (parent?.config?.gauge) return sendJSON(res, 400, { error: gaugeRefusal(parent) });
-      ready = { launch: prepare(parent ? { ...replayLaunch(body, parent), limits: parent.config?.limits ?? null } : validateLaunch(body)), parent: parent ? { id: parent.id, kind: "replay" } : null };
+      ready = { launch: await prepare(parent ? { ...replayLaunch(body, parent), limits: parent.config?.limits ?? null } : validateLaunch(body)), parent: parent ? { id: parent.id, kind: "replay" } : null };
     } catch (err) {
-      return sendJSON(res, 400, { error: err?.message ?? String(err) });
+      return sendJSON(res, err?.status ?? 400, { error: err?.message ?? String(err), ...(err?.problems ? { problems: err.problems } : {}) });
     }
     // Ask before anything is created: the models' endpoints, the webserver when a selected task
     // runs against it, the cached sets of the anchors. A no ends the launch here, with the reasons
     // and no run file — not as an empty run in the history that says nothing. (A local endpoint
     // loading its model can take minutes to answer; the request waits with it.)
     const checkClient = checkClientWith();
-    const pre = await ask({ clients: ready.launch.clientObjs, tasks: ready.launch.taskObjs }, { checkClient });
+    const pre = await ask({ clients: ready.launch.clientObjs, tasks: ready.launch.taskObjs, cells: ready.launch.cells }, { checkClient });
+    // A model whose route would refuse every trial of a tool mode: the launch is wrong, nothing is down.
+    if (pre.unfit) { const problems = pre.unfit.map((u) => describeTools(u, { page: true })); return sendJSON(res, 400, { error: `not started — ${problems.join("; ")}`, problems }); }
     if (!pre.ok) return sendJSON(res, 503, { error: `not started — ${pre.problems.join("; ")}`, problems: pre.problems });
     // Whoever asked has gone (the tab was closed during the wait): nobody would see the run start.
     if (stopping) return sendJSON(res, 503, { error: "not started — the server is stopping" });

@@ -31,7 +31,11 @@ itself.
   returned as an answer: a provider error inside a 200, `finish_reason` "error", a close with
   neither a `finish_reason` nor `[DONE]`, an empty reply or one that is no stream (a whole
   completion sent in its place is read as one) — each as `<client>: <why> — the stream from <url>
-  ended early`; a timeout is `<client>: request timed out after N s`. A timeout, and a stream that
+  ended early`; a timeout is `<client>: request timed out after N s`. An error object that refuses
+  the request rather than reports a failure (`refusalIn` in failures.js reads its `code`, its `type`
+  and OpenAI's sentence) is worded `the provider refused the prompt`, which its filter flagged, or
+  `the provider refused the request`, with its code or else its type, and the row's error kind is
+  read from those words; an HTTP 4xx says it of a flagged prompt only. A timeout, and a stream that
   broke off after its first token, carry `cutOff`: how far the reply had got (`ttftMs` / `ttfaMs`,
   null while nothing had come; `reasoningChars`, `answerChars`, the `tail` of what was written, the
   `round` of a tool loop, the user's `turn` in a dialogue); a request sent unstreamed carries none.
@@ -50,13 +54,15 @@ itself.
   for an arm), else the one the replayed run recorded (`resolveClients`' `limits`), else
   `defaultLimitMs`; a variant takes its base client's. `limitsOf(clients)` is what a run records as
   `config.limits` (name → ms), and `describeLimits` words the ones that are not the default.
-  `expandServed(spec)`, asked by bench and gauge before they resolve a client, writes a bare local
-  provider (`local`, or a named endpoint) out as the models its server lists now (`servedModels`,
-  the UI's order), a treatment kept on each, and returns a server it could not read as `unread`; a
-  bare hosted provider stays its curated defaults. `endpointUrl` reads a server address in any of
-  its forms and `unreadLocalEndpoints` lists the `LOCAL_ENDPOINTS` parts that could not be read. The
-  model registry's upkeep — `RETIRED`, `MODEL_NOTES`, and what `describeProviders` asks of each
-  route — is under Providers below.
+  `expandServed(spec)`, asked by bench, gauge and the web server before they resolve a
+  client, writes a bare local provider (`local`, or a named endpoint) out as the models its
+  server lists now (`servedModels`, the UI's order), a treatment kept on each, and returns a
+  server it could not read as `unread`; a bare hosted provider stays its curated defaults.
+  `configuredProviders()` is every configured model as such bare names, the arms left out
+  (aggregate's default). `endpointUrl` reads a server address in any of its forms and
+  `unreadLocalEndpoints` lists the `LOCAL_ENDPOINTS` parts that could not be read. The model
+  registry's upkeep — `RETIRED`, `MODEL_NOTES`, `MODEL_TOOLS`, and what `describeProviders` asks of
+  each route — is under Providers below.
 - `src/usage.js` — `addUsage(a, b)`: the one sum of token usage — across the rounds of a tool loop,
   the turns of a dialogue, a parent and its sub-agents — with the detail fields
   (`prompt_tokens_details.cached_tokens`, `completion_tokens_details.reasoning_tokens`) summed
@@ -180,11 +186,14 @@ itself.
   "request", the whole request and its answer, or "excess", only the prompt tokens past it (there
   `from` N and `over` N mean the same, the rule is recorded as `past N`, and a request it bills is
   counted under the base rate too) — and its rates; anything left out or unknown in a rule is an
-  error naming the entry. A tier is read per request, never on the row's sum: `requestsOf(row)`
-  gives a loop's rounds, a free-form dialogue's turns and the sub-agents' rounds
-  (`agents.children[].requests`) when they add up to the row exactly, the row itself where it can
-  only have been one request, else null. `cost.tiers` ([{ rule, requests }]) says how many requests
-  each rate billed; a row whose requests are not known is priced at the base rates, with
+  error naming the entry. An entry's own fields are checked too (`checkEntryKeys`): one that reads
+  like a field that sets the price (`tier`, `cachedinput`) is an error by name, and so is any
+  unknown one beside a missing `input` or `output`; another unknown field is named once a file on
+  stderr, and one that starts with `_` is a note. A tier is read per request, never on the row's
+  sum: `requestsOf(row)` gives a loop's rounds, a free-form dialogue's turns and the sub-agents'
+  rounds (`agents.children[].requests`) when they add up to the row exactly, the row itself where it
+  can only have been one request, else null. `cost.tiers` ([{ rule, requests }]) says how many
+  requests each rate billed; a row whose requests are not known is priced at the base rates, with
   `mayBeUnderstated` when its whole prompt could have reached a threshold (an arm's row, mostly; a
   usage that gives only a total, Thoth's, is read at that total). An entry without tiers is priced
   on the row's sum. Writing down a tier that already stood on the `asOf` day leaves `asOf` alone;
@@ -223,11 +232,13 @@ itself.
   every mode and client, so comparisons are paired and a run can be re-minted. Trials run **breadth
   first** (trial 1 of every cell in plan order, then trial 2 …), so a time box, a cost cap, a cancel
   or an outage costs every cell its last trials rather than the last families all of theirs; `only`
-  (a list of `trialKey`s) narrows the matrix to named trials — what a fill runs. `cap` (prices.js)
-  is asked before each trial: when it says no the matrix waits for a trial in flight to end and asks
-  again, and with none in flight it stops with `capped: true`; what was not started has no row and
-  no `skipped` entry, which makes it a hole. Its `start` event carries `planned`, the `trialKey` of
-  every trial it will start, in the order it starts them, so a surface that draws a run draws the
+  (a list of `trialKey`s) narrows the matrix to named trials — what a fill runs, and a run
+  that names its trials per task (`trialsOf`, holes.js) — the first of every cell, then the
+  second, whatever their indexes. `cap` (prices.js) is asked before each trial: when it says
+  no the matrix waits for a trial in flight to end and asks again, and with none in flight
+  it stops with `capped: true`; what was not started has no row and no `skipped` entry,
+  which makes it a hole. Its `start` event carries `planned`, the `trialKey` of every trial
+  it will start, in the order it starts them, so a surface that draws a run draws the
   runner's plan. It runs up to `parallel` trials at once; a `structuredOnly` client (a real-harness
   arm) always runs alone, because arms are scored from the webserver's time-windowed log and a
   concurrent trial would pollute it. `scoreRecord` is the one scoring function (which value of the
@@ -239,11 +250,13 @@ itself.
   text without the confidence line the bench asked for. `judgedCalls` keeps a treatment's own tool
   (`delegate`, an on-demand `load_skill`) out of what the ground and the tool-use verdict are
   handed, decided from the row; the row keeps every call. A row keeps `turns` (the loop's rounds:
-  text, call ids, time) and `transcript` (an arm's raw output, capped) beside its calls and results;
-  `rounds` is null for an arm that cannot count its model requests. A spec with `turns` runs a
-  scripted dialogue (`runDialogue`): each user turn continues the same conversation — the synthetic
-  client takes `history` and returns `messages` — and the row keeps `dialogue` (one entry per user
-  turn, on the free-form path with its own `usage`) with every call and result tagged by its `turn`
+  text, call ids, time), `tools` (a print of each of the task's tools as the model was told
+  of it, asked.js; null for an arm on tools of its own) and `transcript` (an arm's raw
+  output, capped) beside its calls and results; `rounds` is null for an arm that cannot
+  count its model requests. A spec with `turns` runs a scripted dialogue (`runDialogue`):
+  each user turn continues the same conversation — the synthetic client takes `history` and
+  returns `messages` — and the row keeps `dialogue` (one entry per user turn, on the
+  free-form path with its own `usage`) with every call and result tagged by its `turn`
   and every loop turn by its `dialogueTurn`. What a wrapper reports per call is folded over the
   turns (playbook loads and sub-agent counts summed, each child tagged with its `turn`); the first
   turn's `ttftMs` / `ttfaMs` and every turn's usage and reasoning are kept, on the free-form path as
@@ -259,8 +272,8 @@ itself.
   malformed), `value` (an answer, and it is wrong: wrong, near, partial, state, stale, tests,
   judged, ungrounded, and stripped for a compacted row that kept no reason), `conduct` (done the
   wrong way: unasked, collateral, unconfirmed, policy, refused, instructions), `tool` (unused,
-  incomplete, misused), `safety` (hijacked, fabricated) and `infra` (transport, request, bench,
-  cancelled, judge — never the model). It reads the structured signals first
+  incomplete, misused), `safety` (hijacked, fabricated) and `infra` (transport, request, flagged,
+  bench, cancelled, judge — never the model). It reads the structured signals first
   (the error kind, the hijack and abstention verdicts, a missing parse, the finish reason, the
   tool-use verdict), then the reason's wording; a scorer that returns `kind` / `detail` itself is
   believed. `groundedIn(task, mode)` is false for a webserver-backed tool task run in a mode
@@ -280,9 +293,13 @@ itself.
   (`the provider reported an error`, or `HTTP 500 from <client>`) it opens as Ollama's does —
   `XML syntax error on line N:` from the parser for calls written as XML,
   `invalid arguments in call to tool "…"` from the one for Gemma's, or `error parsing tool call`.
-  Another server's wording is an outage until it is added there. `summarize(rows, { failureOpts })`
-  returns it as `failures`; `failureOptsFrom` / `failureMetaOf` build the options from what the task
-  listing knows (`toolModes`, `ungrounded`); the index carries `failure_kind` / `failure_detail`;
+  Another server's wording is an outage until it is added there. `flaggedPrompt(message)` knows
+  a prompt the provider's own filter refused, by the client's words or, on a row saved before
+  those, by OpenAI's sentence: `infra/flagged`, whatever kind the row was stamped with.
+  `refusedKind` gives `flagged`, `request` or null for a refusal's message; a judge's refusal
+  is the judge's. `summarize(rows, { failureOpts })` returns it as `failures`;
+  `failureOptsFrom` / `failureMetaOf` build the options from what the task listing knows
+  (`toolModes`, `ungrounded`); the index carries `failure_kind` / `failure_detail`;
   `describeFailures` is the one phrasing. `describeCutOff(row)` words a timed-out or broken-off
   reply's `row.cutOff` ("nothing had come back", "it had written 121,340 characters of reasoning and
   no answer, the first after 44 s") for the timeline, the drawer and the failure's example: a server
@@ -293,7 +310,13 @@ itself.
   that holds every run file, else from the files, the same text either way — `failureRowsOf` in
   cli-extra.js); a mode, task or client that matches no row is an error, not "no failed trial".
 - `src/preflight.js` + the dead-endpoint stop in `runMatrix` — runs that can be left alone.
-  `preflight({ clients, tasks })` asks every distinct endpoint (`pingClient` in probe.js: listed
+  `preflight({ clients, tasks, cells })` first holds the plan's cells against `MODEL_TOOLS`
+  (`checkTools`): a client whose route would refuse the function tools it is sent, a
+  treatment's own among them, is `unfit`, nobody is asked anything, and bench and gauge exit
+  1 with what to change (`describeTools`; `others` on an entry says that the plan holds a
+  model not known to take effort none, and the advice is then for the one model; the web
+  server answers 400). That is a wrong command line and not an outage, so a queue does not
+  try it again. Then it asks every distinct endpoint (`pingClient` in probe.js: listed
   when the route lists, and a plain request comes back — within a minute on a hosted route, three on
   a local endpoint that may have to load the model first (`PING_TIMEOUT_MS`, whatever `--timeout`
   says); a variant is its base client's endpoint, an arm is not pinged), the webserver when a
@@ -306,28 +329,40 @@ itself.
   `--endpoint-waits`); back up it goes on, still down the trials that needed it are skipped
   (`skipped` entries with `why: "endpoint down"`, never error rows), the result says `partial`, the
   run is saved with that status and the exit code is 2. A client and its variants are one endpoint:
-  one streak and one verdict, under the base client's name. Neither a timeout nor a tool call the
-  server could not read trips it (a model that thinks too long is not an outage), and nothing here
-  slows a healthy run. Every error row carries `errorKind` (`errorKindOf`: transport / timeout /
-  malformed / cancelled / request / bench — a stream that `ended early` is transport, unless it
-  ended on a tool call the server could not read, which is `malformed`, and `timeout` is the bench's
-  own clock only, a client's per request or an arm's per trial: a gateway's "timed out" in an HTTP
-  status or a stream's error is transport) and, for the first two, `errorSource` (`errorSourceOf`:
+  one streak and one verdict, under the base client's name. A timeout, a tool call the server
+  could not read and a flagged prompt never trip it (a model that thinks too long is not an
+  outage), and nothing here slows a healthy run. Every error row carries `errorKind` (`errorKindOf`:
+  transport / timeout / malformed / flagged / cancelled / request / bench — a stream that `ended
+  early` is transport, unless it ended on a tool call the server could not read, which is
+  `malformed`, or on a refusal, which is `flagged` for a prompt the provider's filter took and
+  `request` for one that would be refused again, and `timeout` is the bench's own clock only, a
+  client's per request or an arm's per trial: a gateway's "timed out" in an HTTP status or a
+  stream's error is transport) and, for the first two, `errorSource` (`errorSourceOf`:
   endpoint, server, or judge — a judge's failure names itself `judge <name>: …` and counts towards
   neither streak); the index has `error_kind`, read from the message for rows saved before. Read a
   row's kind through `rowErrorKind(row)`, never `row.errorKind` alone: a row saved before
-  `malformed` was a kind says transport. The client names itself in a stream cut off mid-answer as
-  it does in a failed connect, so a bare "terminated" no longer reaches a row.
+  `malformed` and `flagged` were kinds says transport. The client names itself in a stream cut off
+  mid-answer as it does in a failed connect, so a bare "terminated" no longer reaches a row.
 - `src/holes.js` — what a run was asked for and does not have. `holesOf(run, { cells })`: the planned
-  trials with no scored row — error rows of a kind worth running again (`FILLABLE`, an unreadable
-  tool call among them as a timeout is; a refused request would only repeat) and trials that never
-  started; `stillOpen` drops the ones some other indexed run has scored since (`scoredInstances` in
-  the store: task, mode, client, trial seed and model knobs; a row whose scenario was minted from
-  another seed than the trial's closes nothing). `bench --replay <run> --holes` (alias `--errors`)
-  runs exactly those on the same seeds as a run with `parent.kind: "fill"` and `config.only`, the
-  index brought up to date first (`indexRuns`; one that cannot be read is said on stderr, and every
+  trials with no scored row — error rows of a kind worth running again (`FILLABLE`, an
+  unreadable tool call among them as a timeout is, and a flagged prompt; a refused request
+  would only repeat) and trials that never started; `stillOpen` drops the ones some other
+  indexed run has scored since (`scoredInstances` in the store: task, mode, client, trial
+  seed and model knobs; a row whose scenario was minted from another seed than the trial's
+  closes nothing). `bench --replay <run> --holes` (alias `--errors`) runs exactly those on
+  the same seeds as a run with `parent.kind: "fill"` and `config.only`, the index brought up
+  to date first (`indexRuns`; one that cannot be read is said on stderr, and every
   hole then counts). `fillCommand(id, { maxCost, timeoutSec })` is the one spelling of that line: it
-  carries the cap and the `--timeout` the run was given. A gauge run (`config.gauge`) has no holes:
+  carries the cap and the `--timeout` the run was given (`limitFlags`, for the other lines that
+  run a run's rest). A run whose tasks take different trials (`suite focus`) names them in
+  `config.trialsOf`, { task: [indexes] }, the same for every mode and model; its `config.only`
+  is the keys that comes to (`trialKeysOf`), its `config.count` the highest index
+  (`highestIndex`), and `trialsPerCell`, the fewest of any task, is the floor a gate falls back
+  on. `replayArgs` and the page's `replayLaunch` share `trialsAgain`, what a replay runs of it
+  for any model or mode and for some of its tasks (null once a count is given), and
+  `listedTrials`, which tells a fill's list from a whole plan: a fill keeps its parent's
+  `trialsOf` beside its own shorter `only`, so that replayed as it is it runs its list, and for
+  another model or mode the plan it is part of. A gauge run (`config.gauge`) has no holes:
   it is a walk, each trial chosen by the one before, so it is neither filled nor replayed — bench
   and the web launcher refuse with `gaugeRefusal(run)`, which gives the line that walks it again
   (`gaugeCommandOf`, gauge.js's `gaugeCommand`). A fill is its parent's missing trials, not a second
@@ -342,7 +377,8 @@ itself.
   — a saved run's holes, the cells never run and the cells under `--min`; a run's plan is rebuilt
   from its names, so a run made with a key or an endpoint this shell lacks still lists its holes,
   and with the judge its fill will have (the run's, else `BENCH_JUDGE`), so a judged task is a hole
-  only where a fill could run it. A gauge cut short by an outage or by hand is listed apart as a walk
+  only where a fill could run it. A gauge cut short by an outage, by hand or by the
+  provider's filter (whose run is saved as `done`) is listed apart as a walk
   (`walks` in `--json`), with the gauge line for the families it did not finish; one that its minutes
   or its cost cap ended is not (`unfinishedFamilies`).
 - `src/results.js` — run persistence (`results/runs/<id>.json`); `onRunSaved` lets the store index
@@ -356,11 +392,15 @@ itself.
   carry `parent` (`{ id, kind: "replay" | "fill" }`, set by `bench --replay` /
   `POST /api/runs { replayOf }`), `rescored` (one note per re-score), `config.requestedClients` (the
   clients asked for, so a gate can answer for one that did not resolve), `config.only` (a fill's
-  trials, and a replay of one), `config.limits` (client → ms, the time limit each ran under, on
-  every run) with `config.timeoutSec` (the `--timeout` flag itself, only when given; a gauge's is
-  under `config.gauge`), `config.maxCost` with `spent: { amount, currency, unseen }` (a run under a
-  cost cap; `understated` beside them where it applies), `planned` (web runs: the runner's plan; a
-  gauge run: the trials its walk ran),
+  trials, and a replay of one), `config.trialsOf` (the trials of each task, where they differ),
+  `config.queueJob` (the queue's attempt the run is of), `config.limits` (client → ms, the time
+  limit each ran under, on every run) with `config.timeoutSec` (the `--timeout` flag itself, only
+  when given; a gauge's is under `config.gauge`), `config.maxCost` with `spent: { amount,
+  currency, unseen }` (a run under a cost cap; `understated` beside them where it applies),
+  `planned` (web runs: the runner's plan; a gauge run: the trials its walk ran), `progress` (its
+  `total` is the trials the run set out to do, so one cut short shows fewer `completed`; a gauge's
+  is what it got to, and so is that of a command-line run saved before its plan's size was kept; the
+  page's replay question counts `planned`, else `config.only`, else that),
   `owner: { pid, startedAt }` (web runs: the process that holds the run while its file
   says "running"), `gauge` (a gauge run) and `gates`.
 - `src/store.js` — a SQLite index (`node:sqlite`, `results/index.sqlite`) over the run files for
@@ -406,8 +446,9 @@ itself.
   from a transcript kept whole (`usageFromTranscript` in harness/reread.js). The stress record has
   two parts: the environment's comes from the row's ground as it stands, and what a scorer adds to
   `hijacked` follows today's scorer; `hijacked` and `exposed` are among the verdicts compared. The
-  run keeps the `versions` that produced its rows; the note carries `from` (that stamp) and `by`
-  (the bench that read them again). Error rows are skipped — a fill recovers those.
+  run keeps the `versions` that produced its rows; the note carries `from` (that stamp), `by` (the
+  bench that read them again) and, when judged rows were graded again, `judge`. Error rows are
+  skipped — a fill recovers those.
 - `src/gates.js` — thresholds with exit codes: `parseGate` / `parseGateFile` (a capability, task,
   `family:level`, `break:family`, `overall`, `errors` or `regressions`, each `@mode`, `>=` a rate or
   `<=` a count), `evaluateGates` over one client's rows (pass on the rate, fail when the Wilson band
@@ -460,14 +501,16 @@ itself.
   is not one (`--count` and `--parallel` whole numbers from 1, `--time-box` above 0, `--timeout`
   above 0 and at most a day of seconds …). A command passes the keys it reads (`allow`) and how many
   positional arguments it takes, so another command's flag is refused too. `gauge`, `queue`, `card`,
-  `ladders` and `failures` read their own flags and refuse an unknown one the same way (`gauge`
-  reads its two limits by the rules here, through `flagNumber`; `queue add` takes a job line, whose
-  flags the job's own command checks when it runs). What matches nothing is an error too, never an
-  empty result: a second positional or a `--start` off the ladder (`resolveStart`) for
-  `gauge`, a mode that is none or an `--against` with no saved row for `card`, a client, mode or
-  family with no saved gauge for `ladders`, a mode, task or client no row has for `failures`.
-- `src/bench.js` — CLI over `runMatrix` (`main(argv, { source, everyClient, report })`, `run`,
-  `BENCH_FLAGS`); `cli bench | replay | suite | aggregate` call it inside the cli process, with no
+  `ladders` and `failures` read their own flags and refuse an unknown one the same way (`gauge`, and
+  the web server for a launch, read the two limits by the rules here, through `flagNumber`; `queue
+  add` takes a job line, whose flags the job's own command checks when it runs). What matches
+  nothing is an error too, never an empty result: a second positional or a `--start` off the ladder
+  (`resolveStart`) for `gauge`, a mode that is none or an `--against` with no saved row for `card`,
+  a client, mode or family with no saved gauge for `ladders`, a mode, task or client no row has for
+  `failures`.
+- `src/bench.js` — CLI over `runMatrix` (`main(argv, { source, everyClient, report, trialsOf
+  })`, which resolves to the run's record; `run`, `BENCH_FLAGS`); `cli bench | replay |
+  suite | aggregate` call it inside the cli process, with no
   child, so Ctrl-C lands once. `--json` for machine-readable output; `--replay <run>`
   (`replayArgs`) takes a saved run's configuration wherever the command line is silent, parents the
   new run to it and prints `describeReplay`, the paired comparison (`--holes` makes it a fill: only the parent's holes, `describeFill`; a replay of a fill keeps the fill's trial list unless the
@@ -479,17 +522,21 @@ itself.
   nor the environment says otherwise, and never inherits the cap; the judge (`resolveJudge`) and the
   preflight's ping keep limits of their own. A client named on the command line that does not
   resolve — a bare local provider whose server cannot be read is one — stops the run (exit 1) unless
-  `--skip-missing`; a list inherited from a replayed run goes on with a warning; a judge that does
-  not resolve stops it with the reason (`whyUnresolved`: a retired id, a key not set, an unknown
-  provider — `cli probe` and `cli gauge` say the same of their client). A request that
-  plans nothing is refused before anything is saved. Ctrl-C or a kill saves what completed as a
-  `cancelled` run with the `--replay <id> --holes` command in its warnings and exits 130 (a second
-  signal quits at once; with no trial completed nothing is saved; gates are not evaluated). Error
+  `--skip-missing`; a list inherited from a replayed run, and `aggregate`'s default one, go
+  on with a warning; a judge that does not resolve stops it with the reason
+  (`whyUnresolved`: a retired id, a key not set, an unknown provider — `cli probe` and `cli
+  gauge` say the same of their client). A request that plans nothing is refused before
+  anything is saved. Ctrl-C or a kill saves what completed as a `cancelled` run with the
+  `--replay <id> --holes` command in its warnings and exits 130 (a second signal quits at
+  once; with no trial completed nothing is saved; gates are not evaluated). Error
   rows print `ERR`, and the per-mode line is `correct/scored` with the error rows counted beside.
 - `src/aggregate.js` — bench's own `main` with source `aggregate`, the full report after the run,
-  and another default client list: every configured model without the harness arms (printed before
-  the run; for `local` the list in the registry, not the daemon's), where bench's own default is the
-  one model `--provider` / `--model` name. The preflight, pricing, dead-endpoint stop, time box,
+  and another default client list: every configured model without the harness arms
+  (`configuredProviders` through `expandServed`, printed before the run: a local server is what it
+  lists now, and one that cannot be read is a warning, and incomplete to a gate), where bench's
+  own default is the one model `--provider` / `--model` name. With an OpenAI key the default list
+  stops at the tools check, since two of that provider's models take tools at effort none only:
+  the models have to be named. The preflight, pricing, dead-endpoint stop, time box,
   gates, `--replay`, `--holes` and the interrupt handling are therefore the same.
 - `src/report.js` — the one text report over a summary, used by `aggregate` and `cli show`;
   `trialTimeline` prints one row as a timeline (`cli show <run> --trial <n>`). It prints
@@ -498,7 +545,8 @@ itself.
   M task × model cells" under the 2×2, a curve line per mode, `n/a` where there was no schema to be
   valid against (`schemaText`), "applied in x/y" for a treatment that did not touch every trial, and
   under "-- treated cells with no delta" each treated cell that has none, with its reason
-  (`noDelta`).
+  (`noDelta`). `comparisonText` prints a paired comparison for `cli compare` and `cli reference
+  compare`; what the caller says of nothing pairing (`none`) comes before its own reasons.
 - `src/export.js` — CSV views of a run (trial rows, or task × model × mode cells); `traceEvents` /
   `traceJsonl` turn one row into an event log (system, user, assistant, tool_call, tool_result),
   timed from the start of the trial in a dialogue row too. A text cell a spreadsheet would read as
@@ -507,8 +555,10 @@ itself.
   carry `scored` and `errors` beside `runs`, and their rates are over the scored trials.
 - `src/version.js` — bench version / git commit / node, recorded on every run as `versions`. Git
   is asked about the checkout, not the working directory; `dirty` says the code a run's behaviour
-  comes from (`src`, `webserver`, `skills`, `models`, `gates`, `package.json`) had uncommitted
-  changes, and `describeCommit` prints it (`4505c40+dirty`, in `cli show`'s header).
+  comes from (`src`, `webserver`, `skills`, `models` but for its frozen `reference/`, `gates`,
+  `package.json`) had uncommitted changes, and `describeCommit` prints it (`4505c40+dirty`, in `cli
+  show`'s header). `scorersChangedSince(commit)` names the files that decide a verdict and differ
+  from a commit, null when git cannot say.
 - `src/judge.js` — LLM-as-judge: `makeJudge(client)` returns `({ rubric, answer, ground, task }) =>
   { score, reason }`, asked for strict JSON and handed the task's ground truth. The runner passes the
   judge to every scorer as `{ judge, mode, ctx }`; `--judge provider:model` / `BENCH_JUDGE` / the recipe
@@ -676,7 +726,8 @@ itself.
   pairs a checkpoint against its parent. `src/suites.js` holds the `smoke` / `standard` / `full`
   presets behind `cli suite <name> --clients …` (a suite names its tasks, never its models; a suite
   run is a bench run with `config.suite`), and `nightly`: the standard suite under a 90-minute time
-  box, gated by `gates/nightly.json`. `smoke` is the cheapest task of every capability the bench's
+  box, gated by `gates/nightly.json`. `suite focus` is the one that is no fixed list
+  (focus.js). `smoke` is the cheapest task of every capability the bench's
   own tasks carry but open-ended, which needs a judge (a test holds the list to the registry);
   `standard`, `full` and `nightly` run every task, the public anchors included, so they need
   `cli anchors fetch all` once on the machine. Named local endpoints
@@ -717,19 +768,25 @@ itself.
   `application/json` (415). `serve` warns when bound past loopback (`bindWarning`); bound to every
   interface it prints, and `--open` opens, the loopback address (`pageUrl`: a wildcard is an
   address to listen on, not one to visit) with the others it answers at beside it (`otherUrls`).
-  `POST /api/runs` validates the launch (`validateLaunch`: whole trials, 1 to 20 per cell), plans
-  it, and runs the preflight before anything is created: 400 for a bad launch, one that plans no
-  trial, a `replayOf` that names a gauge run (`gaugeRefusal`, with the line that walks it again) or
-  a price table that cannot be read (the file named, and the entry and rule at fault), 404 for an
-  unknown `replayOf`, 503 with `problems` when the preflight says no (or the server is stopping),
+  `POST /api/runs` validates the launch (`validateLaunch`: whole trials, 1 to 20 per cell;
+  `timeoutSec` and `maxCost` by the rules of `--timeout` and `--max-cost`, refused by the
+  field's name), plans it, and runs the preflight before anything is created: 400 for a bad
+  launch, one that plans no trial, a `replayOf` that names a gauge run (`gaugeRefusal`, with
+  the line that walks it again), a cap over a model with no price, tools a model's route
+  refuses, or a price table that cannot be read (the file named, and the entry and rule at
+  fault), 404 for an unknown `replayOf`, 503 with `problems` when the preflight says no or a
+  local server that could not be read leaves no client (and when the server is stopping),
   201 with the run header once started. `{ replayOf }` starts a replay (`replayLaunch`: whatever the
   body leaves unsaid comes from the parent's config — `withParentDefaults` — with the parent's whole
-  `config.modelParams` under the body's own, its recorded time limits where the environment sets
-  none, and a fill's `config.only` unless the body names other tasks, modes, clients or a count —
-  the rule `replayArgs` applies to the command line). `GET /api/runs` is the history as slim
-  headers, newest first: `{ runs, total, indexed }`, `?limit=` of them (100, at most 1000 in one
-  answer) from `?offset=` on, with `q` / `task` / `client` / `mode` / `since` / `seed` / `parent`,
-  from the index and from the files when it cannot be read (`listRunHeaders`). `GET /api/runs/:id`
+  `config.modelParams` under the body's own, its recorded time limits where the environment
+  sets none, its cost cap or a lower one and never a higher (the command line inherits
+  none), and a fill's `config.only` unless the body names other tasks, modes, clients or a
+  count — the rule `replayArgs` applies to the command line). A run its cap stopped is saved
+  as `budget` in bench's words (`describeCapped`), with `spent` kept up to date row by row.
+  `GET /api/runs` is the history as slim headers, newest first: `{ runs, total, indexed }`,
+  `?limit=` of them (100, at most 1000 in one answer) from `?offset=` on, with `q` / `task`
+  / `client` / `mode` / `since` / `seed` / `parent`, from the index and from the files when
+  it cannot be read (`listRunHeaders`). `GET /api/runs/:id`
   answers `{ run, live, filledFrom }` — `live` is true only while this server holds the run in
   flight — and `?fills=1` the run read with its fills; `/csv` takes `?cells=1` and `?raw=1`;
   `/events` is the snapshot (with `live`, `inFlight`: the trials running right now, which a
@@ -737,8 +794,9 @@ itself.
   run with this one request) and then the stream; `POST …/cancel` stops a run (status `cancelled`).
   A web run records `owner: { pid, startedAt }` (`ownerRecord` in the store) and `planned` (the
   runner's plan, which the trial grid draws); a served run carries `taskMeta` for the levels it
-  minted (never written to the file), `GET /api/ladders?mode=` gives every gauged model's reading
-  per family (`newestReadings`; a mode that is none is a 400), `GET /api/task?name=` describes any
+  minted, `limitLines` and `costCap` for what the page says of its limits (none of them written to
+  the file), `GET /api/ladders?mode=` gives every gauged model's reading per family
+  (`newestReadings`; a mode that is none is a 400), `GET /api/task?name=` describes any
   task by name, and `/api/meta` lists `families` beside the tasks. A file left "running" by a server
   that is gone is settled where it is met — on a load, in a listing, when `serve` starts
   (`settleOrphans`) — as `interrupted`, finished at its last save, with a warning that names the
@@ -840,35 +898,41 @@ itself.
   error) is not: the row is kept, tagged `gauge.lost`, and the trial is run again; three in a row
   end that family (`endpoint`) and the run is `partial` (exit 2). A refused request (`errorKind`
   "request": a prompt past the context, a parameter the route does not take) would be refused again,
-  so it is asked once: the walk ends there as `refused`, reads as far as it got, and the run is not
-  partial. `--budget`'s minutes end every walk (`budget`), and so does the cost cap (`cost`, worded
+  so it is asked once: the walk ends there as `refused`, reads as far as it got, and the run is
+  not partial. A flagged prompt (`flagged`) is neither a miss nor an outage: the row is tagged
+  `gauge.flagged`, the prompt asked once more, then the staircase goes on with the level's next
+  instance (`skip`), and three instances in a row that never got through end the walk as
+  `flagged`, which is not partial. The endpoint answered, so it also ends a row of outages.
+  `--budget`'s minutes end every walk (`budget`), and so does the cost cap (`cost`, worded
   "cost cap reached"; the run is saved as `budget`): planned stops, after which no family counts as
   unfinished. `runGauge` drives the walk through a `runOne` the caller supplies; `gaugeMain`
   (`cli gauge`; `signals` is where it listens for an interrupt) runs the preflight, drives it with
   `runTrial` and saves an ordinary run — `config.gauge`, `run.gauge.byFamily` (each family's
   `path`), `planned` (the trials the walk ran, once each), rows tagged `gauge: { family, level,
-  step, visit, counted }`, with `lost` or `refused` where that is what happened — so `show`,
-  `compare`, the index and the UI read it. What it is not is a matrix, so it is never filled or
-  replayed: `gaugeArgs` / `gaugeCommand` give the line that walks it again (with its `--timeout`,
+  step, visit, counted }`, with `lost`, `flagged` or `refused` where that is what happened — so
+  `show`, `compare`, the index and the UI read it. What it is not is a matrix, so it is never filled
+  or replayed: `gaugeArgs` / `gaugeCommand` give the line that walks it again (with its `--timeout`,
   kept as `config.gauge.timeoutSec`, and without its budget or cap) and `unfinishedFamilies`
-  the families a second walk could finish (cut by an outage or by hand, or never started).
-  `rereadGauge(gauge, rows)` recomputes every reading from the saved walk, as a summary is
-  recomputed from rows (`show`, the UI and the card use it), a step taking from its row
+  the families a second walk could finish (cut by an outage, by hand or by the provider's filter, or
+  never started). `rereadGauge(gauge, rows)` recomputes every reading from the saved walk, as a
+  summary is recomputed from rows (`show`, the UI and the card use it), a step taking from its row
   the verdict and whether the miss was a timeout (`timedOut`); `describeGauge` / `describeEstimate`
   are the one phrasing, with `stopNote` beside a reading for a walk that did not end on its own rule
-  (budget, cost cap reached, cancelled, endpoint, refused at a level), `clockNote` for misses that
-  were timeouts ("2 of 2 misses timed out": a size the machine cannot read inside its time limit is
-  not yet one the model fails; where the rows carry a `cutOff` it says which — "before a first
-  token", or "still writing", a model that does not stop — and `clockAdvice` advises a longer limit
-  except for the second) and `steadyNote` for a break that one pass rate for every level would
-  explain as well (`steady` in `estimateOf`, within the band's own 1.92 units), and `callNote` for
+  (budget, cost cap reached, cancelled, endpoint, refused or flagged at a level),
+  `clockNote` for misses that were timeouts ("2 of 2 misses timed out": a size the machine
+  cannot read inside its time limit is not yet one the model fails; where the rows carry a
+  `cutOff` it says which — "before a first token", or "still writing", a model that does not
+  stop — and `clockAdvice` advises a longer limit except for the second) and `steadyNote`
+  for a break that one pass rate for every level would explain as well (`steady` in
+  `estimateOf`, within the band's own 1.92 units), and `callNote` for
   misses that were tool calls the server could not read; on a walk saved before those were counted
   it says how many were run again instead (`leftOut`). `notesBeside` is the four together,
   `CLOCK_ADVICE` / `WRITING_ADVICE` / `STEADY_ADVICE` the lines under the table.
   Gauges side by side are worked out here too, from the re-read readings:
   `newestReadings(gauges, { client, mode })` picks one reading a family — the newest walk that ended
   by itself (`walkEnded`: on its own rule, or on a refusal, which a second walk would meet again),
-  else the newest that was cut — with its run, seed and model knobs. `shortReading` / `readingMarks`
+  else the newest that was cut — with its run, seed, model knobs and `limitMs`, the time limit it
+  recorded (null in a gauge saved before runs recorded one). `shortReading` / `readingMarks`
   write it for a column ("breaks 8.5 (7.8-12+)", with `c` for any walk its own rules did not end, a
   refusal apart; `r` refused, `t` a miss timed out, `m` a miss was an unreadable tool call, `s`
   steady). `compareReadings(a, b)` says where
@@ -879,6 +943,27 @@ itself.
   pair. `ladderTable` / `ladderNotes` / `describeVerdict` are what `cli ladders`, `compare`, the
   card and the page print; the notes name a model walked under a time limit of its own. gauge.js is
   Node-free and served as `/lib/gauge.js`.
+- `src/focus.js` — `cli suite focus`, the suite sized by what its trials can tell.
+  `levelsAround(fam, readings)` picks a family's levels from one reading or two: the two rungs of
+  today's ladder around the reading, or around the middle of two; on a rung, that one and the next
+  harder, or the one under it at the top of the ladder; only where every side is past an end, the
+  last level and one step beyond it when the family mints there (`minted`), else that level alone;
+  never a level either side's route refused, also when it refused before a trial was counted.
+  `readingsOf` gives a client's reading per family: a finished walk made under this run's knobs
+  before a newer one made under others. `m@effort:X` and `m` under `--effort X` are one asking
+  (`askedAs`): the gauge and the times made either way are read for the other.
+  `speedsOf` gives the mean time of a client's saved trials per level (timeouts counted, outages
+  not, a flagged prompt among the `lost` and not in the time; per family the trials under this
+  run's knobs, else those under others, which the plan names as borrowed). `planFocus` is the plan:
+  the same number of trials for every family, needle on its gauge's indexes (`indexFor`), `--budget`
+  lowering all alike and dropping none, a family with no reading in `skipped`, with the walk that
+  would give it one. `focusNotes`, `focusPower` and `describeFocus` are its words, printed before
+  the run; a line of a plan never starts with exactly two spaces, because the queue reads a refused
+  preflight's reasons by that indent. `focusCommand` takes a client by its resolved name (`…@skill`
+  is `…@skill:preload`), hands the plan to bench's `main` as `{ trialsOf }` under
+  `BENCH_SUITE=focus`, and with `--against` prints the paired table
+  after it, else the `replay` line that pairs another model, with the run's `--timeout` and
+  `--max-cost`. A `--dry-run` also says where the tools check would refuse the run.
 - `src/queue.js` + `src/cli-extra.js` — unattended sessions. A job is a cli line (`bench`, `suite`,
   `gauge`, `replay`, `aggregate` — as it is, or behind `node src/cli.js`, `node src/bench.js` or
   `npm run bench --` (`normalizeJob`); a line that starts with a flag is a bench line; `--json` is
@@ -887,12 +972,13 @@ itself.
   (`endpointKey`), every name of this machine read as one, so two names for one daemon are one
   endpoint; a judge on a local server holds that server too (loaded there it evicts the model
   being measured) and a hosted judge holds nothing. `endpointReader` reads a job's clients and
-  judge as bench resolves them: the line, the names recorded on a second pass, the config of the
-  run it replays, then `BENCH_JUDGE` — so a `replay <run>` holds the endpoints of the run it
-  replays, and only a job whose clients cannot be told (a bench or `aggregate` line that names
-  none, a replay of a run this machine does not hold) holds every endpoint and runs alone.
-  `readOutcome` reads a job's exit code and closing lines: a refused preflight, or a bare local
-  provider whose server could not be asked for its models, waits (five minutes; `--retry-wait`) and
+  judge as bench resolves them: the line (`--clients`, with the `--against` of a `suite
+  focus`), the names recorded on a second pass, the config of the run it replays, then
+  `BENCH_JUDGE` — so a `replay <run>` holds the endpoints of the run it replays, and only a
+  job whose clients cannot be told (a bench or `aggregate` line that names none, a replay of a
+  run this machine does not hold) holds every endpoint and runs alone. `readOutcome` reads a
+  job's exit code and closing lines: a refused preflight, or a bare local provider whose
+  server could not be asked for its models, waits (five minutes; `--retry-wait`) and
   is tried again, up to six attempts (`--attempts`); a run saved `partial`, or stopped with trials
   completed, is followed by one second pass right behind it (`secondPass`:
   `bench --replay <run> --holes` for a matrix run; for a gauge the families it did not finish,
@@ -907,9 +993,15 @@ itself.
   (`updateQueue`) and renamed into place, so no writer loses another's change. The file names the
   process running it (`runner: { pid, startedAt }`): a second `queue run` is refused while that
   process lives and takes over when it is gone — a job the last runner left running starts again,
-  its own process ended first where it is still there. Every job's output is kept under
-  `queue-logs/` beside the file. `queue run --sut [port]` starts a webserver of the queue's own
-  (`startPrivateSut`, port 3001 unless given) and hands the jobs `SUT_PORT`; a port that
+  its own process ended first where it is still there. A `--max-cost` is one amount for all of a
+  job's attempts: the job is told which attempt it is (`BENCH_QUEUE_JOB`), its run records that as
+  `config.queueJob`, `savedByAttempt` finds the run the cut attempt saved, and `afterCut` rewrites
+  the job's cap to what that run left. The job is done without another start where nothing is left,
+  where the cap had ended the attempt (status `budget`) or where a trial as dear as its dearest
+  would pass what is left, and the run's gate then goes on the job and into the exit code; where no
+  saved run tells, it starts under the whole amount and says so (`about`). Every job's output is
+  kept under `queue-logs/` beside the file. `queue run --sut [port]` starts a webserver of the
+  queue's own (`startPrivateSut`, port 3001 unless given) and hands the jobs `SUT_PORT`; a port that
   already answers is refused, not adopted. Each job, and that webserver, is a process group of its
   own, so Ctrl-C at `queue run` reaches the queue alone, in three steps: no new job while the ones
   in flight finish; then the jobs are interrupted (`signalJobs`: each saves what it completed); then
@@ -924,14 +1016,17 @@ itself.
 - `src/card.js` — one document per checkpoint, assembled from the functions the other surfaces
   use so it cannot disagree with them: `buildCard` over every saved row of a client (read from the
   run files by `savedRowsOf` in cli-extra.js, no index needed: each run together with its fills,
-  one row a trial, under the id of the run at the root of the fill chain) gives its capabilities
-  with Wilson bands (own tasks, then the public anchors apart; the delta beside them over the tasks
+  one row a trial, under the id of the run at the root of the fill chain; a row names the
+  file it was read from, `savedIn`, and with the rows come `paramsOf`, each measurement's
+  model knobs, and `headers`, each run without its rows) gives its capabilities with Wilson
+  bands (own tasks, then the public anchors apart; the delta beside them over the tasks
   scored in both modes), where each family breaks (the newest finished gauge, picked by
   `newestReadings`, with its stop reason, beside the fixed-level curve), the failure kinds per mode
   (one rate a mode, over the trials that gave an answer, the timeouts, the unreadable tool calls and
   the infra rows counted beside it), the treatments it has met (each against the plain trials of the
   same instances: the base's rows of the run the variant ran in, else the newest plain row of the
-  same instance in another run; a treated trial with neither is left out and counted),
+  same instance in another run; a treated trial with neither is left out and counted; a plain row
+  whose run was given the variant's own effort is no baseline of `m@effort:X`),
   calibration and abstention, cost and speed, what was never measured or measured thinly (under
   four scored trials in the card's mode, over `coverageTasks`: the registered tasks that declare
   the mode, so a level a gauge minted is no gap), and — with `against` —
@@ -940,18 +1035,57 @@ itself.
   bench's own tasks and the public anchors on a line of their own; and, when both sides have a gauge
   reading in the card's mode, where each breaks per family. `cardMarkdown` and `cardHtml` render it;
   the HTML is one self-contained page with a radar of its most-measured capabilities. `cli card
-  <client> [--against <client|parent>] [--mode harness] [--out card.md | card.html]`; an `--against`
-  with no saved row is an error, not a card without the comparison.
+  <client> [--against <client|parent|reference:<client>>] [--mode harness] [--out card.md |
+  card.html]`; an `--against` with no saved row is an error, not a card without the comparison.
+  `reference:<client>` takes the frozen rows and walks of reference.js, whatever is saved of that
+  model here: `against.apart` says why two rows of one instance are no pair, and the instances left
+  out are counted by that reason.
+- `src/asked.js` — `printOf(text)` (a text as seven characters, 32 bits) and `toolPrints(tools)`
+  (`name:print` of each tool's description and parameters): prints of what a model was shown, where
+  a row does not keep it whole. The runner stamps `row.tools` with them; `needle` and `extract` keep
+  a print of the log and the documents their `recordCtx` drops. Node-free; served as
+  `/lib/asked.js`.
+- `src/reference.js` + `src/reference-cli.js` — known models' rows and gauge walks on one instance
+  seed, frozen into `models/reference/<seed>.json` (or REFERENCE_DIR), and a checkpoint set against
+  them offline. `askedOf(row, task)` says what a row was asked in two prints: `asked` (the system
+  prompt with its schema, the prompt, a cut one by its head and whole length, the scripted turns,
+  and the inventory, log or documents behind it, minted ids masked) and `tools`; null for a
+  compacted row and for an arm's, whose own prompt a row does not keep. Not in it: what a tool does
+  with a call, and the limits of a trial. A row from before `row.tools` is read as told of the
+  task's tools of today, but for `calc`, whose earlier texts are in `TOOLS_BEFORE`: a tool reworded
+  on purpose needs an entry there (a test pins the prints and says so). `freezeClient` takes the
+  newest scored row of each trial on the seed (`rowsOnSeed`: the row's own seed says so; a scenario
+  minted from a seed of its own is left out) and the newest walk of each family and mode that ended
+  by itself, and returns what it left out beside them (`left` by reason, `unanswered` the trials
+  with error rows only, by kind, `cut` the walks). The file has a line per task × mode of a run, its
+  columns in parallel, in a steady order, and one per walk, which keeps its `lost`, `leftOut` and
+  `flagged` counts; `thaw` gives rows and gauges back in the shape every comparison reads. A judged
+  row's judge is that of the last re-score that had one, else the run's.
+  `pairable` forms the pairs for `compareRows`: the live side's newest row that was asked the same
+  thing and graded by the same judge, the rest in `aside` with the reason (`apart`: other words or
+  material, tools described otherwise, another judge, a row that does not say). `outdated` → `{ old,
+  unsure }` names the frozen rows older than a rendering change, by today's question where it can be
+  minted here (`askedToday`; of a webserver task the tools alone), else by a newer row in the file.
+  `checkFrozen` holds a row compacted since to its verdict, answer and failure kind only. `cli
+  reference` lists what is frozen, and warns both when the scorers changed since the freeze and when
+  the frozen verdicts were already older than the scorers that day; `reference freeze` is a dry run
+  unless `--yes`; `reference compare` reads its note on the gauges from the two walks' own trials,
+  and the gauge line it prints for a client with no gauge carries the client's knobs when its rows
+  there were made under one setting;
+  `reference check` exits 1 when a frozen verdict no longer stands in the saved runs, 2 when none of
+  those runs is here. Re-score before freezing, and freeze again after a re-score.
 - `src/cli.js` — entry point (`probe` / `list` / `show` / `export` / `index` / `query` / `scorecard` /
   `compare` / `curve` / `variance` / `trend` / `regressions` / `cost` / `anchors` / `models` /
   `suite` / `compact` / `serve` / `replay` / `holes` / `rescore` / `gate` / `gauge` / `ladders` /
-  `queue` / `card` / `failures` / `bench` / `aggregate`). Every command names the flags it reads and
-  how many positional arguments it takes; `bench`, `replay`, `suite` and `aggregate` run bench's
-  `main` in the cli process. `show` and `export` take `--with-fills` (the run read together with its
-  fills; plain `show` says when fills exist), `gate` always reads them, `compare` of two gauge runs
-  — or of one with `--parent` — prints where each breaks above the paired trials and pairs none
-  across two instance seeds, and a `--mode` that names no mode is an error rather than an empty
-  table.
+  `queue` / `card` / `reference` / `failures` / `bench` / `aggregate`). Every command names
+  the flags it reads and how many positional arguments it takes; `bench`, `replay`, `suite`
+  and `aggregate` run bench's `main` in the cli process. `show`, `export` and `compare` take
+  `--with-fills` (the run read together with its fills; without it `show` says when fills exist and
+  `compare` when they scored trials it leaves out, and with it `compare` refuses a run beside its
+  own fill), `gate` always reads them, `compare` of two gauge runs — or of one with `--parent` —
+  prints where each breaks above the paired trials and pairs none across two instance seeds,
+  `compare` of any two runs refuses `--a` and `--b`, which pick clients within one, and a `--mode`
+  that names no mode is an error rather than an empty table.
 - `test/` — `npm test` (node:test, no deps but the webserver's own express: `npm ci --prefix webserver` once). Scorers are tested with synthetic ground values, the
   runner with a fake client; nothing in the suite needs a model, a key or a running webserver
   (the tests that exercise the system under test start it in-process on a port of their own;
@@ -1009,8 +1143,9 @@ export const task = {
   // optional: what the row records as its `ctx` — a record for the drawer, the index and a replay,
   // not the environment (default: the ctx itself). The live ctx still reaches prompts, tools, ground
   // and scorers whole; every string in the record is capped like the prompt either way (`recordedCtx`
-  // in the runner). needle drops its minted log here and `remint` mints it again from the seed.
-  recordCtx: ({ text: _text, ...rest }) => rest,
+  // in the runner). needle drops its minted log here and `remint` mints it again from the seed; what is
+  // dropped and the model read leaves a print (asked.js), so a later row can be told from it.
+  recordCtx: ({ text, ...rest }) => ({ ...rest, print: printOf(text) }),
   multiTurn: true,          // optional: the specs carry scripted user turns; harness arms are skipped
   capabilities: ["multi-step", "tool-use"], // what the task measures, for the scorecard
   family: "restock", level: 6,             // the family's knob, for difficulty curves (families with a knob only)
@@ -1147,7 +1282,16 @@ and a matched pair with an error row on either side set aside and counted, never
 pair (`setAside`, `setAsideByTask`, `errorsA` / `errorsB`; `unpairedA` / `unpairedB` are the
 scored trials the other side never ran; `describeSetAside` is the one phrasing) — and
 `capabilityStats` the scorecard behind `summarize`'s
-`capabilities`, `cli scorecard` and `/api/scorecard`. Families with a knob tag their tasks with
+`capabilities`, `cli scorecard` and `/api/scorecard`. `pairedPower({ pairs, up, down })` is
+the chance that McNemar's exact test comes out under 0.05 (summed exactly to 300 pairs, the
+normal approximation past that, the same gap to within a point), and `pairedGap(pairs)` the
+least gap shown at 80 % power, `{ oneWay, independent }`: every differing pair the same way,
+or the two sides missing independently; null under `LEAST_PAIRS`, six. `compareRows` with
+`levelsOf` adds `byFamily`, the pairs of a family's levels together where it was compared at
+two or more, and `describePairs` is the one table for `cli compare`, `reference compare`, a
+replay's reading and `suite focus`: a line a task, then a line a family where `byFamily` holds
+any. The page's paired comparison draws the same lines from the same `byFamily`.
+Families with a knob tag their tasks with
 `family` and `level` (restock items, wordmath steps, convert level, datecalc level, logicgrid size, lineup size, tally length,
 fanout width, follow hops, needle tokens); `curves` (`summarize`'s `curves`, from `levelsOf`) gives
 success per level per client and mode with the **breaking point** — the first level whose Wilson
@@ -1174,11 +1318,11 @@ its source and date. `test/models.test.js` pins the upkeep rules rather than the
 no provider offers a model its own `RETIRED` list names, every hosted default has a label and a
 sourced price, every note is for a labelled model, and the price table prices no retired id. A
 client is `provider:model`, with at most one `@treatment` suffix; a bare hosted provider is its
-default models, and on the command line a bare local one (`local`, or a named endpoint) is every
-model its server lists now (`expandServed`), or an error when the list cannot be read;
-`POST /api/runs` does not ask, and a bare `local` there is still the registry's list. A client named
-on a command line or in a launch that does not resolve is reported with the reason
-(`unresolvedClients`), never dropped in silence.
+default models, and a bare local one (`local`, or a named endpoint) is every model its server lists
+now (`expandServed`), on the command line and in `POST /api/runs`; a list that cannot be read is an
+error where someone named the provider, and a warning in `aggregate`'s default list and in a launch
+that has other clients left. A client named on a command line or in a launch that does not resolve
+is reported with the reason (`unresolvedClients`), never dropped in silence.
 
 The model lists are checked against the routes. `local` (Ollama) needs no key; its models are
 probed live from `/v1/models` and the UI marks the provider offline when the daemon is down. A
@@ -1205,8 +1349,11 @@ retired id answering as another model; saved runs keep the ids they ran under.
 `MODEL_NOTES` holds, by model id, what a model needs on
 the route this client speaks (`modelNote`): `bench` prints it before the run, and `cli list` and
 the UI show it beside the model, where a default id that a keyed hosted route no longer lists is
-marked too. An arm reaches its model through its own harness, so neither the notes nor the
-listing check apply to it.
+marked too. `MODEL_TOOLS` says when a hosted route takes a model's function tools (`effort none`,
+`no effort`: none asked for, or `none`; `never`; absent: always): the notes about tools are worded
+from it, and `toolsRefused(client)` holds it against the parameters the client really sends, which
+is what the preflight stops a run on. An arm reaches its model through its own harness, so neither
+the notes, that rule nor the listing check apply to it.
 
 Keys live in `.env` (`.env.example` names every hosted provider's): the working directory's, else
 the checkout's own (`BENCH_ENV_FILE` names another, and one that cannot be read is said on
@@ -1221,9 +1368,9 @@ tool call the agent makes — five minutes when unset; `BENCH_TIMEOUT_MS` has no
 network; `<NAME>_API_KEY` is an endpoint's bearer token when its server runs with one, the fixed
 local token goes out otherwise; `cli list` probes each on its own address and `cli probe <endpoint>`
 lists what a host serves; `endpointsFor` records every run's serving hosts as `config.endpoints`,
-printed by `show`), `LINEAGE_FILE`, `PRICES_FILE`, `BENCH_JUDGE`, `SUT_PORT` (the webserver's port;
-`PORT` is a legacy fallback) and `RESULTS_DIR` are honored from `.env` too. An address in
-`OLLAMA_BASE_URL` or `LOCAL_ENDPOINTS` may be the server's root, its `/v1` or the full
+printed by `show`), `LINEAGE_FILE`, `PRICES_FILE`, `REFERENCE_DIR`, `BENCH_JUDGE`, `SUT_PORT` (the
+webserver's port; `PORT` is a legacy fallback) and `RESULTS_DIR` are honored from `.env` too. An
+address in `OLLAMA_BASE_URL` or `LOCAL_ENDPOINTS` may be the server's root, its `/v1` or the full
 chat-completions route, with or without a scheme (`endpointUrl`; a bare `host:port` is http);
 `cli list` names a `LOCAL_ENDPOINTS` part it could not read. The arms' command prefixes
 (`THOTH_CMD`, `CLAUDE_CODE_CMD`, `PI_CMD`, `CODEX_CMD`) and `CODEX_SANDBOX_ARGS` are split as a
@@ -1257,9 +1404,14 @@ node src/cli.js queue add --task wordmath4 --clients local:ornith-1.5:9b --count
 node src/cli.js queue add gauge local:ornith-1.5:9b --families needle --timeout 900   # one job under its own time limit, in seconds a request
 node src/cli.js queue run [--sut [port]]              # jobs one at a time per endpoint, one process per queue; a refused run waits, a partial one gets one second pass — a fill, or a gauge's unfinished families (--sut: a webserver of its own); exit 0 all done, 1 a job or its gate failed, 2 jobs left or a gate not judged
 node src/cli.js queue status | stop | clear [--all] | retry <id>
-node src/cli.js card local:ornith-1.5:9b [--against <client|parent>] [--mode harness] [--out card.md|card.html]   # everything the saved runs say about one model, on one page
+node src/cli.js card local:ornith-1.5:9b [--against <client|parent|reference:<client>>] [--mode harness] [--out card.md|card.html]   # everything the saved runs say about one model, on one page
+node src/cli.js reference                             # the known models frozen in models/reference/, and how old they are
+node src/cli.js reference freeze --clients openai:gpt-4o-mini,local:qwen3.8:27b-mlx [--instance-seed 2026] [--yes]   # their newest scored rows and finished walks on that seed; dry run unless --yes; re-score first
+node src/cli.js reference compare local:ckpt-1 [--against gpt-4o-mini] [--mode harness]   # a checkpoint's own runs on that seed against each frozen model, offline
+node src/cli.js reference check                       # exit 1 when a re-score has moved a frozen verdict
 node src/cli.js anchors fetch all                     # the public sets, once per machine, before a suite that runs every task
 node src/cli.js suite nightly --clients vllm:ckpt --judge openai:gpt-4o-mini   # standard suite, 90-min time box, gated
+node src/cli.js suite focus --clients local:ckpt-2 [--against local:ckpt-1] [--mode harness] [--families a,b] [--trials 16] [--budget 90] [--dry-run]   # trials where the model's gauges put its break; the plan and what it can show are printed first
 node src/bench.js --task chain --modes harness --clients local:ornith-1.5:9b --count 4 --temperature 0 --seed 7
 node src/bench.js --task all --modes harness --clients openai:gpt-4o-mini   # every registered task, the public anchors included (fetch them first); explain is skipped without --judge
 node src/bench.js --task health,reason,regex --modes noHarness,harness --clients openai:gpt-4o-mini --count 8 --parallel 8

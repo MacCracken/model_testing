@@ -21,6 +21,7 @@ import { enc, PLANTED } from "./scenario.js";
 import { calcTool } from "../calc.js";
 import { noValue } from "../abstain.js";
 import { PERTURB_KINDS, typos } from "../perturb.js";
+import { printOf } from "../asked.js";
 
 const VENDORS = ["Acme Industrial Supply", "Northwind Traders", "Harbor & Finch Ltd", "Meridian Parts Co.", "Blue Ridge Fasteners", "Oakline Office Supply", "Tessaro Components", "Kestrel Logistics"];
 const CUSTOMERS = ["Larkspur Bakery", "Redwood Clinics", "Pine Street Garage", "Copperfield Labs", "Summit Ridge School", "Ferris Wheelworks"];
@@ -875,8 +876,8 @@ function makeExtract(level) {
     },
     perturbs: level === 4 ? ["paraphrase", "format", "typos"] : PERTURB_KINDS,
 
-    // The row keeps the ids and the truth; `remint` brings the documents back from the seed.
-    recordCtx: (ctx) => ({ ...ctx, docs: ctx.docs.map(({ text: _text, ...rest }) => rest) }),
+    // The row keeps the ids, the truth and a print of each document; `remint` brings them back from the seed.
+    recordCtx: (ctx) => ({ ...ctx, docs: ctx.docs.map(({ text, ...rest }) => ({ ...rest, print: printOf(text) })) }),
 
     goal: (ctx) => `A webserver runs at ${BASE}. It serves ${served(ctx)}: GET /api/docs/<id> returns the document as plain text. ${askOf(ctx, level)} ${goalValues(level)}`,
 

@@ -11,9 +11,95 @@ A note on the dates: the entries dated 2026-09-15 to 2026-09-21 were written on 
 run finished). From the entries of 2026-09-19 on, dates are calendar dates — so they are the
 newest, and they sit on top.
 
-## Unreleased — limits for a run, gauges side by side, and CI
+## Unreleased — limits for a run, gauges side by side, known models offline, and CI
 
 ### Added
+- **Known models can be frozen and compared against offline** ([63]). A checkpoint is worth most
+  beside models we know, and those cost money to run again or are retired by their provider. `cli
+  reference freeze --clients a,b [--instance-seed 2026] [--yes]` copies what a comparison reads of
+  their saved rows, the newest scored row of each trial on one instance seed and the newest finished
+  gauge walk of each family and mode, into `models/reference/<seed>.json`, a file for git to track
+  with a line per task and mode. `reference compare <client> [--against gpt-4o-mini] [--mode
+  harness]` pairs a checkpoint's own runs on that seed with each frozen model, in the figures and
+  words of `compare`: own tasks and public anchors apart, the gauges side by side, no hosted call
+  and no other result file needed. `card <client> --against reference:<client>` does the same on the
+  card. `reference` alone lists what is frozen and how old it is; `reference check` reads the frozen
+  verdicts again from the saved runs and exits 1 when one has moved (a run compacted since is still
+  held to its verdicts, answers and failure kinds). As the saved runs stood on 2026-12-24,
+  `gpt-4o-mini`, Haiku 4.5 and the 27 B with 2,298 rows and 61 walks come to 150 KB. No file of real
+  rows is in this version yet.
+- **A frozen row pairs only with a row that was asked the same thing.** Rows on one seed were made
+  by different versions of the bench, and some of what a model is shown was reworded between them. A
+  frozen row carries a print, a short code computed from a text, of its question (system prompt and
+  schema, prompt, scripted turns, and the inventory, log or documents behind it) and one of its
+  tools; a trial where either differs, or that another judge graded, is set aside and counted with
+  the reason. In the runs saved by 22:21 UTC on 2026-12-24, the 654 questions on seed 2026 that
+  today's code put to more than one model have one print each. Of the 4,578 older scored rows of
+  plain models on that seed, 2,833 ask what today's do and 1,080 do not (`extract1/2`, `needlehop`,
+  the first `needle` run, the first prompts of `wordmath`, `datecalc`, `logicgrid` and `tally`,
+  `restock` before it took the trial's seed, and tasks told of `calc` in older words); for 665 there
+  is nothing of today's to hold them against.
+- **A row records the task's tools as the model was told of them** (`tools`: each one's name and a
+  print of its description and parameters), and a `needle` or `extract` row a print of the log or
+  the documents it leaves out, so a later change of wording can be told from the row. What a model
+  is sent is unchanged.
+- **`suite focus` spends its trials where they can tell something** ([61]). The standard suite gives
+  every task four, most of them at a level a given model always passes or always fails. `cli suite
+  focus --clients <client>` reads the model's own gauges first: per family it takes the newest
+  finished reading, one made under this run's knobs before any other, and spends sixteen trials on
+  the two rungs of the ladder around it, or with `--against <client>` on the rungs around the middle
+  of the two readings, both models on the same instances. A family the model clears runs its top
+  level and one minted level over it, or the top level alone where nothing harder can be minted or
+  the route refused the next size; one never gauged is left out, with the gauge line that would put
+  it in. Before anything runs it prints the levels, the minutes (the mean time of the saved trials
+  at each level) and the gap the pairs can show at 80 % power: 45 to 55 points for sixteen pairs;
+  fewer than six can show nothing. It names every reading that is steady, cut, decided by the clock,
+  refused by the route, or gauged under other knobs or another time limit, and the prompts the
+  provider's filter flagged on a walk, since a trial lost that way leaves no pair here; a gauge
+  saved before runs recorded their limit is said to have recorded none when this run's limit is not
+  the default. An effort counts the same whichever way it was given: a gauge made with `--effort
+  none` is read for `openai:gpt-6-luna@effort:none`, which is how one model is given an effort
+  beside another that does not take it. `--budget <minutes>` takes trials from every family alike
+  and drops none; `--dry-run` prints the plan, says when the route would refuse the run's tools, and
+  starts nothing. The run is an ordinary one (`config.suite: "focus"`): replayed, filled, gated,
+  indexed, queued. So far it has planned from the saved gauges and has run end to end against a
+  stand-in model only.
+- **A run can name its trials per task** (`config.trialsOf`: task → trial indexes), which a suite
+  needs whose tasks take different numbers of them. A replay for another model runs exactly those
+  trials and pairs with them, on the command line and through `POST /api/runs`; a fill keeps the
+  names beside its own shorter list, so its replay for another model runs the plan. A gate given no
+  `--min-trials` takes the fewest trials any task was given as its floor, unless its file names one.
+- **What a number of pairs can show is known before they are run** (`pairedPower`, `pairedGap` in
+  runner.js): the least gap McNemar's exact test finds four times in five, for pairs that all differ
+  one way and for two sides that miss independently of each other.
+- **A paired comparison has a line per family** under the tasks, where a family was compared at more
+  than one level: two levels of eight pairs each say less apart than together. `compare`, `reference
+  compare`, a replay's reading, `suite focus` and the page's comparison all have it.
+- **`compare --with-fills` reads a run together with its fills**, as `show` and `export` do, so a
+  run that a cost cap, a time box or an outage cut is compared on what its fills have scored too.
+  Without the flag it says how many scored trials it leaves out; with it, a run beside its own fill
+  is refused, since the two are one measurement.
+- **The page takes a run's two limits.** "time limit (s)" and "cost cap" under Settings go through
+  `POST /api/runs` (`timeoutSec`, `maxCost`) by the rules of `--timeout` and `--max-cost`, and are
+  recorded as a command-line run records them. What is no amount, or a cap over a model with no
+  price, is a 400 that names the field or the model. A run its cap stopped is saved as `budget` with
+  the same sentence and the same command for the rest, and the headline shows what has been spent as
+  it goes. "Replay run" on a run that had a cap names it in its question and starts under it; it
+  used to start without one. A replay through `POST /api/runs` takes that cap or a lower one, never
+  a higher.
+- **The preflight stops a run that would send a model function tools its route refuses.** Every one
+  of those trials comes back as an HTTP 400, and until now that was found out when the run was over.
+  `gpt-6-luna` and `gpt-6-sol` take tools on this route only with `--effort none`, `gpt-5.4-mini`
+  with that or with no effort asked for, `gpt-6.1-terra` and `gpt-6-astra` never. The saved runs
+  show the refusal for `gpt-6-astra` with no effort sent and for `gpt-5.4-mini` at effort low; the
+  rest is the provider's docs' word. `bench`, `aggregate`, `suite`, `replay` and `gauge` now exit 1
+  before anything is asked, with the model, the modes and what to change: `--effort none`, or,
+  beside models that may refuse it, that one model named `@effort:none`; for a model that never
+  takes them, the mode or the model left out. The tools a treatment brings (`@agents`,
+  `@skill:ondemand`) count too. The page answers 400 with the setting, and a queue does not wait and
+  try again. Nothing is set for you; `--no-preflight` runs anyway. With an OpenAI key, `aggregate`
+  without `--clients` stops here, since two of that provider's default models are `gpt-6-luna` and
+  `gpt-6-sol`: name the models.
 - **A run has a time limit of its own**: `--timeout <seconds>` on `bench`, `aggregate`, `replay`,
   `suite` and `gauge` — of one request for a model, of one whole trial for a harness arm — over
   `BENCH_TIMEOUT_MS` and `ARM_TIMEOUT_MS`, so one job of a queue can be given longer than the rest.
@@ -73,11 +159,25 @@ newest, and they sit on top.
   `main`, the same commit as origin's, with the tag still free. The steps are in [docs/development/releasing.md](docs/development/releasing.md).
 
 ### Changed
+- **`aggregate` without `--clients`, and a bare local name posted to `/api/runs`, read the server's
+  list too**, as a bare name on the command line does. A server that is down is named and left out
+  of `aggregate`'s default, where the preflight used to refuse the whole run over it;
+  `LOCAL_ENDPOINTS` servers are part of that default now, and a gate over the run counts the one
+  left out as incomplete. A launch that names nothing but a local server that cannot be read is a
+  503 by name.
+- **A re-score says who graded.** Its note on the run names the judge (`judge`) when it graded a
+  judged task again, since the run's own judge is then no longer the one whose verdicts the rows
+  carry.
+- **A run of named trials goes breadth first by a trial's place in its cell**, not by its index, so
+  a time box or a cost cap costs every cell alike, also one that runs trials 1, 4, 7 ….
+- Writing `models/reference/` does not mark the runs made after it as made on uncommitted code: no
+  run reads it.
+- The index is version 6 (the `flagged` kind), so the first index command reads every run file once
+  more.
 - **A bare local provider on the command line is every model its server lists now**
   (`--clients local`, or a `LOCAL_ENDPOINTS` name), the models the UI offers for it. Until now a bare
   `local` was a list written into the bench, and a named endpoint resolved to nothing. A server that
-  cannot be read stops the run by name, and a queued job waits and tries again. `aggregate` without
-  `--clients` still uses the written list for `local`.
+  cannot be read stops the run by name, and a queued job waits and tries again.
 - **Two gauge runs on different instance seeds are compared by their readings only.** `compare`
   paired their trials under a note, though they are different problems.
   `compare <runA> <runB> --parent` is refused, where the flag was ignored.
@@ -86,12 +186,48 @@ newest, and they sit on top.
   shown as the client's own.
 - **`cli failures --client` reads the index** when there is one that holds every run file, and the
   run files otherwise, with the same text either way: about 0.12 s a command over 187 saved runs,
-  where the files take half a second. The index is version 5 (a `cut_off` column, the `malformed`
-  kind), so the first index command reads every run file once more.
+  where the files take half a second.
 - The advice after a timeout names `--timeout <seconds>` first, and the environment variables as
   what sets the limit for every run.
 
 ### Fixed
+- **A prompt the provider's filter flagged is not an outage.** OpenAI answered one `lineup6` trial
+  of `gpt-5.4-mini` inside its stream with "Invalid prompt: your prompt was flagged …" (run
+  `20261224T211348-b1da`), and the bench filed it as the endpoint's failure. The client now reads
+  the error's code, and knows OpenAI's sentence where no code says it: a flagged prompt is error
+  kind `flagged`, in no rate, no strike towards the dead-endpoint stop, and run again by `replay
+  --holes`. Asking again may not help: that prompt was refused again fifty minutes later
+  (`20261224T220343-e323`), while a `datecalc1` prompt flagged in a gauge was answered on the next
+  asking (`20261224T222054-f14f`). So a gauge asks once more and then goes on with another instance
+  of the level, and three in a row that never got through end the walk, which `cli holes` lists with
+  the line that walks it again. A refusal that would repeat (a prompt past the context) is `request`
+  inside a stream as it is in an HTTP 400. The three saved rows read so without a re-score.
+- **A queue that takes over a job it finds running subtracts what that attempt spent.** The job
+  started again with its whole `--max-cost`. A run now records which attempt of which job it is
+  (`config.queueJob`), and the next attempt gets what that run left of the amount. A job is not
+  started again where the cap had ended the cut attempt, or where a trial as dear as its dearest
+  would pass what is left; the gate of the run it saved then counts in the queue's exit code. Where
+  the attempt left no saved run, the queue says that what it spent is not known, and the job starts
+  under the whole amount.
+- **A misspelled price field is an error by name** (`tier` for `tiers`, `cachedinput`): it was
+  ignored, and the model was priced without it. So is any unknown field on an entry that lacks its
+  `input` or `output`. Another unknown field is named once per file and changes nothing; one that
+  starts with `_` is a note.
+- **The card does not measure an effort against itself.** A trial of `m@effort:none` could be set
+  against a plain trial of `m` that ran under `--effort none`: one request under two names, which
+  read as "the effort changes nothing". No card of the saved runs changes.
+- **"Replay run" on a command-line run that was cut short asks with the trials it set out to run**,
+  where it counted the ones it got to. Such a run records that number now (`progress.total`); one
+  saved before still gives the lower one.
+- **`compare <runA> <runB>` refuses `--a` and `--b`**, which pick two clients within one run and
+  were ignored.
+- **A replay of a fill started from the page runs all of its trials**: it dropped those whose index
+  was above twenty.
+- The command that runs the rest of a run its server left behind carries the run's own limits.
+- **An answer line that gives no answer is the answer.** `gpt-6-luna` closed a free-form `lineup6` with
+  "answer: undetermined" and was scored right, because the reader went on to the 4 of "clue 4" in the
+  working above it. The shared readers (`numberIn`, `wordIn`) take nothing from the working now where the
+  last answer line says that there is no answer. One of 14,786 saved scored rows changes, that one.
 - **A tool call the server could not read is the model's failure, not an outage.** Ollama answers
   one with an error — `XML syntax error on line 4: …`, from its parser for Gemma's calls
   `invalid arguments in call to tool "calc": …`, or `error parsing tool call` — and the bench filed
@@ -147,7 +283,11 @@ newest, and they sit on top.
   its tests start in a fresh clone. `.env.example` said `SUT_PORT` moves the webserver; it moves where
   the bench looks for it, and the webserver listens on `PORT`.
 
-### Measured (docs/results.md, "The logs read inline")
+### Measured (docs/results.md)
+- **`gpt-4o-mini` beside its successors, before OpenAI retires it** (2026-12-24, $4.67; "The hosted reference,
+  bridged"): the standard suite and every ladder, on the same instances. With tools 73 % for
+  `gpt-4o-mini`, 86 % for `gpt-5.4-mini` and 93 % for `gpt-6-luna` with its reasoning off; free-form 39 %,
+  50 % and 49 %. On 380 instances it had met before, `gpt-4o-mini` gives the verdict it gave then on 339.
 - **The 27 B's four timed-out 100k trials, run again with 22 minutes each** (2026-12-24): all four
   ended by themselves within 15, one of them right. On the planted line and the two-step search it is
   now right on 4 of 13 attempts at that size, where it was 3 of 10 (the fourth trial asks for a count).

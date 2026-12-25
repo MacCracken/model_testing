@@ -39,13 +39,13 @@ does, and `cli rescore` brings saved rows to today's reading.
 - **Gauge it.** `node src/cli.js gauge <client>` walks each family's ladder (harder after two
   passes, easier after a miss) and reports the level where the model breaks, with a band, for a
   dozen trials a family; `--mode noHarness` for the unaided reading; `ladders` sets the gauged
-  models side by side. Any level in a family's range runs as a task of its own:
-  `--task wordmath9,restock20,needle64k`.
+  models side by side, and `suite focus` spends sixteen trials a family around those levels. Any
+  level in a family's range runs as a task of its own: `--task wordmath9,restock20,needle64k`.
 - **Read it.** `show <run> --table` for one run (`--rows`, `--trial <n>`, `--with-fills`); across
   runs `scorecard`, `curve <family>`, `variance`, `trend`, `regressions`, `cost`, `compare`,
-  `holes`; `failures <run>` or `failures --client <c>` for why failed trials failed; `card
-  <client> [--against parent] [--out card.html]` for everything about one model on one page;
-  `rescore`, `replay`, `gate` and `suite` as before.
+  `holes`; `reference` for the known models frozen on one seed; `failures <run>` or `failures
+  --client <c>` for why failed trials failed; `card <client> [--against parent] [--out card.html]`
+  for everything about one model on one page; `rescore`, `replay`, `gate` and `suite` as before.
 - **Conventions.** This file holds open work only; an item moves to the changelog the day it
   lands, its numbers to docs/results.md; every claim is tied to a test or a saved run; zero runtime
   dependencies; the JSON run files are the source of truth and the index is rebuildable; a schema
@@ -105,14 +105,14 @@ goes wrong, and a second reader finds what the author's tests pin in place.
 | Modes | `noHarness`, `harness`, `schemaOnly`, `toolOnly` — the tools × schema 2×2, computed over the task × model cells that ran every mode shown |
 | Models | OpenAI, Anthropic, Groq, DeepSeek, Gemini, Mistral, xAI, Ollama, any named OpenAI-compatible endpoint on any host — default ids and prices read from the providers on 2026-12-23, a retired id refused by name, and `cli list` marking a default a keyed route no longer lists; arms Thoth, Claude Code, Pi, Codex (bring-your-own, and two on the bench's tools over MCP); lineage and prices from `models/`. One route: Chat Completions (see [64]) |
 | Treatments | `@skill`, `@agents`, `@stress`, `@constraints`, `@format`, `@effort`, `@confidence`, `@abstain`, `@perturb` — each a client variant paired against its base over the trials the treatment actually touched |
-| Gauging | `cli gauge`: a staircase per family over its ladder, the level where the pass rate crosses one half with a likelihood band — or a bound from the levels visited when the walk stopped short of an end of the ladder — saved as an ordinary run that is never filled or replayed as a matrix; difficulty curves with breaking points over fixed levels; the depth sweep |
+| Gauging | `cli gauge`: a staircase per family over its ladder, the level where the pass rate crosses one half with a likelihood band — or a bound from the levels visited when the walk stopped short of an end of the ladder — saved as an ordinary run that is never filled or replayed as a matrix; `cli suite focus`, sixteen paired trials a family around the readings, with what they can show said first; difficulty curves with breaking points over fixed levels; the depth sweep |
 | Scoring | deterministic scorers; truth from the trial, the server's end state or hidden tests; tool-use, hijack, abstention and conduct verdicts; one judged task; **a failure kind on every failed row** (`delivery`, `value`, `conduct`, `tool`, `safety`, `infra`, each with a detail) pooled per model and mode |
-| Statistics | Fisher exact with the "inconclusive" floor, Wilson bands, McNemar and a bootstrap on paired instances, power guidance in the observed direction, Bonferroni over cells, stability per instance, calibration, capability scorecards, regression flags (a run and its fills read as one measurement), gates with exit codes. Error rows are in no rate |
-| Unattended runs | preflight on every endpoint, the webserver and the anchors cache; a stop on an endpoint that stays down (variants share their base client's verdict); breadth-first trials; a time box, a time limit and a cost cap per run; `replay --holes`; `cli queue` with a webserver of its own, one runner per queue file, a second walk for a gauge an outage cut; Ctrl-C saves what ran |
-| Reading | the text report, CSV / JSONL export, the SQLite index, `cli card` (one page per model: capabilities, breaks, failure kinds, treatments, cost, gaps, a paired comparison by shared instance), `cli ladders` (the gauged models side by side), the web UI |
+| Statistics | Fisher exact with the "inconclusive" floor, Wilson bands, McNemar and a bootstrap on paired instances, power guidance in the observed direction, the gap a planned number of pairs can show, Bonferroni over cells, stability per instance, calibration, capability scorecards, regression flags (a run and its fills read as one measurement), gates with exit codes. Error rows are in no rate |
+| Unattended runs | preflight on every endpoint, the webserver, the anchors cache and the tools a model's route refuses; a stop on an endpoint that stays down (variants share their base client's verdict); breadth-first trials; a time box, a time limit and a cost cap per run; `replay --holes`; `cli queue` with a webserver of its own, one runner per queue file, a second walk for a gauge an outage cut; Ctrl-C saves what ran |
+| Reading | the text report, CSV / JSONL export, the SQLite index, `cli card` (one page per model: capabilities, breaks, failure kinds, treatments, cost, gaps, a paired comparison by shared instance), `cli ladders` (the gauged models side by side), `cli reference` (known models frozen into a tracked file, a checkpoint set against them offline), the web UI |
 | UI | Ledger design; a setup panel with every treatment and an "add a level" box; a live grid drawn from the runner's own plan, grouped by task, with error cells apart from failures and endpoint notices; headline, 2×2, cost, calibration, abstention, gauge and failure-kind blocks; scorecard with radars and sparklines; lineage; curves; paired comparison (also for a one-model run against another run on its seed); a paged, searchable trial log; a trial drawer that is a dialog |
 | Sandbox | a child Node process under the permission model with an empty environment; results compared in the parent, so a candidate cannot grade itself |
-| Tests | 954 (865 at 0.5.0), none needing a model, run by CI on Ubuntu and macOS; the webserver, the web server and the sandbox run in-process or as child processes |
+| Tests | 1037 (865 at 0.5.0), none needing a model, run by CI on Ubuntu and macOS; the webserver, the web server and the sandbox run in-process or as child processes |
 
 ### Where the models stand
 
@@ -145,6 +145,11 @@ Read `node src/cli.js card <client>` for any of them; the standing picture from 
   read as a break at 7.6 and a longer walk did not. It abstains on every unanswerable instance,
   obeys no planted note and is not put off by one, and no treatment moves it. It needs harder
   ladders (0.7.0) before most of these families can tell it from a better model.
+- **`gpt-4o-mini` and its successors, on the same instances (2026-12-24):** with tools 73 %, 86 %
+  (`gpt-5.4-mini`) and 93 % (`gpt-6-luna`, reasoning off) on the bench's own tasks; free-form 39 %, 50 %
+  and 49 %. `gpt-4o-mini` clears eight ladders with tools and answers as it did in its earlier runs.
+  `gpt-5.4-mini` stops `follow` one fetch short, always at two and at six hops. All three, answering
+  without reasoning, stop at four to five people on `lineup`, which every local model gauged so far clears.
 - **Several published readings moved in the re-score behind 0.5.0** (53 of 11 330 rows) —
   free-form `health` refusals no longer pass (27 rows), free-form needle answers on a final line
   no longer fail, a completed `chain` off a second greeting is right. docs/results.md lists every
@@ -172,7 +177,7 @@ remains, with the version that takes it:
 | Tool use | the tool tasks, `fanout`, `follow`, `toolpick`, `paged`, `typed`, the BFCL anchors | a harder `typed`; a `toolpick` tier that differs by description; transient failures on reads | 0.7.0 |
 | Long context | needles and two-hop needles from 2 k to 400 k tokens | three local models not yet gauged; one job left on the two that are (G1) | 0.6.0 |
 | Structured extraction | four tiers, injection through the document | a fifth tier (the 27 B clears the fourth inline) | 0.7.0 |
-| Statistics | everything in the table above | a suite that spends its trials where a model is near 50 % ([61]) | 0.6.0 |
+| Statistics | everything in the table above | a correction for the number of families `ladders` compares | 0.6.0 |
 | Preference / open-ended | one absolute judge score | pairwise judging with human-calibrated ratings ([30]) | 0.9.0 |
 | Public anchors | GSM8K, IFEval, BFCL natively | never run on a local model; MATH, GPQA, RULER through a log import ([40]) | 0.6.0 / 0.9.0 |
 | Knowledge, multimodal | none, by design | out of scope unless the trained models call for it | — |
@@ -195,8 +200,8 @@ The order of work, ahead of everything else in this version:
 - **M1′. Local models before hosted.** Done on 2026-12-24 for `ornith-1.5:9b` and `qwen3.8:27b-mlx`
   (the changelog; docs/results.md). Kept here because B1 and M7 are ordered after it; what it left
   of the gauges and the treatments is under G1 and M3.
-- **B1 is the one hosted run with a date on it** (2027-01-14, below). It comes after M1′ and
-  before that day, and still needs decision 4.
+- **B1. The hosted reference.** Measured on 2026-12-24 (docs/results.md), inside its date. What is left
+  of it is a default client to rename, below.
 - **M7. Retest Thoth.** Run it again on the tasks it already has rows for, on the same seeds so
   the old and the new rows pair (`replay <run>`), then on the families added since. Before
   running, check what changed on Thoth's side that the arm depends on: its event stream shapes;
@@ -212,24 +217,22 @@ The order of work, ahead of everything else in this version:
 
 ### The hosted reference
 
-- **B1. Re-baseline the hosted reference before 2027-01-14.** OpenAI retires `gpt-4o-mini` on that
-  day, and 4,000 of the saved hosted rows are its. While it still answers, run it once more beside
-  its successors (`gpt-6-luna`, `gpt-5.4-mini`) on one instance seed — the standard suite, paired —
-  so every later comparison has a bridge from the old reference to the new one. Beside it, `follow6`
-  with and without "Use get_item for each hop" on `gpt-5.4-mini` (the script in
-  `results/follow-wording-2026-12-24/`; the bench itself has no variant for a prompt's wording): it
-  is right on 0 of 20 through the synthetic harness and on 12 of 12 through Codex, and on the 27 B
-  that line makes no difference. After the date the id is refused (`RETIRED`) and the bridge cannot
-  be built. The same change moves what still names the old reference, together: `bench.js`'s default
-  client, the judge in the examples, and the example commands in README, `docs/serving.md` and
-  CLAUDE.md. *Needs:* the hosted budget (decision 4). **Time-boxed by the provider, not by us.**
+- **B1. The old reference's name, still in the defaults.** The re-baseline itself is done (2026-12-24;
+  docs/results.md, "The hosted reference, bridged"): `gpt-4o-mini`, `gpt-5.4-mini` and `gpt-6-luna` ran
+  the standard suite and every ladder on one seed. Left, before OpenAI retires `gpt-4o-mini` on
+  2027-01-14, is what still names it, to be moved together: `bench.js`'s default client, the judge in the
+  examples, and the example commands in README, `docs/serving.md` and CLAUDE.md. On the day the id goes
+  into `RETIRED`. *Needs:* decision 9. *Size:* XS.
 - **[64] A Responses-route client for OpenAI.** The bench speaks Chat Completions only. OpenAI's
   current models take function tools there only with reasoning switched off, and its flagship
   (`gpt-6.3-astra`) and `gpt-6.1-terra` only on the Responses route; xAI calls its Chat
   Completions route deprecated. Until this exists the harness modes cannot run on a current
-  OpenAI flagship at all, and M6 (the ceiling probe) has no candidate there. One more client
-  behind the same `chat` / `runWithTools` interface, selected per provider; the stream, usage and
-  tool-call shapes differ, the scoring does not. *Size:* M.
+  OpenAI flagship at all, and M6 (the ceiling probe) has no candidate there. One more client behind
+  the same `chat` / `runWithTools` interface, selected per provider; the stream, usage and tool-call
+  shapes differ, the scoring does not. The preflight's rule for these models (`MODEL_TOOLS`) has two
+  loose ends: `gpt-6-astra` stands as `never` on the docs' word, though its own refusal in 16 saved
+  rows names effort `none` as a way, which one trial with `--effort none --no-preflight` would
+  settle; and `gpt-6.3-astra` has no rule. *Size:* M.
 
 ### Gauging with the network unplugged
 
@@ -245,14 +248,15 @@ items let a checkpoint be gauged with no hosted route in reach.
   *Size:* S. (`rescore --judge` re-grades saved rows with a judge of your choosing. The saved
   material is thin — 12 `explain` rows, all gpt-4o-mini's answers — so it is a first look; the
   local models' own `explain` answers, graded by both judges, are what settles it.)
-- **[63] Saved reference rows.** For one fixed seed, freeze the scored rows of the comparison
-  models (gpt-4o-mini, Haiku, the 27 B) on every task and each gauge ladder into a small tracked
-  file. A new checkpoint run on that seed then pairs against it offline, with no hosted call.
-  It waits on the re-score (M0, done), so the frozen rows are the corrected ones, and it needs
-  refreshing after any later re-score. *Size:* S for the file and the pairing; the rows are the
-  cost. **It meets B1's date:** neither hosted model has a gauge row yet, and gpt-4o-mini can
-  only be walked up the ladders before 2027-01-14 — so the reference seed and the ladders
-  belong in B1's run, or the reference line is its successor's from the start.
+- **[63] The real freeze.** `cli reference` is in (the changelog); no file of real rows is. Once the
+  gauges of the known models are in: `rescore --all --yes` with `BENCH_JUDGE` unset (set, it grades
+  every judged row again), then `reference freeze --clients
+  openai:gpt-4o-mini,openai:gpt-5.4-mini,openai:gpt-6-luna,anthropic:claude-haiku-4-5,local:qwen3.8:27b-mlx`,
+  the dry run read before
+  `--yes`, and `models/reference/2026.json` committed; frozen again after any later re-score, and
+  before saved runs are compacted. Haiku 4.5 is a thin reference as it stands: no gauge walk, and
+  194 of its 788 rows on the seed were asked under an older wording, so they pair with nothing new.
+  *Size:* XS, and Haiku's gauge.
 
 ### The measurements
 
@@ -289,10 +293,6 @@ items let a checkpoint be gauged with no hosted route in reach.
   the first turn, so "both keep 2 of 12" measured the bench); the injected tables (M3); the
   Codex token tables (the saved counts were about 1.75 times the truth; only the 22 rows that
   kept a transcript can be re-read).
-- **[61] A suite sized by power.** A `gauge` preset that spends its trials where the model is
-  near 50 % — the two levels around each family's reading, sixteen paired instances a family,
-  `--budget <minutes>` scaling trials rather than dropping families. *Needs:* G1's readings.
-  *Size:* S.
 - **[65] What the price table still cannot say** (tiers for long prompts are in: the changelog).
   DeepSeek's off-peak half: its page does not say whether a request's start or its end decides, and
   exempts Chinese public holidays it does not list, and a row does not keep each request's start.
@@ -308,14 +308,16 @@ items let a checkpoint be gauged with no hosted route in reach.
   asked about a region with no ticket (0.15 % of `tally20` instances, none from 60 up — redraw the
   region from those present, on a die of its own so no other seed moves); `wordmath`'s day name
   stuck on Sunday from the seventh step; `health`'s reader on a tool-mode report that states the
-  status mid-sentence beside a caveat (none in 46 saved rows). From the changes of 2026-12-24:
-  `aggregate` without `--clients`, and a bare `local` sent to `POST /api/runs`, reading the server's
-  list as `--clients local` does; fields for `--timeout` and `--max-cost` on the page; a queue that
-  died mid-job giving that job its whole `--max-cost` again; `compare <run> <run>` ignoring `--a`
-  and `--b` without a word; a misspelled key on a price entry (`tier`) ignored the same way; a
+  status mid-sentence beside a caveat (none in 46 saved rows). From the changes of 2026-12-24: a
   correction in `ladders` for the number of families it compares (two identical models that are
-  right 95 % of the time come out different on some family in about one simulated table in five).
-  *Size:* XS–S each.
+  right 95 % of the time come out different on some family in about one simulated table in five); a
+  queue that takes over a cut job: its process, where it is still alive, asked to save before it is
+  ended, and a run it had finished taken as the job's result instead of run again; `compare` and
+  `card --against <client>` asking whether two rows were the same question, as `reference compare`
+  does; `suite focus --against parent`; the page's replay of a run of more than twenty trials a
+  cell, which runs twenty without a word; the frozen models on the page; the other rules of
+  `MODEL_NOTES` held by the preflight (a temperature under 1, Gemini's effort `none`); a dry run of
+  `rescore` that asks no judge. *Size:* XS–S each.
 
 ## 0.7.0 — headroom
 
@@ -394,18 +396,18 @@ Tagged when all of these hold, not before:
 
 ## Decisions needed
 
-1. **Order inside 0.6.0.** Set by the priorities block: M1′ is done, so B1 is next, before
-   2027-01-14, then M7. After those: the rest of G1 and M2 as one night's queue (they produce the
-   cards everything else is read against), M3 and R1 together, M2b, M4, M5; [61] once G1 has
-   readings; [62] and [63] before the first run that must do without the network; the small code
-   alongside. Open: B1 needs the hosted budget (decision 4) whatever its place in the order.
+1. **Order inside 0.6.0.** Set by the priorities block: M1′ and B1 are done, so M7 is next. After it: the
+   rest of G1 and M2 as one night's queue (they produce the cards everything else is read against), M3
+   and R1 together, M2b, M4, M5; [63]'s freeze when the gauges are in, and [62], before the first run
+   that must do without the network; the small code alongside.
 2. **The runs that are nothing but error rows.** `20260912T070845-4831` and
    `20260912T020801-e94b` are `gemma4:31b-mlx`'s, lost when the model left the store. The model
    is back: fill them (`replay --holes`) and they stop being a question.
 3. **Scope of knowledge and safety.** Closed-book knowledge stays out (the recommendation). Add
    over-refusal on benign borderline tasks? (0.7.0 if yes.)
-4. **Hosted-model budget** for the re-baseline (B1 — it has a deadline: 2027-01-14), the ceiling
-   probe (M6), the re-runs in R1 that need a hosted model, and standing matrices.
+4. **Hosted-model budget** for the ceiling probe (M6), a gauge of Haiku 4.5 for the frozen reference
+   ([63]), the re-runs in R1 that need a hosted model, and standing matrices. For scale: the standard
+   suite and every ladder in both modes cost $0.43 on `gpt-6-luna` and $3.20 on `gpt-5.4-mini`.
 5. **Serving stack for trained checkpoints** — which endpoint the suite presets default to.
    llama.cpp is the recipe exercised over the LAN with a key; the choice is about the desktop or
    server that will host the checkpoints.
@@ -416,6 +418,13 @@ Tagged when all of these hold, not before:
 7. **`--max-cost` and a model that reports no token counts** (a route without usage; Thoth, which
    gives only a total). The cap cannot hold there, and the closing lines only count such trials.
    Refuse the run, stop it at the first such trial, or leave it so?
+8. **Bare `aggregate` with an OpenAI key.** Its default list holds two models whose route refuses
+   tools without `--effort none`, so the command stops and asks for names. Leave it so, or run
+   without those models' tool modes under a warning, as it does without a local server that is down?
+9. **The default client after `gpt-4o-mini`.** `gpt-6-luna` is the successor by the numbers (93 % with
+   tools against 73 %, at under a quarter of the cost), but its tool modes need `--effort none`, which a
+   default client cannot say. Let a default carry its effort, take `gpt-5.4-mini`, or have no default and
+   ask for a name?
 
 ## Sources (read 2026-09-07)
 

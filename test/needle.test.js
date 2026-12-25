@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { generate, needleTasks, needlehopTasks, linesFor, remint, KINDS } from "../src/tasks/needle.js";
 import { runTrial } from "../src/runner.js";
+import { printOf } from "../src/asked.js";
 
 test("the log is deterministic, sized to the token target, and its truth is recomputable from the lines", () => {
   assert.equal(linesFor(8000), 190);
@@ -109,7 +110,8 @@ test("the row records the needle context without the log; scoring, the tool-mode
       assert.equal(f.ctx.log, null);
       assert.equal(f.ctx.text, undefined, "the record has no log text");
       assert.ok(!JSON.stringify(f.ctx).includes(live.text.slice(0, 120)), "nor a copy of it under another key");
-      assert.deepEqual(Object.keys(f.ctx).sort(), ["answer", "approxTokens", "depth", "hops", "key", "kind", "lines", "log", "question", "seed", "tokens"]);
+      assert.deepEqual(Object.keys(f.ctx).sort(), ["answer", "approxTokens", "depth", "hops", "key", "kind", "lines", "log", "print", "question", "seed", "tokens"]);
+      assert.equal(f.ctx.print, printOf(live.text), "a print of the log stays");
       assert.ok(JSON.stringify(f.ctx).length < 600, `the recorded ctx is small (${JSON.stringify(f.ctx).length} chars)`);
       assert.deepEqual(f.ground, { kind: live.kind, answer: live.answer, depth: live.depth });
       assert.ok(f.prompt.length <= 20_200, "the prompt is capped in the record");

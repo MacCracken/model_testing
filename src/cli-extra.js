@@ -8,6 +8,7 @@
 //
 //   node src/cli.js card local:ornith-1.5:9b                               # Markdown on stdout
 //   node src/cli.js card local:ckpt-1200 --against parent --out card.html  # one page, the paired comparison with its parent
+//   node src/cli.js card local:ckpt-1200 --against reference:gpt-4o-mini   # the same with a model frozen in models/reference/
 //
 //   node src/cli.js ladders                                # every gauged model on every family, side by side
 //   node src/cli.js ladders local:ckpt-1 local:ckpt-2 --mode noHarness   # these, the others against the first
@@ -18,7 +19,7 @@
 // Each returns an exit code; the cli entry point only dispatches.
 
 import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { runsDir, loadRun } from "./results.js";
 import { tasks, getTask, capabilityMap, levelMap } from "./tasks/registry.js";
 import { PROVIDERS, endpointsFor, describeLimit } from "./providers/index.js";
@@ -28,6 +29,7 @@ import { lineageFor, parentOf } from "./lineage.js";
 import { failureView, failureOptsFrom, failureMetaOf, describeFailures, FAILURE_KINDS } from "./failures.js";
 import { rereadGauge, newestReadings, walkEnded, ladderTable, describeLadders, describeEstimate, notesBeside, gaugeCommand } from "./gauge.js";
 import { buildCard, cardMarkdown, cardHtml, baseClientOf } from "./card.js";
+import { referenceFiles, loadReference, frozenClient, thaw, slimRow, apart } from "./reference.js";
 import { loadQueue, splitLine, runQueue, describeQueue, requestStop, clearQueue, retryJob, startPrivateSut, queuePath, queueLogDir, QUEUE_DEFAULTS, spawnJob, signalJobs, addJobs, endpointReader, queueRunner } from "./queue.js";
 
 // ---- queue ---------------------------------------------------------------------------------------
@@ -162,7 +164,11 @@ export async function queueCommand(rest, { log = console.log, error = console.er
               if (ev.outcome === "done" && ev.job.gate) gates[ev.job.gate] += 1;
               log(`${stamp()}  ${ev.outcome.padEnd(7)} ${ev.job.id}  ${[ev.job.runs?.length ? `run ${ev.job.runs.at(-1)}` : "", ev.job.about ?? "", ev.job.note ?? ""].filter(Boolean).join(" · ")}`);
             } else if (ev.type === "waiting") log(`${stamp()}  waiting until ${ev.until.slice(11, 19)}Z for a refused job's endpoint`);
-            else if (ev.type === "takeover") log(`${stamp()}  ${ev.from ? `the queue that ran this before (pid ${ev.from.pid}) is gone` : "a queue that ran this before stopped mid-job"}: ${ev.restarted.length} job(s) it left running start again${ev.ended.length ? ` — ${ev.ended.length} of them still alive, ended first` : ""}`);
+            else if (ev.type === "takeover") {
+              // A job that is over without another start still answers for the gate of the run it left.
+              for (const c of ev.caps ?? []) if (c.gate) gates[c.gate] += 1;
+              log(`${stamp()}  ${ev.from ? `the queue that ran this before (pid ${ev.from.pid}) is gone` : "a queue that ran this before stopped mid-job"}: ${ev.restarted.length} job(s) it left running start again${ev.ended.length ? ` — ${ev.ended.length} of them still alive, ended first` : ""}${(ev.caps ?? []).map((c) => `\n          ${c.id}: ${c.about}`).join("")}`);
+            }
           },
         });
       } finally {
@@ -207,8 +213,10 @@ const baseOf = (r) => r.baseClient ?? baseClientOf(r.client);
 // the source of truth; the index is not needed. One row per trial: a fill is its parent's missing
 // trials, so a run is read together with its fills (`mergedRows`: a hole a fill closed is the
 // fill's scored row, not an error row with a scored one beside it) and every row carries the id of
-// the run at the root of its fill chain, which is the measurement it belongs to. `runs` counts
-// those. Gauge results come with the rows. `clients` are base names.
+// the run at the root of its fill chain, which is the measurement it belongs to, as `runId`, and of
+// the file it was read from as `savedIn`. `runs` counts the measurements. Gauge results come with
+// the rows, `paramsOf` has the model's knobs each measurement was made with (run id →
+// `config.modelParams`), and `headers` holds each run without its rows. `clients` are base names.
 export function savedRowsOf(clients, { dir = runsDir() } = {}) {
   const want = new Set(clients);
   const all = new Map();
@@ -216,17 +224,19 @@ export function savedRowsOf(clients, { dir = runsDir() } = {}) {
     if (!file.endsWith(".json")) continue;
     let run;
     try { run = JSON.parse(readFileSync(join(dir, file), "utf8")); } catch { continue; }
-    if (Array.isArray(run?.rows) && run.id) all.set(run.id, run);
+    if (!Array.isArray(run?.rows) || !run.id) continue;
+    for (const r of run.rows) r.savedIn = run.id;
+    all.set(run.id, run);
   }
-  const rows = [], gauges = [];
+  const rows = [], gauges = [], paramsOf = {};
   let runs = 0;
   for (const run of all.values()) if (run.gauge?.client && want.has(baseClientOf(run.gauge.client))) gauges.push(gaugeOf(run));
   for (const m of measurements([...all.values()])) {
     const mine = m.rows.filter((r) => want.has(baseOf(r)));
     for (const r of mine) rows.push({ ...r, runId: m.id });
-    if (mine.length) runs++;
+    if (mine.length) { runs++; paramsOf[m.id] = all.get(m.id).config?.modelParams ?? {}; }
   }
-  return { rows, gauges, runs };
+  return { rows, gauges, runs, paramsOf, headers: new Map([...all].map(([id, { rows: _rows, ...header }]) => [id, header])) };
 }
 
 // The rows of some plain clients that `cli failures --client` reads, their variants left out: from
@@ -247,8 +257,8 @@ export async function failureRowsOf(clients, { dir = null } = {}) {
   return { rows: savedRowsOf(clients, dir ? { dir } : {}).rows.filter(plain), from: "files" };
 }
 
-/** A gauge run as `newestReadings` (gauge.js) takes it: whose, when, with which knobs, under which time limit where that is not the default, and its walks read again with its rows. */
-export const gaugeOf = (run) => ({ runId: run.id, createdAt: run.createdAt, client: run.gauge.client, params: run.config?.modelParams ?? {}, limit: describeLimit(run.gauge.client, run.config?.limits?.[run.gauge.client]) || null, gauge: rereadGauge(run.gauge, run.rows) });
+/** A gauge run as `newestReadings` (gauge.js) takes it: whose, when, with which knobs, under which time limit where that is not the default (`limitMs`: null in a gauge saved before runs recorded one), and its walks read again with its rows. */
+export const gaugeOf = (run) => ({ runId: run.id, createdAt: run.createdAt, client: run.gauge.client, params: run.config?.modelParams ?? {}, limit: describeLimit(run.gauge.client, run.config?.limits?.[run.gauge.client]) || null, limitMs: run.config?.limits?.[run.gauge.client] ?? null, gauge: rereadGauge(run.gauge, run.rows) });
 
 // Every saved gauge, from the run files. A results directory holds a few gauges among hundreds of
 // runs and megabytes of rows, so a file is parsed only when the word is in it, and what was read is
@@ -287,18 +297,28 @@ const registryMaps = (rows) => {
 };
 
 // A saved run by id: from the results directory, or from `dir` when the caller names one.
-const runIn = (dir, id) => {
+export const runIn = (dir, id) => {
   if (!dir) return loadRun(id);
   try { const run = JSON.parse(readFileSync(join(dir, `${id}.json`), "utf8")); return Array.isArray(run?.rows) ? run : null; } catch { return null; }
 };
 
 // A --mode that names no mode would filter every row away and print an empty table as if it were
 // the answer (the rule of cli.js's `modeOrFail`): null when the name is one, else what to say.
-const badMode = (value) => (MODE_NAMES.includes(value) ? null : `--mode takes one of ${MODE_NAMES.join(", ")}, got "${value}"`);
+export const badMode = (value) => (MODE_NAMES.includes(value) ? null : `--mode takes one of ${MODE_NAMES.join(", ")}, got "${value}"`);
 
 // ---- card ----------------------------------------------------------------------------------------
 
-const CARD_USAGE = "usage: node src/cli.js card <client> [--against <client | parent>] [--mode harness] [--out card.md | card.html]";
+const CARD_USAGE = "usage: node src/cli.js card <client> [--against <client | parent | reference:<client>>] [--mode harness] [--out card.md | card.html]";
+const REFERENCE = "reference:";
+
+// A model as the frozen files hold it, every instance seed it was frozen on together: rows and walks in
+// the shape of saved ones, and where they are from.
+function frozenSide(name) {
+  const files = referenceFiles().map((path) => ({ path, file: loadReference(path) }));
+  const client = frozenClient(files.flatMap(({ file }) => Object.keys(file.clients)), name);
+  const refs = files.filter(({ file }) => file.clients[client]).map(({ path, file }) => ({ path, ...thaw(file, client) }));
+  return { client, rows: refs.flatMap((r) => r.rows), gauges: refs.flatMap((r) => r.gauges), frozen: refs.map((r) => `${basename(r.path)}, frozen ${String(r.frozen.at).slice(0, 10)}`).join("; ") };
+}
 
 // `dir` is the runs directory to read (the results directory's own when not given).
 export async function cardCommand(rest, { log = console.log, error = console.error, now = new Date(), dir = null } = {}) {
@@ -318,22 +338,35 @@ export async function cardCommand(rest, { log = console.log, error = console.err
     against = parentOf(client);
     if (!against) { error(`${client} has no parent in the lineage registry (models/lineage.json) — name the other client: --against <client>`); return 1; }
   }
+  // A model named as reference:<client> is read from the frozen rows, whatever is saved of it here.
+  let frozen = null;
+  if (against?.startsWith(REFERENCE)) {
+    try { frozen = frozenSide(against.slice(REFERENCE.length)); } catch (err) { error(`card: ${err.message} (node src/cli.js reference lists them)`); return 1; }
+    against = frozen.client;
+  }
   // Saved rows are kept under base names; the other side may be a variant (`--against x@abstain`),
   // read under its base and compared on the rows of the name given.
-  const { rows, gauges } = savedRowsOf([client, ...(against ? [baseClientOf(against)] : [])], dir ? { dir } : {});
+  const { rows, gauges, headers, paramsOf } = savedRowsOf([client, ...(against && !frozen ? [baseClientOf(against)] : [])], dir ? { dir } : {});
   const mine = rows.filter((r) => (r.baseClient ?? baseClientOf(r.client)) === client);
   if (!mine.length) { error(`no saved row for ${client}${baseClientOf(client) !== client ? ` — a card is of a base client, with its variants under "Under treatment": ask for ${baseClientOf(client)}` : " — run something first (node src/cli.js list shows the clients)"}`); return 1; }
   // A comparison that was asked for and cannot be made is an error, not a card without it.
-  const theirs = against ? rows.filter((r) => r.client === against) : [];
-  if (against && !theirs.length) { error(`no saved row for ${against}${args.against === "parent" ? ` (the parent of ${client} in the lineage registry)` : ""} — nothing to compare ${client} with`); return 1; }
+  const theirs = frozen ? frozen.rows : against ? rows.filter((r) => r.client === against) : [];
+  if (against && !theirs.length) {
+    let held = null;
+    try { held = frozenSide(against); } catch { /* not frozen either */ }
+    error(`no ${frozen ? "frozen" : "saved"} row for ${against}${args.against === "parent" ? ` (the parent of ${client} in the lineage registry)` : ""} — nothing to compare ${client} with${held && !frozen ? `; it is frozen, though: --against ${REFERENCE}${held.client}` : ""}`);
+    return 1;
+  }
+  // Rows made months apart: a pair is two rows that were asked the same thing. Each of mine is read once.
+  const slim = new Map(), slimOf = (r) => slim.get(r) ?? slim.set(r, slimRow(r, headers.get(r.savedIn))).get(r);
   const provider = client.split(":")[0];
   const card = buildCard({
-    client, rows: mine, ...registryMaps(rows), mode,
+    client, rows: mine, ...registryMaps([...rows, ...theirs]), mode,
     // Coverage is about the registered tasks that have the card's mode: a level a gauge minted is no gap.
     coverageTasks: tasks.filter((t) => t[mode]).map((t) => t.name),
     lineage: lineageFor(client), endpoint: endpointsFor([client])?.[provider] ?? null,
-    gauges: gauges.filter((g) => baseClientOf(g.client) === client),
-    against: against ? { client: against, rows: theirs, gauges } : null,
+    gauges: gauges.filter((g) => baseClientOf(g.client) === client), paramsOf,
+    against: frozen ? { ...frozen, apart: (own, other) => apart(other, slimOf(own)) } : against ? { client: against, rows: theirs, gauges } : null,
     now,
   });
   if (args.out) {
@@ -394,7 +427,7 @@ export async function laddersCommand(rest, { log = console.log, error = console.
   if (!named.length) columns.sort((a, b) => width(b, families) - width(a, families) || width(b) - width(a));
   const table = ladderTable(columns, { families });
   if (args.json) { log(JSON.stringify(laddersJson(table, { mode }), null, 2)); return 0; }
-  log(`where each breaks · ${mode} · the newest finished walk of each family over every saved gauge\n(finished: it ended on its own rule or on a refusal; one cut by an outage, by hand, by a budget or by a cost cap stands only where no walk finished, marked [c])\n\n${describeLadders(table)}`);
+  log(`where each breaks · ${mode} · the newest finished walk of each family over every saved gauge\n(finished: it ended on its own rule or on a refusal; one cut by an outage, by hand, by the provider's filter, by a budget or by a cost cap stands only where no walk finished, marked [c])\n\n${describeLadders(table)}`);
   return 0;
 }
 

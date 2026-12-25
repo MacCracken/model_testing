@@ -9,8 +9,10 @@ import { dirname, join } from "node:path";
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 // What a run's behaviour comes from: the code, the system under test, the playbooks, the price and
 // lineage tables, the gates. A change to any of them that is not committed makes the stamp `dirty`;
-// an edit to the docs or a file under results/ does not.
-const STAMPED = ["src", "webserver", "skills", "models", "gates", "package.json"];
+// an edit to the docs, a file under results/ or the frozen reference rows does not.
+const STAMPED = ["src", "webserver", "skills", "models", "gates", "package.json", ":(exclude)models/reference"];
+// The part of it that decides a verdict: the scorers and what they read an answer with.
+const SCORERS = ["src/tasks", "src/runner.js", "src/json.js", "src/schema.js", "src/failures.js", "src/abstain.js", "src/confidence.js", "src/stress.js", "src/sandbox.js", "src/bfcl.js", "src/ifeval.js", "src/judge.js"];
 
 let cached = null;
 
@@ -38,3 +40,11 @@ export function benchVersions({ root = ROOT } = {}) {
 
 // The commit as a run shows it: "4505c40+dirty" when the code had uncommitted changes.
 export const describeCommit = (versions) => (versions?.git ? `${versions.git}${versions.dirty ? "+dirty" : ""}` : null);
+
+/** The scorers' files that differ now from a commit, uncommitted edits included; null when git cannot say (no checkout, or a commit it does not have). */
+export function scorersChangedSince(commit, { root = ROOT } = {}) {
+  if (!/^[0-9a-f]{4,40}$/.test(String(commit ?? ""))) return null;
+  try {
+    return execFileSync("git", ["diff", "--name-only", commit, "--", ...SCORERS], { cwd: root, stdio: ["ignore", "pipe", "ignore"] }).toString().split("\n").filter(Boolean);
+  } catch { return null; }
+}

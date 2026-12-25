@@ -190,8 +190,8 @@ test("the version stamp is this checkout's commit wherever the process stands, a
   assert.equal(v.git, head);
   assert.equal(v.bench, benchVersions().bench);
   assert.deepEqual(Object.keys(v), ["bench", "git", "dirty", "node", "harness"]);
-  // Dirty is about what a run's behaviour comes from — code, playbooks, tables — not the docs.
-  const changed = head === null ? null : execFileSync("git", ["status", "--porcelain", "--", "src", "webserver", "skills", "models", "gates", "package.json"], { cwd: root, stdio: ["ignore", "pipe", "ignore"] }).toString().trim().length > 0;
+  // Dirty is about what a run's behaviour comes from — code, playbooks, tables — not the docs, nor the frozen reference rows.
+  const changed = head === null ? null : execFileSync("git", ["status", "--porcelain", "--", "src", "webserver", "skills", "models", "gates", "package.json", ":(exclude)models/reference"], { cwd: root, stdio: ["ignore", "pipe", "ignore"] }).toString().trim().length > 0;
   assert.equal(v.dirty, changed, "true or false under git, null without it");
   // A directory git knows nothing of: no commit, and no claim about its state.
   const bare = benchVersions({ root: elsewhere });

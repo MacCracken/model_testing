@@ -105,6 +105,10 @@ test("rows the scorer cannot judge are kept as recorded: unknown tasks, judged t
   // With a judge the judged task is scored through it, and the judge's verdict lands on the row.
   const graded = { ...base, eval: { ...base.eval, needsJudge: true, scoreNoHarness: async (out, ground, { judge }) => { const v = await judge({ answer: out }); return { correct: v.score >= 0.5, reason: `judge ${v.score}`, judge: v }; } } };
   const withJudge = await rescoreRun(run([row({ judgeScore: null })]), { taskFor: () => graded, judge: async () => ({ score: 0.9, reason: "fine" }) });
+  // The note names the judge whose verdicts the rows carry now, and only where it graded one.
+  const local = Object.defineProperty(async () => ({ score: 0.9, reason: "fine" }), "name", { value: "local:j" });
+  assert.equal((await rescoreRun(run([row({ judgeScore: null })]), { taskFor: () => graded, judge: local })).run.rescored.at(-1).judge, "local:j");
+  assert.equal("judge" in (await rescoreRun(run([row({})]), { taskFor: () => base, judge: local })).run.rescored.at(-1), false);
   assert.equal(withJudge.scored, 1);
   assert.equal(withJudge.run.rows[0].judgeScore, 0.9);
   assert.equal(withJudge.run.rows[0].judgeReason, "fine");

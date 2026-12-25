@@ -48,14 +48,18 @@ await new Promise((r) => closed.close(r)); // a port nothing answers on
 // Belt and braces: should anything here ever ask for the webserver or the daemon, it asks nobody.
 process.env.SUT_PORT = String(deadPort);
 process.env.OLLAMA_BASE_URL = `http://127.0.0.1:${deadPort}/v1`;
+// A trial of the fake model is 3 + 1 tokens: a dollar.
+process.env.PRICES_FILE = join(dir, "prices.json");
+writeFileSync(process.env.PRICES_FILE, JSON.stringify({ "fakeep:*": { input: 1, output: 1, per: 4, currency: "USD", asOf: "2026-01-01" } }));
 
 const { registerLocalEndpoints } = await import("../src/providers/index.js");
 registerLocalEndpoints({ fakeep: `http://127.0.0.1:${model.address().port}/v1/chat/completions`, deadep: `http://127.0.0.1:${deadPort}/v1/chat/completions` });
 
 const { createBenchServer, validateLaunch, replayLaunch, withParentDefaults, refusal, ownHosts, pageUrl, otherUrls, bindWarning, listRunHeaders, settleOrphans, stopRuns } = await import("../src/web/server.js");
-const { indexRuns, rawQuery, closeStore } = await import("../src/store.js");
+const { indexRuns, rawQuery, closeStore, settleStaleRuns } = await import("../src/store.js");
 const { holesOf, gaugeCommandOf } = await import("../src/holes.js");
 const { replayArgs } = await import("../src/bench.js");
+const { MODEL_TOOLS } = await import("../src/providers/index.js");
 
 const server = createBenchServer();
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -322,6 +326,93 @@ test("a run records the time limit its models ran under, and a replay from the p
   try { assert.deepEqual(await replayed(), { "fakeep:m1": 900_000 }); } finally { process.env.BENCH_TIMEOUT_MS = env; }
 });
 
+// The page had no field for either, so a run started there could not be capped, and a replay of one
+// that had been capped on the command line started without a cap and without a word (2026-12-24).
+test("a launch takes a time limit and a cost cap by the rules of --timeout and --max-cost, each refused by its field's name", async () => {
+  const limits = (body) => { const l = validateLaunch({ ...launch, ...body }); return [l.timeoutSec, l.maxCost]; };
+  assert.deepEqual(limits({}), [null, null]);
+  assert.deepEqual(limits({ timeoutSec: "", maxCost: null }), [null, null], "a field left empty");
+  assert.deepEqual(limits({ timeoutSec: 900, maxCost: 2.5 }), [900, 2.5]);
+  assert.deepEqual(limits({ timeoutSec: "900", maxCost: " 2.5 " }), [900, 2.5], "as they were typed");
+  for (const [body, why] of [
+    [{ maxCost: "$5" }, /^cost cap takes a number above 0, got "\$5"$/],
+    [{ maxCost: 0 }, /^cost cap takes a number above 0, got "0"$/],
+    [{ maxCost: "  " }, /^cost cap takes a number above 0/],
+    [{ maxCost: true }, /^cost cap takes a number, got true$/],
+    [{ maxCost: [5] }, /^cost cap takes a number, got \[5\]$/],
+    [{ timeoutSec: "5m" }, /^time limit \(s\) takes a number above 0, at most 86400, got "5m"$/],
+    [{ timeoutSec: 2_700_000 }, /^time limit \(s\) takes a number above 0, at most 86400/],
+  ]) assert.throws(() => validateLaunch({ ...launch, ...body }), { message: why }, JSON.stringify(body));
+
+  // The cap that could not hold is refused with the model's name, before anything is asked or written.
+  const before = runFiles();
+  const r = await post("/api/runs", { ...launch, clients: ["fakeep:m1", "deadep:m1"], maxCost: 5 });
+  assert.equal(r.status, 400);
+  assert.match(r.json.error, /^the cost cap cannot hold for deadep:m1: no price in .*prices\.json — add an entry, or run without the cap$/);
+  assert.deepEqual(runFiles(), before);
+});
+
+test("a run started from the page stops at its cost cap as one of the command line does: \"budget\", the same words, and the line that runs the rest under the same limits", async () => {
+  const r = await post("/api/runs", { ...launch, count: 5, maxCost: "2", timeoutSec: "900" });
+  assert.equal(r.status, 201, r.text);
+  const stream = await events(r.json.run.id, (e) => e.type === "done");
+  const run = await finished(r.json.run.id);
+  assert.deepEqual([run.status, run.rows.length, run.progress], ["budget", 2, { completed: 2, total: 5 }]);
+  assert.deepEqual([run.config.maxCost, run.config.timeoutSec, run.config.limits, run.spent], [2, 900, { "fakeep:m1": 900_000 }, { amount: 2, currency: "USD", unseen: 0 }]);
+  const fill = `node src/bench.js --replay ${run.id} --holes --timeout 900 --max-cost 2`;
+  assert.deepEqual(run.warnings, [`cost cap reached ($2.00 of $2.00 spent): 2 of 5 trials completed — run the rest with: ${fill}`]);
+  // The page is told as it goes and at the end, not only when the run is opened again.
+  assert.deepEqual([stream.at(-1).run.status, stream.at(-1).run.limitLines.at(-1), stream.at(-1).run.costCap], ["budget", "cost cap: $2.00 of $2.00 spent", "$2.00"]);
+  for (const e of stream.filter((x) => x.type === "trial")) assert.match(e.limitLines.at(-1), /^cost cap: \$\d\.00 of \$2\.00 spent$/);
+
+  const plain = await finished((await post("/api/runs", { ...launch, count: 3 })).json.run.id);
+  assert.deepEqual([plain.status, plain.config.maxCost, plain.config.timeoutSec, plain.spent], ["done", null, undefined, undefined], "a run given neither has neither");
+});
+
+test("a replay of a capped run keeps its cap or takes a lower one, and never starts without one or with a higher", async () => {
+  const parent = saved("20260101T000350-capd", { status: "budget", spent: { amount: 2, currency: "USD", unseen: 0 }, config: { tasks: ["reason"], modes: ["noHarness"], clients: ["fakeep:m1"], count: 4, parallel: 1, instanceSeed: 7, modelParams: {}, maxCost: 2 } });
+  const cap = (body) => replayLaunch({ replayOf: parent.id, ...body }, parent).maxCost;
+  assert.deepEqual([cap({}), cap({ maxCost: "" }), cap({ maxCost: 2 }), cap({ maxCost: "0.5" }), cap({ clients: ["fakeep:m1"], count: 1 })], [2, 2, 2, 0.5, 2]);
+  assert.equal(replayLaunch({ replayOf: "p", maxCost: 9 }, { id: "p", config: { ...parent.config, maxCost: null } }).maxCost, 9, "a run that had none sets no bound");
+  assert.throws(() => cap({ maxCost: 3 }), /cost cap: 3 is more than the 2 that 20260101T000350-capd ran under .* node src\/cli\.js replay 20260101T000350-capd --max-cost <amount>$/);
+
+  const r = await post("/api/runs", { replayOf: parent.id });
+  assert.equal(r.status, 201, r.text);
+  const run = await finished(r.json.run.id);
+  assert.deepEqual([run.status, run.rows.length, run.config.maxCost], ["budget", 2, 2], "one click, nothing said of a cap: the parent's");
+  assert.equal((await post("/api/runs", { replayOf: parent.id, maxCost: 3 })).status, 400);
+  assert.equal((await get(`/api/runs/${parent.id}`)).json.run.costCap, "$2.00", "what the page puts in front of the person");
+});
+
+test("a bare local provider posted to the server is what its own server lists now; one that cannot be read is a 503 by name, and a warning beside one that can", async () => {
+  const names = async (clients) => { const r = await post("/api/runs", { ...launch, clients }); assert.equal(r.status, 201, r.text); const run = await finished(r.json.run.id); return [run.config.clients, run.config.requestedClients, run.warnings]; };
+  assert.deepEqual(await names(["fakeep"]), [["fakeep:m1"], ["fakeep"], []]);
+  assert.deepEqual(await names([{ provider: "fakeep" }]), [["fakeep:m1"], ["fakeep"], []], "the same as an object");
+  const [clients, , warnings] = await names(["fakeep@abstain", "deadep"]);
+  assert.deepEqual(clients, ["fakeep:m1@abstain"]);
+  assert.match(warnings.join("\n"), /^skipped — deadep: its model list could not be read from http:\/\/127\.0\.0\.1:\d+\/v1\/models/);
+  const before = runFiles();
+  const dead = await post("/api/runs", { ...launch, clients: ["local"] }); // the registry's own list for it used to be run
+  assert.equal(dead.status, 503);
+  assert.match(dead.json.error, /^not started — local: its model list could not be read from /);
+  assert.equal(dead.json.problems.length, 1);
+  assert.deepEqual(runFiles(), before);
+});
+
+test("a launch that would send a model tools its route refuses is a 400 that names the setting, and nothing is asked", async () => {
+  assert.equal(MODEL_TOOLS["gpt-6-luna"], "effort none");
+  const before = runFiles();
+  const real = globalThis.fetch, asked = [];
+  globalThis.fetch = async (url) => { asked.push(String(url)); throw new Error("nobody is to be asked"); };
+  process.env.OPENAI_API_KEY = "sk-test";
+  try {
+    const r = await post("/api/runs", { ...launch, tasks: ["health"], modes: ["noHarness", "harness"], clients: ["openai:gpt-6-luna"] });
+    assert.equal(r.status, 400, "nothing is down: the launch is wrong");
+    assert.match(r.json.error, /^not started — openai:gpt-6-luna: this route takes gpt-6-luna's function tools only with reasoning off, and this run sends it some in harness \(health\) with no effort given: .* — set effort to none under Settings$/);
+  } finally { delete process.env.OPENAI_API_KEY; globalThis.fetch = real; }
+  assert.deepEqual([asked, runFiles()], [[], before]);
+});
+
 test("a launch the preflight refuses answers 503 with the reasons and writes no run file", async () => {
   const before = runFiles();
   const r = await post("/api/runs", { ...launch, clients: ["deadep:m1"] });
@@ -434,6 +525,21 @@ test("a replay of a fill over HTTP runs the fill's trials under its knobs and re
   assert.deepEqual(run.config.modelParams, { temperature: 0, effort: "high", think: false, max_tokens: 512 });
   assert.equal(run.config.instanceSeed, 7, "the same instances");
   assert.equal((await post("/api/runs", { replayOf: "20260101T000000-gone" })).status, 404);
+});
+
+test("a replay of a run that names its trials runs those of the model asked for, past the twenty a launch may ask of a cell", async () => {
+  const trialsOf = { reason: [1, 4, 22], wordmath5: [1, 2] };
+  const plan = saved("20260101T000250-foc1", { source: "cli", config: { ...fill.config, tasks: Object.keys(trialsOf), modes: ["noHarness"], clients: ["deadep:m1"], count: 22, suite: "focus", trialsOf, only: ["reason|noHarness|deadep:m1|1"] }, rows: [] });
+  const r = await post("/api/runs", { replayOf: plan.id, clients: ["fakeep:m1"] });
+  assert.equal(r.status, 201, r.text);
+  const run = await finished(r.json.run.id);
+  const keys = ["reason|noHarness|fakeep:m1|1", "wordmath5|noHarness|fakeep:m1|1", "reason|noHarness|fakeep:m1|4", "wordmath5|noHarness|fakeep:m1|2", "reason|noHarness|fakeep:m1|22"];
+  assert.deepEqual([run.planned, run.progress.total, run.rows.length], [keys, 5, 5]);
+  assert.deepEqual([run.config.trialsOf, run.config.count, [...run.config.only].sort()], [trialsOf, 22, [...keys].sort()], "so it can be replayed and filled in its turn");
+  // A fill of it holds two of the five: its replay is those two, and keeps the names for the next model.
+  const part = saved("20260101T000260-foc2", { source: "cli", parent: { id: plan.id, kind: "fill" }, config: { ...run.config, only: [keys[2], keys[4]] }, rows: [] });
+  const again = await finished((await post("/api/runs", { replayOf: part.id })).json.run.id);
+  assert.deepEqual([again.planned, again.config.only, again.config.trialsOf], [[keys[2], keys[4]], [keys[2], keys[4]], trialsOf]);
 });
 
 // "replay run" on a gauge run confirmed 40 trials and started 66: its config.tasks × config.count,
@@ -610,6 +716,16 @@ test("a file left running by a server that is gone is settled when it is loaded:
   assert.deepEqual(stream.map((e) => [e.type, e.live ?? null, e.run.status]), [["snapshot", false, "interrupted"], ["done", null, "interrupted"]]);
   // Now it can be deleted like any finished run.
   assert.deepEqual((await call("DELETE", "/api/runs/20260102T000000-old1")).json, { deleted: true });
+});
+
+test("the line that runs the rest of a run its server left behind carries the run's own limits", async () => {
+  const config = { tasks: ["reason"], modes: ["noHarness"], clients: ["fakeep:m1"], count: 4, parallel: 1, instanceSeed: 7, modelParams: {}, maxCost: 5, timeoutSec: 900 };
+  for (const [id, settle] of [["20260102T000050-lim1", () => get("/api/runs/20260102T000050-lim1")], ["20260102T000060-lim2", async () => settleStaleRuns()]]) {
+    saved(id, { status: "running", finishedAt: null, config }, { age: HOUR });
+    await settle();
+    assert.match(onDisk(id).warnings[0], new RegExp(`run the rest with: node src/cli.js replay ${id} --holes --timeout 900 --max-cost 5$`));
+    rmSync(fileOf(id));
+  }
 });
 
 test("a running file is settled only when whoever held it is gone", async () => {
