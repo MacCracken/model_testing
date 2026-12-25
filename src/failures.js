@@ -57,12 +57,14 @@ export const MODEL_ERRORS = ["timeout", "malformed"];
 // reply comes back as an error. That is the model's doing — the endpoint was up, read the prompt
 // and ran the model to the end of a call nobody can parse — where the same wrapper around any other
 // text ("upstream worker crashed", "EOF") is an outage. So the rule reads what stands right after
-// the client's own words, and knows three openings, all Ollama's: its parser for the models that write
-// their calls as XML ("XML syntax error on line 4: element <function> closed by </parameter>") and
-// the one for Gemma's (`invalid arguments in call to tool "calc": …`), both met in runs, and "error
-// parsing tool call". Streamed, the client reports the provider's error; unstreamed, the same text is
-// an HTTP 500. A judge calls no tools, and its messages open with "judge", which this does not match.
-const CALL_OPENING = /^(?:XML syntax error on line \d+: |error parsing tool call\b|invalid arguments in call to tool ")/;
+// the client's own words, and knows four openings, all Ollama's: its parser for the models that write
+// their calls as XML ("XML syntax error on line 4: element <function> closed by </parameter>"), the
+// one for Gemma's (`invalid arguments in call to tool "calc": …`) and the one for Glimmer's (`parse
+// Glimmer call to "run_tests": unfinished parameter "code"`), all met in runs, and "error parsing
+// tool call". Streamed, the client reports the provider's error; unstreamed, or before the first
+// token, the same text is an HTTP 500. A judge calls no tools, and its messages open with "judge",
+// which this does not match.
+const CALL_OPENING = /^(?:XML syntax error on line \d+: |error parsing tool call\b|invalid arguments in call to tool "|parse Glimmer call to ")/;
 const UNREADABLE_CALL = new RegExp(`^(?:\\S+: the provider reported an error(?: mid-stream)?|HTTP 500 from \\S+): ${CALL_OPENING.source.slice(1)}`);
 export const unreadableCall = (message) => UNREADABLE_CALL.test(String(message ?? ""));
 

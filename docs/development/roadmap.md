@@ -24,6 +24,8 @@ does, and `cli rescore` brings saved rows to today's reading.
 
 ## Start here (handoff, 0.5.0)
 
+- **Mid-version.** [handoff.md](handoff.md) says what of 0.6.0 is in flight (written 2026-12-24): the
+  gauges on hold, the next steps in order, what waits on the owner.
 - **Run it.** `npm ci --prefix webserver` once, `npm test` (no model or server needed), then `node
   src/cli.js serve` for the UI on :4000 and `node webserver/server.js` for the system under test on
   :3000. Node 22.13 or later (the sandbox runs under the permission model and the index uses
@@ -315,7 +317,9 @@ items let a checkpoint be gauged with no hosted route in reach.
   does; `suite focus --against parent`; the page's replay of a run of more than twenty trials a
   cell, which runs twenty without a word; the frozen models on the page; the other rules of
   `MODEL_NOTES` held by the preflight (a temperature under 1, Gemini's effort `none`); a dry run of
-  `rescore` that asks no judge. *Size:* XS–S each.
+  `rescore` that asks no judge; `reference freeze` keeping a model's rows under two settings apart
+  (`gemma4:12b-mlx` has them with thinking on and off on one seed, and it says so but freezes the
+  mixture). *Size:* XS–S each.
 
 ## 0.7.0 — headroom
 

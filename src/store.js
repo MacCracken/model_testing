@@ -98,7 +98,9 @@ const LATER_COLUMNS = {
 // 3: `ctx_seed` on trials and `scored` on cells; the cells' rates are over scored trials.
 // 5: the error kind "malformed" (a tool call the server could not read), filed as transport before.
 // 6: the error kind "flagged" (the provider's filter refused the prompt), filed as transport before.
-const INDEX_VERSION = 7;
+// 7: a free-form reply that closes with no answer ("answer: undetermined") is a problem declined.
+// 8: "malformed" in the words of Ollama's parser for Glimmer's calls, filed as transport before.
+const INDEX_VERSION = 8;
 function migrate(d) {
   let stale = d.prepare("pragma user_version").get().user_version !== INDEX_VERSION;
   for (const [table, cols] of Object.entries(LATER_COLUMNS)) {

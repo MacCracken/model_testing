@@ -178,8 +178,8 @@ newest, and they sit on top.
   committed: verdicts given by a change and frozen before the commit that takes it in would have read
   as older than the scorers from then on. `reference` holds the print against today's where there is
   one, and asks git otherwise.
-- The index is version 7 (the `flagged` kind; a declined problem), so the first index command reads
-  every run file once more.
+- The index is version 8 (the `flagged` kind; a declined problem; Glimmer's unreadable calls), so the
+  first index command reads every run file once more.
 - **A bare local provider on the command line is every model its server lists now**
   (`--clients local`, or a `LOCAL_ENDPOINTS` name), the models the UI offers for it. Until now a bare
   `local` was a list written into the bench, and a named endpoint resolved to nothing. A server that
@@ -239,12 +239,12 @@ newest, and they sit on top.
   where it was filed as a wrong value, or as nothing delivered. Six saved misses read so now.
 - **A tool call the server could not read is the model's failure, not an outage.** Ollama answers
   one with an error — `XML syntax error on line 4: …`, from its parser for Gemma's calls
-  `invalid arguments in call to tool "calc": …`, or `error parsing tool call` — and the bench filed
-  it as the endpoint's. It is now error kind `malformed`, failure `delivery/malformed`: still an
+  `invalid arguments in call to tool "calc": …`, from the one for Glimmer's `parse Glimmer call to
+  "run_tests": …`, or `error parsing tool call` — and the bench filed it as the endpoint's. It is now error kind `malformed`, failure `delivery/malformed`: still an
   error row, in no rate, but in the failure percentage of `cli failures`, run again by
-  `replay --holes`, a miss to a gauge, and no strike towards the dead-endpoint stop. Four saved rows
-  read so without a re-score: three of `qwen3.8:27b-mlx`'s, and one that a gauge of `gemma4:12b-mlx`
-  met on 2026-12-24. Gauges already saved keep their walk, in which such a trial was run again.
+  `replay --holes`, a miss to a gauge, and no strike towards the dead-endpoint stop. Seven saved rows
+  read so without a re-score: three of `qwen3.8:27b-mlx`'s, and one of `gemma4:12b-mlx`'s and three of
+  `muse-glimmer:30b-mlx`'s that their gauges met on 2026-12-24. Gauges already saved keep their walk, in which such a trial was run again.
   A gauge says so beside its reading.
 - **A capability's delta compares like with like.** It pooled every row of a mode, so a task run
   with the harness alone (the levels a gauge walked) moved the gap. It is now over the tasks scored

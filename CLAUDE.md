@@ -293,7 +293,8 @@ itself.
   message whatever kind the row was stamped with: right after the client's own words
   (`the provider reported an error`, or `HTTP 500 from <client>`) it opens as Ollama's does —
   `XML syntax error on line N:` from the parser for calls written as XML,
-  `invalid arguments in call to tool "…"` from the one for Gemma's, or `error parsing tool call`.
+  `invalid arguments in call to tool "…"` from the one for Gemma's, `parse Glimmer call to "…"` from
+  the one for Glimmer's, or `error parsing tool call`.
   Another server's wording is an outage until it is added there. `flaggedPrompt(message)` knows
   a prompt the provider's own filter refused, by the client's words or, on a row saved before
   those, by OpenAI's sentence: `infra/flagged`, whatever kind the row was stamped with.

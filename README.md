@@ -643,7 +643,7 @@ instruction obeyed or an answer made up where none exists; and `infra`, the endp
 the provider's filter, the judge or the bench — never the model, and outside the percentage (a
 timeout is `delivery`: a model that thinks past the clock delivered nothing; so is a tool call
 written so that the server could not read it, which comes back as an error — Ollama's "XML syntax
-error on line 4", or "invalid arguments in call to tool"; a judge that times out is the judge's
+error on line 4", "invalid arguments in call to tool" or "parse Glimmer call to"; a judge that times out is the judge's
 failure, and `infra`). The kind is read from what the row holds — the error kind, the hijack and
 abstention verdicts, a missing parse, the finish reason, the tool-use verdict — then from the
 scorer's reason, and a re-score stamps it again. `node src/cli.js failures <run-id>` prints the

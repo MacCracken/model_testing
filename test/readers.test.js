@@ -134,6 +134,9 @@ test("a tool call the server could not read is the model's failure; the same wra
     "local:q: the provider reported an error: XML syntax error on line 1: unexpected EOF — the stream from http://h/v1/chat/completions ended early", // a 200 whose body is the error
     // the Gemma parser's, two lines long, as a gauge of gemma4:12b-mlx met it on 2026-12-24
     'local:g: the provider reported an error mid-stream: invalid arguments in call to tool "calc": invalid character \'+\' after object key:value pair\nrepair failed to produce valid JSON arguments — the stream from http://localhost:11434/v1/chat/completions ended early',
+    // the Glimmer parser's, both ways it came in the gauges of muse-glimmer:30b-mlx on 2026-12-24
+    'local:m: the provider reported an error mid-stream: parse Glimmer call to "run_tests": unfinished parameter "code" — the stream from http://localhost:11434/v1/chat/completions ended early',
+    'HTTP 500 from local:m: parse Glimmer call to "confirm_restock": unfinished parameter "tickets"',
     "HTTP 500 from local:q: XML syntax error on line 3: unexpected EOF",                                                                               // asked for unstreamed
     "HTTP 500 from local:gpt-oss:20b: error parsing tool call: raw='{\"id\": sku-1}', err=invalid character 's' looking for beginning of value",
   ]) {
