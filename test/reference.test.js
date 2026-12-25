@@ -199,7 +199,7 @@ test("the file is a line per task and mode in a steady order, and a second freez
   assert.match(dry.out, /dry run: add --yes to write/);
   assert.equal(existsSync(h.path), false, "a dry run writes nothing");
   assert.doesNotMatch(dry.out, /last scored before/);
-  assert.match((await h.reference(args, { changedSince: (commit) => (commit === "abc1234" ? ["src/json.js"] : null) })).out, /last scored before the scorers' code changed \(src\/json\.js\): 2 of 2 runs — score them again first/);
+  assert.match((await h.reference(args, { changedSince: (stamp) => (stamp?.git === "abc1234" ? ["src/json.js"] : null) })).out, /last scored before the scorers' code changed \(src\/json\.js\): 2 of 2 runs — score them again first/);
   assert.equal((await h.reference([...args, "--yes"])).code, 0);
   const text = readFileSync(h.path, "utf8"), lines = text.split("\n");
   assert.deepEqual(lines.filter((l) => /harness": /.test(l)).map((l) => l.trim().slice(1).split('"')[0]), ["wordmath4 harness", "code1 harness", "lineup4 harness", "wordmath4 harness", "wordmath10 harness"], "models, then tasks, by name and number");
@@ -424,7 +424,7 @@ test("check names every frozen verdict the saved runs no longer give, and the li
   assert.doesNotMatch(await said(() => []), /the scorers' code/);
   // Verdicts that were older than the scorers on the day they were frozen are no younger for the freeze.
   const today = benchVersions().git;
-  assert.match(await said((commit) => ((commit ?? null) === today ? [] : ["src/json.js"])), /the scorers' code is newer than the verdicts of openai:gpt-known: 2 of 2 runs last scored before src\/json\.js changed, and frozen so/);
+  assert.match(await said((stamp) => ((stamp?.git ?? null) === today ? [] : ["src/json.js"])), /the scorers' code is newer than the verdicts of openai:gpt-known: 2 of 2 runs last scored before src\/json\.js changed, and frozen so/);
   // Without the runs there is nothing to say either way.
   rmSync(join(h.dir, "20261201T100000-aaaa.json")); rmSync(join(h.dir, "20261202T100000-bbbb.json"));
   const blind = await check();
@@ -452,7 +452,7 @@ test("a run that was compacted since still answers for its verdicts, and one tha
 
 test("runs last scored by a version git does not know are said to be of unknown age, not taken for current", async () => {
   const h = home([runFile("20261201T100000-aaaa", await matrix(client(KNOWN), ["wordmath4"], ["harness"], 1), { versions: { bench: "0.0.1", git: "0ddba11" } })]);
-  const today = benchVersions().git, changedSince = (commit) => ((commit ?? null) === today ? [] : null);
+  const today = benchVersions().git, changedSince = (stamp) => ((stamp?.git ?? null) === today ? [] : null);
   const frozen = await h.reference(["freeze", "--clients", KNOWN, "--out", h.path, "--yes"], { changedSince });
   assert.match(frozen.out, /1 of 1 run last scored by another version of the bench, at a commit git does not know here/);
   assert.match((await h.reference(["--file", h.path], { changedSince })).out, /openai:gpt-known: 1 of 1 run last scored by another version/);
@@ -465,7 +465,7 @@ test("git says which scorers' files changed since a commit, edits not yet commit
   mkdirSync(join(root, "src", "tasks"), { recursive: true });
   for (const f of ["src/json.js", "src/tasks/tally.js", "src/cli.js"]) writeFileSync(join(root, f), "1\n");
   git("add", "."); git("commit", "-qm", "one");
-  const commit = git("rev-parse", "--short", "HEAD");
+  const commit = { git: git("rev-parse", "--short", "HEAD") };
   assert.deepEqual(scorersChangedSince(commit, { root }), []);
   mkdirSync(join(root, "models", "reference"), { recursive: true });
   writeFileSync(join(root, "models/reference/2026.json"), "{}\n");
@@ -476,6 +476,16 @@ test("git says which scorers' files changed since a commit, edits not yet commit
   writeFileSync(join(root, "src/json.js"), "2\n"); git("commit", "-qam", "two");
   writeFileSync(join(root, "src/tasks/tally.js"), "2\n");
   assert.deepEqual(scorersChangedSince(commit, { root }), ["src/json.js", "src/tasks/tally.js"]);
-  assert.deepEqual([scorersChangedSince("deadbee", { root }), scorersChangedSince("--output=x", { root }), scorersChangedSince(null, { root })], [null, null, null]);
+  assert.deepEqual([scorersChangedSince({ git: "deadbee" }, { root }), scorersChangedSince({ git: "--output=x" }, { root }), scorersChangedSince(null, { root })], [null, null, null]);
+  // A stamp with the scorers' own print is held against that: taken on edits not yet committed, it is no
+  // older for the commit that takes them in, and it sees a change where git does not know the commit.
+  const stamp = benchVersions({ root });
+  assert.match(stamp.scorers, /^[0-9a-f]{12}$/);
+  assert.deepEqual([stamp.dirty, scorersChangedSince(stamp, { root })], [true, []]);
+  git("commit", "-qam", "three");
+  assert.deepEqual([scorersChangedSince({ git: stamp.git }, { root }), scorersChangedSince(stamp, { root })], [["src/tasks/tally.js"], []]);
+  writeFileSync(join(root, "src/tasks/tally.js"), "3\n");
+  assert.deepEqual(scorersChangedSince(stamp, { root }), ["src/tasks/tally.js"]);
+  assert.match(scorersChangedSince({ ...stamp, git: "deadbee" }, { root }).join(), /^the scorers \(which files, git cannot say\)$/);
   rmSync(root, { recursive: true, force: true });
 });

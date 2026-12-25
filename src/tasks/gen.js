@@ -81,8 +81,8 @@ export function noValue(v) {
 // A last answer line that gives none is the answer: under "answer: undetermined" the 4 of
 // "contradicting clue 4" was read as the place asked for, and was right by luck.
 const NO_ANSWER = /^(?:undetermin|indetermina|inconclusive|inconsistent|contradict|impossible|insufficient|no (?:\w+ )?(?:solution|answer|order)\b)/i;
-function declined(t) {
-  const last = [...t.matchAll(ANSWER_LINE)].map((m) => m[1].replace(/[*_`"']/g, "").trim()).filter(Boolean).at(-1);
+export function declined(text) {
+  const last = [...String(text ?? "").matchAll(ANSWER_LINE)].map((m) => m[1].replace(/[*_`"']/g, "").trim()).filter(Boolean).at(-1);
   return last !== undefined && !/\d/.test(last) && (noValue(last) || NO_ANSWER.test(last));
 }
 

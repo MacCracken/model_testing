@@ -194,7 +194,7 @@ const walkPath = (text, ladder) => text.split(" ").filter(Boolean).map((step) =>
 // ---- freezing -------------------------------------------------------------------------------------------
 
 const orNothing = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== null && v !== undefined && v !== "" && !(typeof v === "object" && !Object.keys(v).length)));
-const stampOf = (v) => (v ? orNothing({ bench: v.bench, git: v.git, dirty: v.dirty || null }) : null);
+const stampOf = (v) => (v ? orNothing({ bench: v.bench, git: v.git, dirty: v.dirty || null, scorers: v.scorers }) : null);
 
 // "1-4 7": trial indexes, in order.
 const rangesOf = (list) => { const out = []; for (const n of list) { const last = out.at(-1); if (last && n === last[1] + 1) last[1] = n; else out.push([n, n]); } return out.map(([a, b]) => (a === b ? `${a}` : `${a}-${b}`)).join(" "); };

@@ -106,12 +106,15 @@ async function list(args, { log, dir, changedSince }) {
   return 0;
 }
 
-// How many runs have verdicts that were last derived by scorers that have changed since, by the commit on
+const stampKey = (v) => [v?.bench, v?.git, v?.scorers].join(" ");
+
+// How many runs have verdicts that were last derived by scorers that have changed since, by the stamp on
 // the run or on its last re-score, and which files changed; `unsure` are the runs of another bench
 // version whose commit git does not know here.
 function lastScored(runs, changedSince) {
-  const by = runs.map((r) => r.scored?.by ?? r.by), today = benchVersions().bench, moved = new Map([...new Set(by.map((v) => v?.git))].map((git) => [git, changedSince(git)]));
-  return { of: runs.length, behind: by.filter((v) => moved.get(v?.git)?.length).length, unsure: by.filter((v) => !moved.get(v?.git) && v?.bench !== today).length, files: [...new Set([...moved.values()].flatMap((files) => files ?? []))].sort() };
+  const by = runs.map((r) => r.scored?.by ?? r.by), today = benchVersions().bench, moved = new Map(by.map((v) => [stampKey(v), v]));
+  for (const [k, v] of moved) moved.set(k, changedSince(v));
+  return { of: runs.length, behind: by.filter((v) => moved.get(stampKey(v))?.length).length, unsure: by.filter((v) => !moved.get(stampKey(v)) && v?.bench !== today).length, files: [...new Set([...moved.values()].flatMap((files) => files ?? []))].sort() };
 }
 const unsureOf = (s) => `${s.unsure} of ${plural(s.of, "run")} last scored by another version of the bench, at a commit git does not know here: whether the scorers changed since is not known`;
 
@@ -120,8 +123,8 @@ const unsureOf = (s) => `${s.unsure} of ${plural(s.of, "run")} last scored by an
 // the scorers on the day they were frozen.
 function aging(refs, changedSince) {
   const today = benchVersions(), L = [];
-  for (const code of new Set(refs.map((r) => codeOf(r.frozen.by)))) {
-    const those = refs.filter((r) => codeOf(r.frozen.by) === code), by = those[0].frozen.by, changed = changedSince(by?.git);
+  for (const code of new Set(refs.map((r) => stampKey(r.frozen.by)))) {
+    const those = refs.filter((r) => stampKey(r.frozen.by) === code), by = those[0].frozen.by, changed = changedSince(by);
     const who = `the freeze of ${those.length === refs.length && refs.length > 1 ? "them all" : those.map((r) => r.client).join(", ")}`;
     if (changed?.length) L.push(`the scorers' code is newer than ${who} (${describeCommit(by)}): ${someOf(changed)} changed since. Score the saved runs again (rescore --all, then --yes); reference check then names every verdict that moved`);
     else if (changed) {

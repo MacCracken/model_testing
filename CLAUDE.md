@@ -72,7 +72,8 @@ itself.
   `tasks/util.js` holds what they share: the webserver `BASE` URL and `unwrapList`. Generated
   families (`wordmath`, `datecalc`, `logicgrid`, `lineup`, `tally`, `convert`, `code`) mint an instance per trial from
   the trial's seed in `setup` (`seeded: true`); `tasks/gen.js` holds the seeded RNG, `seedFor` and
-  the lenient answer readers (`numberIn` and `wordIn` take the last answer line — for `numberIn`
+  the lenient answer readers (`numberIn` and `wordIn` take nothing from a reply whose last answer
+  line says there is none (`declined`: "answer: undetermined"), else the last answer line — for `numberIn`
   the last line that opens with the label, and an `answer:` inside a sentence only when no line
   does; `answerOf` reads the number out of a structured answer and makes none of an empty one),
   `src/calc.js` the calculator that is the harness axis for arithmetic (`+ - * / %`, parentheses,
@@ -557,8 +558,10 @@ itself.
   is asked about the checkout, not the working directory; `dirty` says the code a run's behaviour
   comes from (`src`, `webserver`, `skills`, `models` but for its frozen `reference/`, `gates`,
   `package.json`) had uncommitted changes, and `describeCommit` prints it (`4505c40+dirty`, in `cli
-  show`'s header). `scorersChangedSince(commit)` names the files that decide a verdict and differ
-  from a commit, null when git cannot say.
+  show`'s header). `scorers` is a print of the files that decide a verdict (`SCORERS`), the same
+  before and after the commit that takes them in. `scorersChangedSince(stamp)` names the files that
+  differ from a version stamp's: none where its print is today's, else what git says since its
+  commit; null when the stamp has no print and git cannot say.
 - `src/judge.js` — LLM-as-judge: `makeJudge(client)` returns `({ rubric, answer, ground, task }) =>
   { score, reason }`, asked for strict JSON and handed the task's ground truth. The runner passes the
   judge to every scorer as `{ judge, mode, ctx }`; `--judge provider:model` / `BENCH_JUDGE` / the recipe

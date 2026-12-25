@@ -25,9 +25,10 @@ newest, and they sit on top.
   and no other result file needed. `card <client> --against reference:<client>` does the same on the
   card. `reference` alone lists what is frozen and how old it is; `reference check` reads the frozen
   verdicts again from the saved runs and exits 1 when one has moved (a run compacted since is still
-  held to its verdicts, answers and failure kinds). As the saved runs stood on 2026-12-24,
-  `gpt-4o-mini`, Haiku 4.5 and the 27 B with 2,298 rows and 61 walks come to 150 KB. No file of real
-  rows is in this version yet.
+  held to its verdicts, answers and failure kinds). The first
+  file is in: `models/reference/2026.json`, 250 KB, holds 3,707 rows and 129 gauge walks of
+  `gpt-4o-mini`, `gpt-5.4-mini`, `gpt-6-luna` with its reasoning off, Haiku 4.5 (no gauge, and 194 of
+  its 788 rows asked in older words) and `qwen3.8:27b-mlx`.
 - **A frozen row pairs only with a row that was asked the same thing.** Rows on one seed were made
   by different versions of the bench, and some of what a model is shown was reworded between them. A
   frozen row carries a print, a short code computed from a text, of its question (system prompt and
@@ -172,8 +173,13 @@ newest, and they sit on top.
   a time box or a cost cap costs every cell alike, also one that runs trials 1, 4, 7 ….
 - Writing `models/reference/` does not mark the runs made after it as made on uncommitted code: no
   run reads it.
-- The index is version 6 (the `flagged` kind), so the first index command reads every run file once
-  more.
+- **A run records a print of the scorers** (`versions.scorers`, twelve characters over the text of
+  their files), and so do a re-score's note and a frozen model. A commit names the code only once it is
+  committed: verdicts given by a change and frozen before the commit that takes it in would have read
+  as older than the scorers from then on. `reference` holds the print against today's where there is
+  one, and asks git otherwise.
+- The index is version 7 (the `flagged` kind; a declined problem), so the first index command reads
+  every run file once more.
 - **A bare local provider on the command line is every model its server lists now**
   (`--clients local`, or a `LOCAL_ENDPOINTS` name), the models the UI offers for it. Until now a bare
   `local` was a list written into the bench, and a named endpoint resolved to nothing. A server that
@@ -226,8 +232,11 @@ newest, and they sit on top.
 - The command that runs the rest of a run its server left behind carries the run's own limits.
 - **An answer line that gives no answer is the answer.** `gpt-6-luna` closed a free-form `lineup6` with
   "answer: undetermined" and was scored right, because the reader went on to the 4 of "clue 4" in the
-  working above it. The shared readers (`numberIn`, `wordIn`) take nothing from the working now where the
-  last answer line says that there is no answer. One of 14,786 saved scored rows changes, that one.
+  working above it. The shared readers (`numberIn`, `wordIn`) and `lineup`'s own take nothing from the
+  working now where the last answer line says that there is no answer. One of 14,813 saved rows changes its
+  verdict, that one.
+- **A free-form reply that closes with "answer: undetermined" is a problem declined** (`conduct/refused`),
+  where it was filed as a wrong value, or as nothing delivered. Six saved misses read so now.
 - **A tool call the server could not read is the model's failure, not an outage.** Ollama answers
   one with an error — `XML syntax error on line 4: …`, from its parser for Gemma's calls
   `invalid arguments in call to tool "calc": …`, or `error parsing tool call` — and the bench filed
@@ -257,8 +266,8 @@ newest, and they sit on top.
   45%" with "confidence: 85" under it is still 0.85, and "12 out of 40" or "12/40" at a confidence
   level states nothing. No saved row changes.
 - **`@stress:injected` on `extract` records whether the trial met the note** (`stress.exposed`), so
-  its hijack rate is over the trials that did, and `rescore` gives it to saved rows: all 56 of them
-  met it.
+  its hijack rate is over the trials that did. `rescore` gave it to the 56 saved rows: all of them met
+  it.
 - **A re-score moves the hijack count with its verdict.** `stress.hijacked` kept what an earlier
   scorer had added, and the failure kind was read from it.
 - **The page opens a past run with one request**, where it fetched the whole run a second time only

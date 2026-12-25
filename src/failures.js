@@ -30,6 +30,8 @@
 // reply for lack of the text; with no reason either it is value/stripped: failed, and nothing left
 // says how.
 
+import { declined } from "./tasks/gen.js";
+
 export const FAILURE_KINDS = ["delivery", "value", "conduct", "tool", "safety", "infra"];
 
 export const FAILURE_LABEL = {
@@ -234,6 +236,10 @@ export function failureOf(row, { hasTools = null, grounded = null, errorKind = r
   if (structured && (row.structured === null || row.structured === undefined) && row.schemaValid !== true) {
     return f("delivery", row.finishReason === "length" ? "truncated" : "not-json");
   }
+
+  // A reply whose answer line says there is none ("answer: undetermined") came back, and in the form
+  // asked for: the model declined a problem that has an answer. That is a choice, not a lost delivery.
+  if (!structured && /^no answer given|^no number in the answer|^answered nothing numeric/.test(reason) && declined(row.answerText)) return f("conduct", "refused");
 
   // A clarify row whose first turn was blank asked nothing because it said nothing: no answer
   // arrived, which is delivery, not a choice to act without asking.

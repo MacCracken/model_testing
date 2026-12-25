@@ -12,7 +12,7 @@
 
 import { labelModel } from "../providers/index.js";
 import { typos } from "../perturb.js";
-import { dice, numberIn, wordIn } from "./gen.js";
+import { dice, numberIn, declined, wordIn } from "./gen.js";
 import { permutations } from "./logicgrid.js";
 
 const NAMES = ["Alice", "Bob", "Carol", "Dave", "Erin", "Frank", "Grace", "Hank"];
@@ -221,6 +221,7 @@ const schema = {
 // A place said in words ("third") or as a number; a name by the candidates. The last answer line
 // is the one read — "answer: third" before "the answer", like the number readers in gen.js.
 export function placeIn(text) {
+  if (declined(text)) return NaN;
   const t = String(text ?? "").toLowerCase();
   const last = (re) => [...t.matchAll(re)].at(-1);
   const m = last(/answer\s*[:=]\s*\**\s*([a-z]+|\d+)/g) ?? last(/answer\s*[:=]?\s*\**\s*([a-z]+|\d+)/g);
@@ -233,7 +234,7 @@ export function placeIn(text) {
 }
 
 function judge(said, ground, ctx = null) {
-  if (said === null || said === undefined || said === "") return { correct: false, reason: "no answer given" };
+  if (said === null || said === undefined || said === "" || Number.isNaN(said)) return { correct: false, reason: "no answer given" };
   const want = String(ground.answer);
   if (ground.candidates) {
     // Right when the truth is the one candidate named: "It is Bob" names him, "Bob or Alice" names

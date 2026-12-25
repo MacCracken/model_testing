@@ -724,8 +724,9 @@ cost money to run again, or their provider retires them. `reference freeze` copi
 needs of their saved rows on one instance seed, with the newest finished gauge walk of each family,
 into a small file that git tracks, `models/reference/<seed>.json` (`REFERENCE_DIR` names another
 directory). From then on a checkpoint that ran on that seed is set against them with no hosted call
-and none of their result files. The repository holds no such file yet: freeze models you have runs
-of.
+and none of their result files. The repository holds one, `models/reference/2026.json`:
+`gpt-4o-mini`, `gpt-5.4-mini`, `gpt-6-luna` with its reasoning off, Haiku 4.5 and `qwen3.8:27b-mlx`,
+on instance seed 2026.
 
 ```bash
 node src/cli.js reference freeze --clients openai:gpt-4o-mini,local:qwen3.8:27b-mlx         # a dry run: rows, walks, what is left out, the size (instance seed 2026 unless --instance-seed says otherwise)
@@ -746,7 +747,8 @@ graded. `reference` lists what is frozen and which rows are older than such a ch
 that needs the webserver it can tell only by the tools and by the newest row in the file, and it
 says how many rows that is.
 
-Frozen verdicts are as old as the scorers that gave them. Re-score first (`rescore --all --yes`),
+Frozen verdicts are as old as the scorers that gave them; the file keeps a print of the scorers' code,
+and `reference` says when today's is another. Re-score first (`rescore --all --yes`),
 and after a later re-score run `reference check`, which names every frozen verdict the saved runs no
 longer give; freezing again takes the new ones. Freeze before you compact or delete runs: a second
 freeze replaces a model's rows with what the saved runs still say, and prints how many it dropped. A
@@ -831,7 +833,8 @@ determinism knobs; some models reject a non-default temperature, which then show
 Every run also records the bench version, git commit and node version under `versions`, with
 `dirty` when the code, the webserver, the playbooks, `models/` (but for the frozen rows in
 `models/reference/`) or `gates/` had uncommitted changes; `show` prints such a run's commit as
-`<commit>+dirty`.
+`<commit>+dirty`. `versions.scorers` is a print of the files that decide a verdict, the same before and
+after the commit that takes them in.
 
 Requests stream by default, which is how the bench measures **time to first token**: each trial
 records `ttftMs` (first token of any kind, reasoning included) and `ttfaMs` (first answer token —

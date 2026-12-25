@@ -112,7 +112,7 @@ goes wrong, and a second reader finds what the author's tests pin in place.
 | Reading | the text report, CSV / JSONL export, the SQLite index, `cli card` (one page per model: capabilities, breaks, failure kinds, treatments, cost, gaps, a paired comparison by shared instance), `cli ladders` (the gauged models side by side), `cli reference` (known models frozen into a tracked file, a checkpoint set against them offline), the web UI |
 | UI | Ledger design; a setup panel with every treatment and an "add a level" box; a live grid drawn from the runner's own plan, grouped by task, with error cells apart from failures and endpoint notices; headline, 2×2, cost, calibration, abstention, gauge and failure-kind blocks; scorecard with radars and sparklines; lineage; curves; paired comparison (also for a one-model run against another run on its seed); a paged, searchable trial log; a trial drawer that is a dialog |
 | Sandbox | a child Node process under the permission model with an empty environment; results compared in the parent, so a candidate cannot grade itself |
-| Tests | 1037 (865 at 0.5.0), none needing a model, run by CI on Ubuntu and macOS; the webserver, the web server and the sandbox run in-process or as child processes |
+| Tests | 1038 (865 at 0.5.0), none needing a model, run by CI on Ubuntu and macOS; the webserver, the web server and the sandbox run in-process or as child processes |
 
 ### Where the models stand
 
@@ -196,7 +196,7 @@ The order of work, ahead of everything else in this version:
   docs/results.md and the changelog where published numbers moved or were wrong. Done the same
   day and in the changelog under 0.5.0 — 161 runs re-scored (53 flips), the run files in
   `results/backup-20261223/`, every earlier figure that no longer holds listed in
-  docs/results.md. Kept here because [63] depends on it.
+  docs/results.md.
 - **M1′. Local models before hosted.** Done on 2026-12-24 for `ornith-1.5:9b` and `qwen3.8:27b-mlx`
   (the changelog; docs/results.md). Kept here because B1 and M7 are ordered after it; what it left
   of the gauges and the treatments is under G1 and M3.
@@ -248,15 +248,13 @@ items let a checkpoint be gauged with no hosted route in reach.
   *Size:* S. (`rescore --judge` re-grades saved rows with a judge of your choosing. The saved
   material is thin — 12 `explain` rows, all gpt-4o-mini's answers — so it is a first look; the
   local models' own `explain` answers, graded by both judges, are what settles it.)
-- **[63] The real freeze.** `cli reference` is in (the changelog); no file of real rows is. Once the
-  gauges of the known models are in: `rescore --all --yes` with `BENCH_JUDGE` unset (set, it grades
-  every judged row again), then `reference freeze --clients
-  openai:gpt-4o-mini,openai:gpt-5.4-mini,openai:gpt-6-luna,anthropic:claude-haiku-4-5,local:qwen3.8:27b-mlx`,
-  the dry run read before
-  `--yes`, and `models/reference/2026.json` committed; frozen again after any later re-score, and
-  before saved runs are compacted. Haiku 4.5 is a thin reference as it stands: no gauge walk, and
-  194 of its 788 rows on the seed were asked under an older wording, so they pair with nothing new.
-  *Size:* XS, and Haiku's gauge.
+- **[63] A fuller reference.** `models/reference/2026.json` holds five models (the changelog). Two
+  things would make it better: the local models of G1 beside the 27 B, once their gauges are in, and a
+  Haiku 4.5 that can be compared — it has no gauge walk, and 194 of its 788 rows on the seed were asked
+  under an older wording, so they pair with nothing new. The file is frozen again after any change to a
+  scorer (`rescore --all --yes` with `BENCH_JUDGE` unset, since set it grades every judged row again,
+  then `reference freeze`), and before saved runs are compacted. *Needs:* decision 4 for Haiku.
+  *Size:* XS.
 
 ### The measurements
 
@@ -398,7 +396,7 @@ Tagged when all of these hold, not before:
 
 1. **Order inside 0.6.0.** Set by the priorities block: M1′ and B1 are done, so M7 is next. After it: the
    rest of G1 and M2 as one night's queue (they produce the cards everything else is read against), M3
-   and R1 together, M2b, M4, M5; [63]'s freeze when the gauges are in, and [62], before the first run
+   and R1 together, M2b, M4, M5; [63] when the gauges are in, and [62], before the first run
    that must do without the network; the small code alongside.
 2. **The runs that are nothing but error rows.** `20260912T070845-4831` and
    `20260912T020801-e94b` are `gemma4:31b-mlx`'s, lost when the model left the store. The model

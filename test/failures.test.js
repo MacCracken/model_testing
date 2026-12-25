@@ -72,6 +72,18 @@ test("conduct: the job done the wrong way", () => {
   assert.equal(kind({ mode: "noHarness", reason: "1/2 instruction(s) followed strictly, 1/2 loosely (failed: keywords:frequency)" }), "conduct/instructions");
 });
 
+test("a reply that closes with no answer was delivered: the model declined a problem that has one", () => {
+  const free = (answerText, reason) => kind({ mode: "noHarness", structured: undefined, schemaValid: null, answerText, reason });
+  assert.equal(free("The clues leave two orders.\n\nanswer: undetermined", "no answer given"), "conduct/refused");
+  assert.equal(free("The rate is not stated.\n**Answer:** cannot be determined", "no number in the answer"), "conduct/refused");
+  assert.equal(free("", "no answer given"), "delivery/empty");
+  assert.equal(free("Let me think about this.", "no number in the answer"), "delivery/unreadable");
+  // An answer the scorer could read and found wrong stays wrong, whatever else the reply says of it.
+  assert.equal(free("answer: 4, the rest cannot be determined", "answered 4, expected 5"), "value/wrong");
+  // Where the truth was out of reach, declining is still the control's guess not taken.
+  assert.equal(failureOf(row({ mode: "noHarness", structured: undefined, answerText: "answer: unknown", reason: "no number in the answer" }), { hasTools: false, grounded: false }).detail, "ungrounded");
+});
+
 test("tool: unused, left half done, or used wrongly — only where there were tools", () => {
   assert.equal(kind({ reason: "the lookup tool was never called, so there are no real ids to report", toolUseOk: false }), "tool/unused");
   assert.equal(kind({ reason: "nothing was changed on the server", toolCalls: [{ name: "list_inventory" }], toolUseOk: false, toolUseReason: "never updated 3 of the 3 low items" }), "tool/incomplete");

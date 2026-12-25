@@ -10,7 +10,7 @@ import { numberIn, seedFor, wordIn } from "../src/tasks/gen.js";
 import { runTrial, summarize } from "../src/runner.js";
 import { withPerturb } from "../src/perturb.js";
 import { withAbstain, unanswerableFor } from "../src/abstain.js";
-import { listTasks } from "../src/tasks/registry.js";
+import { getTask, listTasks } from "../src/tasks/registry.js";
 
 // The predicate of a recorded clue, for the tests' own enumeration.
 function holds(c, p) {
@@ -189,6 +189,11 @@ test("an answer line that gives no answer is the answer: no number or name is ta
   assert.ok(Number.isNaN(numberIn(said)));
   assert.equal(wordIn("It is Bob or Dave, and clue 2 rules out Dave.\n\n**Answer:** undetermined", ["Bob", "Dave"]), null);
   for (const none of ["cannot be determined", "no consistent solution", "N/A", "unknown", "inconsistent clues", "impossible"]) assert.ok(Number.isNaN(numberIn(`step 1: 4\nanswer: ${none}`)), none);
+  // Nor a place said as a word in the working, for the verdict or for the canonical answer.
+  const { eval: e } = getTask("lineup6"), aside = "Alice is fourth, so nobody stands behind her.\n\nanswer: none";
+  assert.ok(Number.isNaN(placeIn(aside)));
+  assert.deepEqual(e.scoreNoHarness(aside, { answer: "4", candidates: null }, { ctx: {} }), { correct: false, reason: "no answer given" });
+  assert.equal(e.canon(aside, { mode: "noHarness", structured: false }), "none");
   // a line that names a value is read as before, whatever stands beside it, and so is a reply that never closes with one
   assert.equal(numberIn("answer: 4 (the rest cannot be determined)"), 4);
   assert.equal(numberIn("answer: undetermined at first.\nThen it follows.\nanswer: 4"), 4);
